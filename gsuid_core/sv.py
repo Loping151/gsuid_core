@@ -363,6 +363,9 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ):
         def deco(func: Callable) -> Callable:
             if isinstance(keyword, str):
@@ -457,9 +460,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "fullmatch", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "fullmatch",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_prefix(
@@ -472,9 +489,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "prefix", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "prefix",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_suffix(
@@ -487,9 +518,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "suffix", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "suffix",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_keyword(
@@ -502,9 +547,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "keyword", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "keyword",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_command(
@@ -517,9 +576,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "command", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "command",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_file(
@@ -532,9 +605,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "file", file_type, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "file",
+            file_type,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_regex(
@@ -547,9 +634,23 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         return self._on(
-            "regex", keyword, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "regex",
+            keyword,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_message(
@@ -562,11 +663,25 @@ class SV:
         covers: list[str] | None = None,
         aliases: list[str] | None = None,
         aside: bool | None = None,
+        timeout: float | None = 60.0,
+        background: bool = False,
+        background_grace: float = 5.0,
     ) -> Callable:
         if unique_id is None:
             unique_id = str(uuid.uuid4())
         return self._on(
-            "message", unique_id, block, to_me, prefix, to_ai=to_ai, covers=covers, aliases=aliases, aside=aside
+            "message",
+            unique_id,
+            block,
+            to_me,
+            prefix,
+            to_ai=to_ai,
+            covers=covers,
+            aliases=aliases,
+            aside=aside,
+            timeout=timeout,
+            background=background,
+            background_grace=background_grace,
         )
 
     def on_meta(

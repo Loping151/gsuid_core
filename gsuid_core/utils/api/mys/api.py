@@ -99,6 +99,18 @@ GET_COOKIE_TOKEN = ApiEndpoint(
     os=f"{ACCOUNT_URL_OS}/account/auth/api/getCookieAccountInfoBySToken",
     name="GET_COOKIE_TOKEN",
 )
+EXCHANGE_TOKEN = ApiEndpoint(
+    cn=f"{PASSPORT_URL}/account/ma-cn-session/app/exchange",
+    name="EXCHANGE_TOKEN",
+)
+CREATE_AUTH_TICKET_BY_GAME_BIZ = ApiEndpoint(
+    cn=f"{PASSPORT_URL}/account/ma-cn-verifier/app/createAuthTicketByGameBiz",
+    name="CREATE_AUTH_TICKET_BY_GAME_BIZ",
+)
+LOGIN_BY_AUTH_TICKET = ApiEndpoint(
+    cn=f"{PASSPORT_URL}/account/ma-cn-passport/app/loginByAuthTicket",
+    name="LOGIN_BY_AUTH_TICKET",
+)
 GET_ALL_TOKEN_BY_STOKEN = ApiEndpoint(
     os=f"{PUBLIC_API_OS}/account/ma-passport/token/getBySToken",
     name="GET_ALL_TOKEN_BY_STOKEN",
@@ -139,16 +151,26 @@ GET_COOKIE_TOKEN_BY_GAME_TOKEN = ApiEndpoint(
 )
 
 # --- Sign paths (relative to sign base host) ---
-SIGN_LIST = ApiEndpoint(cn="/event/luna/home", os="/event/sol/home", name="SIGN_LIST")
-SIGN_INFO = ApiEndpoint(cn="/event/luna/info", os="/event/sol/info", name="SIGN_INFO")
-SIGN = ApiEndpoint(cn="/event/luna/sign", os="/event/sol/sign", name="SIGN")
+SIGN_LIST = ApiEndpoint(cn="/event/luna/hk4e/home", os="/event/sol/home", name="SIGN_LIST")
+SIGN_INFO = ApiEndpoint(cn="/event/luna/hk4e/info", os="/event/sol/info", name="SIGN_INFO")
+SIGN = ApiEndpoint(cn="/event/luna/hk4e/sign", os="/event/sol/sign", name="SIGN")
 SIGN_LIST_SR = ApiEndpoint(cn="/event/luna/home", os="/event/luna/os/home", name="SIGN_LIST_SR")
 SIGN_INFO_SR = ApiEndpoint(cn="/event/luna/info", os="/event/luna/os/info", name="SIGN_INFO_SR")
 SIGN_SR = ApiEndpoint(cn="/event/luna/sign", os="/event/luna/os/sign", name="SIGN_SR")
+SIGN_LIST_ZZZ = ApiEndpoint(
+    cn="/event/luna/zzz/home",
+    os="/event/sol/home",
+    name="SIGN_LIST_ZZZ",
+)
 SIGN_INFO_ZZZ = ApiEndpoint(
     cn="/event/luna/zzz/info",
     os="/event/sol/info",
     name="SIGN_INFO_ZZZ",
+)
+SIGN_ZZZ = ApiEndpoint(
+    cn="/event/luna/zzz/sign",
+    os="/event/sol/sign",
+    name="SIGN_ZZZ",
 )
 
 # --- Genshin ---
@@ -249,31 +271,35 @@ REG_TIME = ApiEndpoint(
 
 # --- BBS ---
 BBS_TASKS = ApiEndpoint(
-    cn=f"{BBS_URL}/apihub/sapi/getUserMissionsState",
+    cn=f"{NEW_BBS_URL}/apihub/sapi/getUserMissionsState",
     name="BBS_TASKS",
 )
+BBS_TASKS_WEB = ApiEndpoint(
+    cn=f"{NEW_BBS_URL}/apihub/wapi/getUserMissionsState",
+    name="BBS_TASKS_WEB",
+)
 BBS_SIGN = ApiEndpoint(
-    cn=f"{BBS_URL}/apihub/app/api/signIn",
+    cn=f"{NEW_BBS_URL}/apihub/app/api/signIn",
     name="BBS_SIGN",
 )
 BBS_LIST = ApiEndpoint(
-    cn=BBS_URL + "/post/api/getForumPostList?forum_id={}&is_good=false&is_hot=false&page_size=20&sort_type=1",
+    cn=NEW_BBS_URL + "/post/api/getForumPostList?forum_id={}&is_good=false&is_hot=false&page_size=20&sort_type=1",
     name="BBS_LIST",
 )
 BBS_COLLECTION = ApiEndpoint(
-    cn=BBS_URL + "/post/wapi/getPostFullInCollection",
+    cn=NEW_BBS_URL + "/post/wapi/getPostFullInCollection",
     name="BBS_COLLECTION",
 )
 BBS_DETAIL = ApiEndpoint(
-    cn=BBS_URL + "/post/api/getPostFull?post_id={}",
+    cn=NEW_BBS_URL + "/post/api/getPostFull?post_id={}",
     name="BBS_DETAIL",
 )
 BBS_SHARE = ApiEndpoint(
-    cn=BBS_URL + "/apihub/api/getShareConf?entity_id={}&entity_type=1",
+    cn=NEW_BBS_URL + "/apihub/api/getShareConf?entity_id={}&entity_type=1",
     name="BBS_SHARE",
 )
 BBS_LIKE = ApiEndpoint(
-    cn=f"{BBS_URL}/apihub/sapi/upvotePost",
+    cn=f"{NEW_BBS_URL}/apihub/sapi/upvotePost",
     name="BBS_LIKE",
 )
 
