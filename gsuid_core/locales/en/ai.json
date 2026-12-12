@@ -185,6 +185,7 @@
   "log.ai.cognition_prefetch": "[Cognition] framework prefetched cognition search intent={intent} hits={n}",
   "log.ai.cognition_prefetch_skip": "[Cognition] prefetch skipped: {reason}",
   "log.ai.cognition_rebuild_done": "[Cognition] remount finished hubs={hubs} attachments={attachments}",
+  "log.ai.command_aside_capture_failed": "[命令补充] Failed to capture outbound message, skipped: {error}",
   "log.ai.command_aside_memory_hit": "[命令补充] Memory hit session={session_id} plugin={plugin}",
   "log.ai.command_aside_recorded": "[命令补充] Wrote session {session_id}, shape={shape}, commented={commented}, plugin={plugin}, entry={entry}, silence={silence}, omitted={omitted_images}",
   "log.ai.command_aside_skip": "[命令补充] Skipped: {reason} session={session_id}",

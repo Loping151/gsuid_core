@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 from PIL import Image
 
+from gsuid_core.i18n import t
+from gsuid_core.logger import logger
 from gsuid_core.models import Message
 
 MAX_IMAGE_BYTES = 1_500_000
@@ -62,15 +64,18 @@ async def capture_outbound(message: object) -> None:
     buf = _buffer.get()
     if buf is None:
         return
-    for piece in _flatten(message):
-        if piece.kind == "image" and piece.image is not None and len(piece.image) > MAX_IMAGE_BYTES:
-            compressed = await asyncio.to_thread(_compress_image_data, piece.image, MAX_IMAGE_BYTES)
-            if compressed is None:
-                buf.append(SentPiece(kind="image", omitted=True))
+    try:
+        for piece in _flatten(message):
+            if piece.kind == "image" and piece.image is not None and len(piece.image) > MAX_IMAGE_BYTES:
+                compressed = await asyncio.to_thread(_compress_image_data, piece.image, MAX_IMAGE_BYTES)
+                if compressed is None:
+                    buf.append(SentPiece(kind="image", omitted=True))
+                else:
+                    buf.append(SentPiece(kind="image", image=compressed[0], media_type=compressed[1]))
             else:
-                buf.append(SentPiece(kind="image", image=compressed[0], media_type=compressed[1]))
-        else:
-            buf.append(piece)
+                buf.append(piece)
+    except Exception as e:
+        logger.warning(t("log.ai.command_aside_capture_failed", error=repr(e)))
 
 
 def _shrink(piece: SentPiece) -> SentPiece:
@@ -179,7 +184,7 @@ def _compress_image_data(data: bytes, max_bytes: int = MAX_IMAGE_BYTES) -> tuple
                 val = buf.getvalue()
                 if len(val) <= max_bytes:
                     return val, "image/jpeg"
-    except (OSError, ValueError):
+    except Exception:
         return None
     return None
 
