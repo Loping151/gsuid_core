@@ -711,7 +711,7 @@ class GsUID(BaseIDModel, table=True):
     uid_4: Optional[str] = Field(title="UID4", default=None)
 
     @classmethod
-    @with_session
+    @with_read_session
     async def _get_main_uid(
         cls,
         session: AsyncSession,
@@ -739,10 +739,8 @@ class GsUID(BaseIDModel, table=True):
             return None
 
     @classmethod
-    @with_session
     async def get_main_uid(
         cls,
-        session: AsyncSession,
         uid: str,
         game_name: Optional[str] = None,
     ) -> str:
@@ -753,10 +751,8 @@ class GsUID(BaseIDModel, table=True):
             return uid
 
     @classmethod
-    @with_session
     async def uid_exist(
         cls,
-        session: AsyncSession,
         uid: str,
         game_name: Optional[str] = None,
     ) -> Optional[str]:
