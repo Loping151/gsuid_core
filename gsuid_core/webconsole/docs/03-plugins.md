@@ -29,11 +29,34 @@ GET /api/plugins/list
                     "confirm_message": { "zh-CN": "...", "en-US": "...", "ja-JP": "..." },
                     "icon": "layout-dashboard"
                 }
-            ]
+            ],
+            "is_git": true,
+            "source_kind": "official",
+            "upstream_host": "github.com",
+            "upstream_url": "https://github.com/Genshin-bots/ZZZeroUID",
+            "layout": "nested"
         }
     ]
 }
 ```
+
+> **新增元信息字段**（`GET /api/plugins/list` 与 `GET /api/plugins/{plugin_name}` 均提供，向后兼容）：
+> - `is_git`：是否为具备 `origin` 远端的 Git 插件；
+> - `source_kind`：`official` / `fork` / `third_party` / `git_local_only` / `local`；
+> - `upstream_host` / `upstream_url`：规范化上游域名与仓库地址；
+> - `layout`：`nested` / `full` / `package` / `single` / `unknown`。
+
+### 3.1.1 获取磁盘全量本地插件元信息
+```
+GET /api/plugins/local?fresh=false
+```
+返回 `plugins/` 目录下全部用户插件（含未加载、单下划线禁用与加载失败插件及 `last_error`），用于本地插件管理与排障。
+
+### 3.1.2 手动刷新本地插件元信息中心（管理员）
+```
+POST /api/plugins/refresh
+```
+触发 single-flight 全量磁盘与 commit 重扫，返回 `{ total, git_count, local_count, disabled_count, failed_count }`。
 
 ---
 
@@ -315,3 +338,33 @@ const iconUrl = `/api/plugins/icon/${encodeURIComponent(pluginName)}`;
 ```
 
 > **与 `/api/plugins/list` 的区别**：`/api/plugins/list` 返回的 `icon` 字段是 base64 编码的 Data URI 字符串，适合内联使用；而 `/api/plugins/icon/{name}` 直接返回图片文件，适合通过 URL 引用，可利用浏览器缓存，性能更优。
+
+---
+
+## 3.13 最近使用与最后编辑的插件
+```
+GET /api/plugins/recent
+POST /api/plugins/recent
+```
+
+记录网页控制台插件选择器的最近使用列表（最多保留 16 项，按最近使用时间倒序去重）与最后编辑插件名。保存插件参数、服务配置、SV 配置或重载插件成功后，后端会自动更新 `last_edited_plugin` 与 `recent_plugins`。
+
+**POST 请求体**：
+```json
+{
+    "plugin": "SamplePluginA",
+    "edited": false
+}
+```
+
+**响应**：
+```json
+{
+    "status": 0,
+    "msg": "ok",
+    "data": {
+        "recent_plugins": ["SamplePluginA", "SamplePluginB"],
+        "last_edited_plugin": "SamplePluginA"
+    }
+}
+```

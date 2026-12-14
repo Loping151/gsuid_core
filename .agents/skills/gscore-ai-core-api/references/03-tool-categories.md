@@ -9,8 +9,7 @@
 _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
     "self": {
         "send_message_by_ai": ToolBase(...),
-        "add_once_task": ToolBase(...),       # 定时任务"创建"入口，口语化触发
-        "add_interval_task": ToolBase(...),   # 定时任务"创建"入口，口语化触发
+        "schedule_task": ToolBase(...),       # 定时任务统一"创建"入口（mode=once/interval）
     },
     "buildin": {
         "search_cognition": ToolBase(...),
@@ -48,13 +47,7 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
         "render_markdown_to_image": ToolBase(...),  # 次选；HTML 主路径在 buildin
     },
     "default": {
-        "execute_shell_command": ToolBase(...),
-        "get_current_date": ToolBase(...),
-        "read_file_content": ToolBase(...),
-        "write_file_content": ToolBase(...),
-        "execute_file": ToolBase(...),
-        "diff_file_content": ToolBase(...),
-        "list_directory": ToolBase(...),
+        "_get_current_date": ToolBase(...),
     },
     "my_plugin": {
         "my_custom_tool": ToolBase(...),
@@ -88,7 +81,7 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
 │                                                     │
 │  Self工具（保底，全部加载；另经白名单收敛）:            │
 │  - send_message_by_ai                               │
-│  - add_once_task          - add_interval_task        │
+│  - schedule_task                                    │
 │                                                     │
 │  Buildin工具（保底，全部加载）:                       │
 │  - search_cognition       - web_search_tool          │
@@ -104,13 +97,11 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {
                           │ create_subagent()
                           ▼
 ┌─────────────────────────────────────────────────────┐
-│              子Agent (Sub Agent)                    │
-│          使用 category="default" 的工具              │
+│              子Agent / 能力代理                      │
+│          使用 category="default" / 节点声明工具      │
 │                                                     │
-│  - execute_shell_command  - get_current_date         │
-│  - read_file_content     - write_file_content        │
-│  - execute_file          - diff_file_content         │
-│  - list_directory                                    │
+│  - _get_current_date                                 │
+│  - 插件注册的专属工具（如 GsCoder 的 coder_*）       │
 └─────────────────────────────────────────────────────┘
 ```
 
@@ -138,4 +129,4 @@ async def genshin_query(ctx: RunContext[ToolContext], character: str) -> str:
     ...
 ```
 
-关于保底池的"主Agent 工具集 = 保底池 + 语境池 + 查询池"组合详见 [§5.3 `get_main_agent_tools`](./05-create-agent.md)。
+关于保底池的"主Agent 工具集 = 保底池 + 状态驱动 + 查询池"组合详见 [§5.3 `get_main_agent_tools`](./05-create-agent.md)。

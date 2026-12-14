@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 
 # 单轮节流：弱模型常把 send_message_by_ai 当回复通道一轮连发好几条刷屏。与 scheduler.py
-# add_once_task 同构，key=(session_id, turn_id)，超限直接拒发、提示改用正文输出。
+# schedule_task 同构，key=(session_id, turn_id)，超限直接拒发、提示改用正文输出。
 PER_TURN_SEND_MESSAGE_LIMIT = 2
 _PER_TURN_SEND_MESSAGE_COUNT: Dict[Tuple[str, str], int] = {}
 
@@ -87,41 +87,29 @@ def _is_textish_mime(mime: str) -> bool:
 
 
 async def _resolve_kanban_artifact(res_id: str) -> Optional[Union[bytes, str]]:
-    """解析 ``res_xxx``。bytes=仅图片；str=文本/非图片；None=不存在。
-
-    2026-08-04：text/markdown 落盘被当图片塞多模态 → MiniMax unknown format 整轮 400。
-    """
+    """解析 ``res_xxx``。bytes=仅图片；str=文本/非图片；None=不存在。"""
     if not res_id.startswith("res_"):
         return None
-    try:
-        from gsuid_core.ai_core.planning.models import AIAgentArtifact
-    except ImportError:
-        return None
+    from gsuid_core.ai_core.planning.models import AIAgentArtifact
+
     art = await AIAgentArtifact.get_by_id(res_id)
     if art is None:
         return None
 
     mime = (art.mime or "").lower().strip()
-    is_image_mime = mime.startswith("image/")
-
     if art.payload_path:
         p = Path(art.payload_path)
         if not await asyncio.to_thread(p.exists):
             logger.debug(t("log.ai.buildintools_kanban_artifact_res", res_id=res_id, p0=art.payload_path))
             return None
         data = await asyncio.to_thread(p.read_bytes)
-        # 以魔数为准：只有真图返回 bytes（mime 标 image/* 内容却是 md 时也拒）
         if _looks_like_image_bytes(data):
             return data
-        # 非图：textish / 无 mime → 文本；否则标记串（供上层 str 分支拒绝当图）
-        if _is_textish_mime(mime) or is_image_mime:
+        if _is_textish_mime(mime) or mime.startswith("image/"):
             return data.decode("utf-8", errors="replace")
         return f"[binary non-image artifact mime={mime or 'unknown'} size={len(data)} path={art.payload_path}]"
 
-    if art.payload_inline:
-        # inline 存不了真图，一律当文本
-        return art.payload_inline
-    return None
+    return art.payload_inline or None
 
 
 async def _resolve_file_artifact(res_id: str) -> Tuple[Optional[Path], Optional[str]]:
@@ -194,7 +182,7 @@ def _note_send_block(tool_ctx: ToolContext, reason: str, content: str, *, tool_c
 
 def _refuse_outbound(reason: str) -> str:
     """把拒发原因退回给模型，让它改写后再发。图和字都还没出去。"""
-    from gsuid_core.ai_core.control.reason_text import reason_text
+    from gsuid_core.ai_core.control.directive import reason_text
 
     return f"未发送。{reason_text(reason)}改写后再发。这次的图和字都没有出去。"
 
@@ -210,34 +198,17 @@ async def send_message_by_ai(
     image_id: Optional[Union[List[str], str]] = None,
     file_ids: Optional[Union[List[str], str]] = None,
 ) -> str:
-    """
-    主动发送消息给用户
-
-    支持发送文本消息、图片消息（单张或多张组合）、视频消息、音频消息、文件消息。
-    AI 可以传入 text 和/或 image_ids 和/或 video_id 和/或 audio_id 和/或 file_ids，系统会组合发送。
-
-    **重要**：当其他工具返回 `[视频消息]`/`[图片消息]`/`[语音消息]` 等标记时，
-    表示该媒体已由框架自动发送给用户，**无需再调用本工具重复发送**。
-    本工具仅用于主动补充发送文字说明或追加媒体时使用。
-
-    **资源 ID 必须来自上下文**：image_ids / video_id / audio_id / file_ids 只能填
-    本轮对话中实际出现过的 ID（如 `img_xxxxxxxx`、`res_xxxxxxxx`、`fil_xxxxxxxx`）
-    或图片 URL，**禁止自行构造或猜测**。没有可用资源就只发 text。
+    """发送图文/音视频/文件消息（纯文字直接回复正文，勿重复发已回执媒体，句柄禁臆造）。
 
     Args:
-        ctx: 工具执行上下文（包含bot和ev对象）
-        text: 文本内容，可选
-        image_ids: 图片资源ID或URL列表，可选。支持单个ID（如"img_123"）或列表（如["img_1", "img_2"]）
-        video_id: 视频资源ID，可选，格式通常为"video_xxxxxx"或"img_xxxxxx"
-        audio_id: 音频资源ID，可选，格式通常为"aud_xxxxxxxx"
-        user_id: 可选，目标用户ID，默认为事件关联的用户
-        image_id: 可选，兼容旧参数（单个或多个图片资源ID，等同于 image_ids）
-        file_ids: 文件资源ID列表，可选，单次最多 3 个，单个文件 ≤10MB。
-            只接受 ``fil_xxxxxxxx``（插件经 to_ai 发出登记的原始文件）或
-            ``res_xxxxxxxx``（Kanban 落盘文件 artifact；图片请用 image_ids）。
-
-    Returns:
-        发送结果描述字符串
+        ctx: 上下文
+        text: 文本
+        image_ids: 图片句柄(img_/res_/URL)或列表(≤9)
+        video_id: 视频句柄
+        audio_id: 音频句柄(aud_)
+        user_id: 目标用户ID
+        image_id: 同 image_ids
+        file_ids: 文件句柄(fil_/res_，≤3)
     """
     tool_ctx: ToolContext = ctx.deps
     bot: Optional[Bot] = tool_ctx.bot
@@ -286,58 +257,73 @@ async def send_message_by_ai(
     if pol == "status_ok" and not has_st and not has_media:
         return "⚠️ 用户在追问进度：先 list_my_kanban_tasks / artifact_get_recent 查状态，再发。禁止空口报完成。"
 
-    # 统一输出闸门（尖括号 + OOC …）：打回则 return feedback，放行继续发
-    if text:
-        from gsuid_core.ai_core.output_gate import tool_gate_feedback
-        from gsuid_core.ai_core.agent_run.speech_policy import should_block_user_visible_text
-
-        _ev_text = tool_ctx.ev.raw_text if tool_ctx.ev is not None and tool_ctx.ev.raw_text else ""
-        if text:
-            from gsuid_core.ai_core.angle_bracket_guard import (
-                has_illegal_angle_tags,
-                sanitize_illegal_angle_tags,
-            )
-
-            if has_illegal_angle_tags(text):
-                cleaned = sanitize_illegal_angle_tags(text)
-                if cleaned:
-                    text = cleaned
-        if text:
-            _is_group = bool(tool_ctx.ev is not None and tool_ctx.ev.group_id)
-            _gate_fb, text = tool_gate_feedback(text, tool_ctx.extra, user_text=_ev_text, is_group=_is_group)
-            if _gate_fb is not None:
-                _note_send_block(tool_ctx, "output_gate_tool", text, tool_call_id=call_id)
-                return _gate_fb
-        if text:
-            _blk, _why = should_block_user_visible_text(
-                pol or "free",
-                text,
-                pending_async=False,
-                image_sent=has_media,
-                has_status_tool=has_st,
-                tool_calls_so_far=["send_message_by_ai"],
-                user_text=_ev_text,
-            )
-            if _blk:
-                _note_send_block(tool_ctx, _why, text, tool_call_id=call_id)
-                return _refuse_outbound(_why)
-
-    # 目标用户（§E.3）：默认当前对话者；Event 保证 user_id 存在，不用 getattr 兜底
     ev = tool_ctx.ev
     _wake = extra["delivery_wake"] is True if "delivery_wake" in extra else False
-    if _wake and ev is not None and ev.user_id:
-        target_id = str(ev.user_id)
-        extra["at_user_id"] = target_id
-    else:
-        target_id = user_id or (str(ev.user_id) if ev is not None else "")
-    if text:
-        from gsuid_core.ai_core.persona.settings import persona_name_from_event
-        from gsuid_core.ai_core.agent_run.speech_policy import title_mentioned, non_master_title
+    target_id = (
+        str(ev.user_id)
+        if (_wake and ev is not None and ev.user_id)
+        else (user_id or (str(ev.user_id) if ev is not None else ""))
+    )
 
-        _ban = non_master_title(target_id, persona_name_from_event(ev))
-        if title_mentioned(_ban, text):
-            _note_send_block(tool_ctx, "master_title", text, tool_call_id=call_id)
-            return f"⚠️ 接收人不是主人，台词不能出现「{_ban}」。改写后再发，不要用这个称呼。"
+    # 统一输出闸门（话术策略 + 称呼 + 尖括号 + OOC）：打回则 return feedback，放行继续发
+    if text:
+        from gsuid_core.ai_core.output_gate import pre_send_gate
+        from gsuid_core.ai_core.persona.settings import persona_name_from_event
+        from gsuid_core.ai_core.control.directive import GateDecision
+        from gsuid_core.ai_core.agent_run.speech_policy import (
+            SpeechContext,
+            non_master_title,
+            normalize_speech_policy,
+        )
+
+        _ev_text = ev.raw_text if ev is not None and ev.raw_text else ""
+        from gsuid_core.ai_core.control.angle_guard import (
+            has_illegal_angle_tags,
+            sanitize_illegal_angle_tags,
+        )
+
+        if has_illegal_angle_tags(text):
+            cleaned = sanitize_illegal_angle_tags(text)
+            if cleaned:
+                text = cleaned
+        if text:
+            _persona = persona_name_from_event(ev)
+            _ban = non_master_title(target_id, _persona)
+            _is_group = bool(ev is not None and ev.group_id)
+            _gr = pre_send_gate(
+                text,
+                tool_ctx.extra,
+                user_text=_ev_text,
+                channel="tool",
+                is_group=_is_group,
+                speech_ctx=SpeechContext(
+                    policy=normalize_speech_policy(pol or "free"),
+                    forbid_title=_ban,
+                ),
+            )
+            if _gr.decision is not GateDecision.ALLOW:
+                if _gr.policy == "speech_policy":
+                    _why = _gr.detail or "speech_policy"
+                    _note_send_block(tool_ctx, _why, text, tool_call_id=call_id)
+                    if _why == "master_title":
+                        return f"⚠️ 接收人不是主人，台词不能出现「{_ban}」。改写后再发，不要用这个称呼。"
+                    return _refuse_outbound(_why)
+                _note_send_block(tool_ctx, "output_gate_tool", text, tool_call_id=call_id)
+                if _gr.decision is GateDecision.FALLBACK:
+                    if not _gr.send_text and not _gr.feedback:
+                        text = ""
+                        if not has_media:
+                            return "⚠️ 文本仅含内部控制标签已被清空且无附带媒体，本次未发送；请改用自然口语重写后再发。"
+                    else:
+                        return _gr.feedback or _gr.send_text
+                else:
+                    return _gr.feedback or ""
+            if _gr.send_text:
+                text = _gr.send_text
+
+    # 目标用户（§E.3）：默认当前对话者；delivery_wake 时回填 extra["at_user_id"]
+    if _wake and ev is not None and ev.user_id:
+        extra["at_user_id"] = target_id
     session_id = str(ev.session_id) if ev is not None else (tool_ctx.parent_session_id or "")
 
     for img_id in target_image_ids:
@@ -349,23 +335,53 @@ async def send_message_by_ai(
             )
 
     occupied_res_ids: list[str] = []
+    res_root_map: dict[str, str] = {}
     failed_notes: list[str] = []
     file_failed_notes: list[str] = []
     valid_image_ids: list[str] = []
     valid_file_ids: list[str] = []
 
     async def _claim_res_handle(rid: str, notes: list[str]) -> bool:
-        """res_ 归属 + 二发占位校验；非 res_ 恒放行。拒绝原因写进 notes。"""
+        """res_ 定稿态 + 归属 + 二发占位统一把关；同群已公开交付的产物允许真人显式重发。"""
         if not rid.startswith("res_"):
             return True
+        import time as _time
+
         from gsuid_core.ai_core.outbound import (
             lookup_res_owner,
             res_owner_refusal,
             speaker_may_take_res,
             try_claim_image_delivery,
+            lookup_group_delivery_hit,
         )
 
         looked = await lookup_res_owner(rid)
+        if looked.is_draft:
+            notes.append(f"⚠️ 句柄 {rid} 是已被重渲覆盖的中间草稿，未发送；请改发最终定稿句柄。")
+            return False
+        if looked.task_running:
+            notes.append(f"⚠️ 句柄 {rid} 所属子任务仍在运行自检尚未定稿，完成后框架会自动交付，请勿提前发送半成品。")
+            return False
+
+        # 真人群聊交互轮（非框架回灌、非私聊）且 res_ 已于 ≥120s 前在本群公开交付过 → 允许同群重发。
+        _is_framework_turn = bool(tool_ctx.extra["is_framework"]) if "is_framework" in tool_ctx.extra else False
+        _run_resent_raw = tool_ctx.extra["run_resent_res_ids"] if "run_resent_res_ids" in tool_ctx.extra else None
+        _run_resent: set[str] = _run_resent_raw if isinstance(_run_resent_raw, set) else set()
+        if (
+            not _is_framework_turn
+            and ev is not None
+            and ev.group_id
+            and ev.user_type != "direct"
+            and rid not in _run_resent
+        ):
+            prev_hit = await lookup_group_delivery_hit(ev, rid)
+            if prev_hit is not None and (_time.time() - prev_hit.ts) >= 120:
+                _run_resent.add(rid)
+                tool_ctx.extra["run_resent_res_ids"] = _run_resent
+                if looked.root_task_id:
+                    res_root_map[rid] = looked.root_task_id
+                return True
+
         speaker = str(ev.user_id) if ev is not None and ev.user_id else ""
         if not speaker_may_take_res(looked, speaker):
             logger.warning(
@@ -385,6 +401,8 @@ async def send_message_by_ai(
             return False
         if claim.occupied:
             occupied_res_ids.append(rid)
+        if looked.root_task_id:
+            res_root_map[rid] = looked.root_task_id
         return True
 
     for img_id in target_image_ids:
@@ -425,7 +443,8 @@ async def send_message_by_ai(
                         )
                     )
                     try:
-                        img_data = await RM.get(img_id)
+                        _gid = str(ev.group_id or "") if ev is not None else ""
+                        img_data = await RM.get(img_id, group_id=_gid)
                         media_parts.append(MessageSegment.image(img_data))
                         success_img_ids.append(img_id)
                     except ValueError as e:
@@ -461,16 +480,19 @@ async def send_message_by_ai(
 
                         await release_image_delivery(ev, img_id)
                         occupied_res_ids.remove(img_id)
+                    # 仍有本调用认领的待发图片占用时保留旗标，禁止借文本句柄提前解锁委派
+                    if not occupied_res_ids:
+                        tool_ctx.extra["delivery_has_image"] = False
                     failed_notes.append(
-                        f"❌ 资源ID: {img_id} 是文本类 Kanban artifact（非图片字节），"
-                        f"请用 artifact_get('{img_id}') 取原文后："
-                        f"短文用 text 参数发送，长文/多数据用 render_html_to_image 出图。"
-                        f"要原样发文件请改用 file_ids 参数。"
+                        f"❌ 资源ID: {img_id} 是文本类 Kanban artifact（非光栅图片字节），"
+                        f'请委派 create_subagent(agent_profile="render_agent", task=传入该句柄与事实包) 出图，'
+                        f"短文改用 text 参数，原样发文件改用 file_ids 参数。"
                     )
             else:
                 try:
                     logger.debug(t("log.ai.buildintools_calling_rm_get_2", image_id=img_id))
-                    img_data = await RM.get(img_id)
+                    _gid = str(ev.group_id or "") if ev is not None else ""
+                    img_data = await RM.get(img_id, group_id=_gid)
                     logger.debug(t("log.ai.buildintools_rm_get_succeeded_ok_2", p0=type(img_data)))
                     media_parts.append(MessageSegment.image(img_data))
                     success_img_ids.append(img_id)
@@ -548,18 +570,28 @@ async def send_message_by_ai(
         # 检查出站安全插槽
         media_parts, success_img_ids = await filter_outbound_media_safety(ev, media_parts, success_img_ids)
 
+        from gsuid_core.ai_core.inbox.turn import current_turn
+        from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+        _cur_turn = current_turn()
+        if is_turn_superseded(_cur_turn, ev):
+            return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
+
         _at_raw = tool_ctx.extra["at_user_id"] if "at_user_id" in tool_ctx.extra else None
         _at_uid = str(_at_raw) if isinstance(_at_raw, str) and _at_raw else None
         from gsuid_core.ai_core.agent_run.support import turn_reply_metadata
 
         _meta = turn_reply_metadata(ev)
+        # 工具交付不算人格发言：防收件箱回复计划劫持，时间线渲染为「你[回执]」。
+        _meta["speech_channel"] = "tool_delivery"
         if _at_uid:
             _meta["reply_to_user_id"] = _at_uid
             if ev is None or _at_uid != str(ev.user_id):
                 if "reply_to_user_name" in _meta:
                     del _meta["reply_to_user_name"]
+        text_sent = False
         if text:
-            from gsuid_core.ai_core.utils import send_chat_result
+            from gsuid_core.ai_core.delivery import send_chat_result
 
             _sent_registry = tool_ctx.extra["run_sent_texts"] if "run_sent_texts" in tool_ctx.extra else None
             if isinstance(_sent_registry, set) and text.strip() in _sent_registry:
@@ -572,7 +604,7 @@ async def send_message_by_ai(
                     for _mk, _mv in _mention_raw.items():
                         if isinstance(_mk, str) and isinstance(_mv, str) and _mk and _mv:
                             _mentions[_mk] = _mv
-                await send_chat_result(
+                text_res = await send_chat_result(
                     bot,
                     text,
                     ev=ev,
@@ -580,17 +612,35 @@ async def send_message_by_ai(
                     at_user_id=_at_uid,
                     mention_names=_mentions,
                     extra_metadata=_meta,
+                    audit_outbound=False,
                 )
-                if isinstance(_sent_registry, set):
-                    _sent_registry.add(text.strip())
-                # 发给当前对话者之后，主通道不再复述同一轮。
-                if ev is not None and ev.user_id and target_id == str(ev.user_id):
-                    tool_ctx.extra["direct_user_sent"] = True
-                _at_uid = None
+                text_sent = text_res is not False
+                if is_turn_superseded(_cur_turn, ev):
+                    return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
+                if text_sent:
+                    if isinstance(_sent_registry, set):
+                        _sent_registry.add(text.strip())
+                    _sent_order = tool_ctx.extra["run_sent_order"] if "run_sent_order" in tool_ctx.extra else None
+                    if isinstance(_sent_order, list) and text.strip() not in _sent_order:
+                        _sent_order.append(text.strip())
+                    from gsuid_core.ai_core.agent_run.speech_policy import note_user_replied
+
+                    _replied_uid = target_id or (str(ev.user_id) if ev is not None and ev.user_id else "")
+                    _sent_uids = note_user_replied(tool_ctx.extra, _replied_uid)
+                    _distinct_uids = {str(e.user_id) for e in tool_ctx.events_by_seq.values() if e.user_id}
+                    # 单说话人或合批全员均已收到工具直发后，主通道不再复述同一轮。
+                    if ev is not None and ev.user_id and target_id == str(ev.user_id):
+                        if len(_distinct_uids) <= 1 or _distinct_uids.issubset(_sent_uids):
+                            tool_ctx.extra["direct_user_sent"] = True
+                    _at_uid = None
+
+        if (media_parts or file_msgs) and is_turn_superseded(_cur_turn, ev):
+            return await _abort_send("用户已重跑命令并成功，本次补充发送已取消，请直接输出 <SILENCE>。")
 
         if media_parts:
             from gsuid_core.ai_core.outbound import (
                 topic_from_extra,
+                note_run_image_delivered,
                 set_outbound_image_label,
                 reset_outbound_image_label,
                 format_outbound_image_placeholder,
@@ -608,9 +658,11 @@ async def send_message_by_ai(
             try:
                 await bot.send(_out if len(_out) > 1 else _out[0], extra_metadata=_meta)
                 sent = True
+                for _iid in success_img_ids:
+                    note_run_image_delivered(_iid)
             finally:
                 reset_outbound_image_label(_tok)
-        elif text:
+        elif text_sent:
             sent = True
 
         success_file_ids: list[str] = []
@@ -622,13 +674,29 @@ async def send_message_by_ai(
             success_file_names.append(_fname)
 
         if sent:
+            if _cur_turn is not None:
+                _cur_turn.tool_delivered = True
             from gsuid_core.ai_core.history_format import note_thread_handle
+            from gsuid_core.ai_core.planning.kanban_executor import (
+                mark_root_delivered,
+                claim_inline_delivery,
+                mark_inline_claimed_roots_delivered,
+            )
 
             for hid in (*success_img_ids, video_id, audio_id, *success_file_ids):
                 if hid:
                     note_thread_handle(tool_ctx, hid)
+                    if hid in res_root_map:
+                        claim_inline_delivery(res_root_map[hid])
+                        mark_root_delivered(res_root_map[hid])
+            if text:
+                mark_inline_claimed_roots_delivered(tool_ctx.extra)
             if success_img_ids:
                 extra["image_sent_this_run"] = True
+            if _wake and ev is not None and ev.group_id and target_id and session_id:
+                from gsuid_core.ai_core.followup_window import note_delivery_followup_from_config
+
+                note_delivery_followup_from_config(session_id, target_id)
 
         if throttle_key is not None:
             _PER_TURN_SEND_MESSAGE_COUNT[throttle_key] = _PER_TURN_SEND_MESSAGE_COUNT.get(throttle_key, 0) + 1
@@ -669,64 +737,56 @@ async def send_message_by_ai(
                 _tname = raw_card
 
         _bot_self = str(ev.bot_self_id) if ev is not None and ev.bot_self_id else ""
-        if success_img_ids:
-            for idx, _iid in enumerate(success_img_ids):
-                await record_outbound(
-                    ev=ev,
-                    session_id=session_id,
-                    text=text if idx == 0 else "",
-                    image_id=_iid,
-                    topic=_topic,
-                    target_user=target_id,
-                    target_name=_tname,
-                )
-                if tool_ctx.parent_session_id:
-                    from gsuid_core.ai_core.session_registry import get_ai_session_registry
+        _group_str = str(ev.group_id) if ev is not None and ev.group_id else ""
+        _parent_sess = None
+        if tool_ctx.parent_session_id:
+            from gsuid_core.ai_core.session_registry import get_ai_session_registry
 
-                    _sess = get_ai_session_registry().get_ai_session(tool_ctx.parent_session_id)
-                    if _sess is not None and _sess._session_logger is not None:
-                        _sess._session_logger.log_outbound_audit(
-                            group_id=str(ev.group_id) if ev is not None and ev.group_id else "",
-                            text=text if idx == 0 else "",
-                            image_id=_iid,
-                            topic=_topic,
-                            target_user=target_id,
-                        )
-                await write_decision_memo(
-                    bot_self_id=_bot_self,
-                    text=f"已发 {(_topic or '图')[:12]} {_iid}".strip(),
-                    ref=f"decision:send:{session_id}:{_iid}"[:160],
-                    handle=_iid,
-                    owner_user_id=target_id,
-                )
-        else:
+            _parent_sess = get_ai_session_registry().get_ai_session(tool_ctx.parent_session_id)
+
+        audit_entries = (
+            [(idx == 0, iid) for idx, iid in enumerate(success_img_ids)] if success_img_ids else [(True, "")]
+        )
+        for include_text, _iid in audit_entries:
+            _entry_text = text if include_text else ""
             await record_outbound(
                 ev=ev,
                 session_id=session_id,
-                text=text,
-                image_id="",
+                text=_entry_text,
+                image_id=_iid,
                 topic=_topic,
                 target_user=target_id,
                 target_name=_tname,
             )
-            if tool_ctx.parent_session_id:
-                from gsuid_core.ai_core.session_registry import get_ai_session_registry
+            if _parent_sess is not None and _parent_sess._session_logger is not None:
+                _parent_sess._session_logger.log_outbound_audit(
+                    group_id=_group_str,
+                    text=_entry_text,
+                    image_id=_iid,
+                    topic=_topic,
+                    target_user=target_id,
+                )
+            from gsuid_core.ai_core.outbound import resolve_artifact_semantic_topic
 
-                _sess = get_ai_session_registry().get_ai_session(tool_ctx.parent_session_id)
-                if _sess is not None and _sess._session_logger is not None:
-                    _sess._session_logger.log_outbound_audit(
-                        group_id=str(ev.group_id) if ev is not None and ev.group_id else "",
-                        text=text,
-                        image_id="",
-                        topic=_topic,
-                        target_user=target_id,
-                    )
+            _sem_topic = await resolve_artifact_semantic_topic(_iid, _topic)
+            _who_label = _tname or target_id
+            _cap_snippet = " ".join((_entry_text or "").split())[:60]
+            _memo_bits = [f"发给{_who_label}"]
+            if _sem_topic:
+                _memo_bits.append(_sem_topic)
+            if _cap_snippet and _cap_snippet not in _sem_topic:
+                _memo_bits.append(f"配文：{_cap_snippet}")
+            if _iid:
+                _memo_bits.append(f"({_iid})")
+            _memo_ref = f"decision:send:{_group_str or session_id}:{_iid or 't'}"[:160]
             await write_decision_memo(
                 bot_self_id=_bot_self,
-                text=f"已发 {(_topic or '图')[:12]} {text[:20]}".strip(),
-                ref=f"decision:send:{session_id}:t"[:160],
-                handle="",
-                owner_user_id=target_id,
+                text=" | ".join(_memo_bits),
+                ref=_memo_ref,
+                handle=_iid,
+                owner_user_id="" if _group_str else target_id,
+                group_id=_group_str,
+                title="群交付备忘" if _group_str else "交付备忘",
             )
 
         res_msg = f"消息已发送给用户 {target_id}"

@@ -11,7 +11,6 @@ from gsuid_core.utils.plugins_config.models import (
     GsFloatConfig,
     GsListStrConfig,
 )
-from gsuid_core.ai_core.interaction_scaffold import AMBIENT_MAXLEN_DEFAULT, FOLLOWUP_MAXLEN_DEFAULT
 from gsuid_core.utils.plugins_config.gs_config import GsDivider, StringConfig
 
 AI_CONFIG: Dict[str, GSC] = {
@@ -61,6 +60,20 @@ AI_CONFIG: Dict[str, GSC] = {
         ),
         data="",
     ),
+    "task_model_overrides": GsDictConfig(
+        "按任务覆盖模型",
+        (
+            "高级：为单个任务类型覆盖默认的高级/低级配置。键为任务 ID，值为 [主配置, 备用配置]；"
+            "主配置填 '@high' / '@low' 表示改用该档位，填 'provider++name' 表示指定配置文件。"
+            "请在「任务配置」页的高级面板里编辑"
+        ),
+        {},
+    ),
+    "task_model_graph": GsDictConfig(
+        "任务模型节点图谱",
+        "存储 AI 配置页星型节点路由图谱的星核节点、任务连线、已拆分能力代理与布局坐标。",
+        {},
+    ),
     "embedding_provider": GsStrConfig(
         "嵌入模型服务提供方",
         "指定嵌入模型提供方",
@@ -86,9 +99,22 @@ AI_CONFIG: Dict[str, GSC] = {
     "websearch_provider": GsStrConfig(
         "网络搜索服务提供方（主用）",
         "指定网络搜索的主用提供方。未配置或主用无 Key 时走 AnySearch 匿名额度。"
+        "Parallel 无需 API Key，选用后会将搜索词发送给 Parallel。"
+        "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
-        options=["AnySearch", "Firecrawl", "DeepSeek", "Tavily", "Jina", "Exa", "MCP"],
+        options=[
+            "AnySearch",
+            "Firecrawl",
+            "DeepSeek",
+            "Tavily",
+            "Jina",
+            "Exa",
+            "MCP",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+        ],
     ),
     "websearch_lb_strategy": GsStrConfig(
         "网络搜索多源策略",
@@ -99,17 +125,31 @@ AI_CONFIG: Dict[str, GSC] = {
     "websearch_fallback_order": GsListStrConfig(
         "网络搜索备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用源）。留空则自动收集已配置源"
-        "（顺序：AnySearch → Firecrawl → DeepSeek → Tavily → Exa → Jina → MCP）",
+        "（顺序：AnySearch → Firecrawl → DeepSeek → Tavily → Exa → Jina → MCP；"
+        "Keenable、Parallel 和 SpecStream 需手动加入备用顺序或设为主用）",
         [],
-        options=["AnySearch", "Firecrawl", "DeepSeek", "Tavily", "Jina", "Exa", "MCP"],
+        options=[
+            "AnySearch",
+            "Firecrawl",
+            "DeepSeek",
+            "Tavily",
+            "Jina",
+            "Exa",
+            "MCP",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+        ],
     ),
     "webfetch_provider": GsStrConfig(
         "网页抓取服务提供方（主用）",
         "Jina：经 r.jina.ai 读取（API Key 可选）；DeepSeek：经 DeepSeek Fetch API 抓取；"
         "Exa：经 Exa Contents 读取这个 URL 的正文（用 exa_config 的 Key）；"
+        "AnySearch：经 AnySearch Extract 读取正文（用 anysearch_config 的 Key，可匿名）；"
+        "Keenable：经 Keenable /v1/fetch 抓取 Markdown（用 keenable_config 的 Key，可无 Key 走公开端点）；"
         "local：本机直连抓取并转 Markdown。多源策略非「无」时，失败会按备用顺序切换",
         "Jina",
-        options=["Jina", "DeepSeek", "Exa", "local"],
+        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
     ),
     "webfetch_lb_strategy": GsStrConfig(
         "网页抓取多源策略",
@@ -121,7 +161,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "网页抓取备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用）。默认 local",
         ["local"],
-        options=["Jina", "DeepSeek", "Exa", "local"],
+        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
     ),
     "render_image_sources": GsListStrConfig(
         "出图配图来源",
@@ -183,8 +223,8 @@ AI_CONFIG: Dict[str, GSC] = {
     "follow_up_window": GsIntConfig(
         "免唤醒续聊窗口(秒)",
         "用户用@/关键词/私聊激活AI后, 在此秒数内该用户的后续群聊消息即使不带触发词也会进入AI(软触发); "
-        "窗口从最近一次硬触发起算, 续聊回复不会续期。设为0关闭该功能。"
-        "软触发消息会先经过沉默门判定(默认偏沉默, 仅明确接续才放行)",
+        "窗口按上次成功回复起算空闲超时, 受总时长上限与最大回复次数双重限制, 连续静默3次提前关闭。设为0关闭。"
+        "软触发消息会先经过旁听协议与沉默判定(默认偏沉默, 仅明确接续才开口)",
         45,
         options=[0, 30, 45, 60, 120, 180],
     ),
@@ -200,13 +240,6 @@ AI_CONFIG: Dict[str, GSC] = {
         "直到该用户再次 @、关键词或私聊。设为 0 表示不限制。默认 2 次。",
         2,
         options=[1, 2, 3, 5],
-    ),
-    "follow_up_debounce_seconds": GsFloatConfig(
-        "免唤醒续聊防抖合并缓冲(秒)",
-        "群聊中同一用户在续聊窗口内连发短消息时，等待合并的缓冲时间（秒）。硬触发不进缓冲。设为0关闭合并。",
-        3.0,
-        min_value=0.0,
-        max_value=10.0,
     ),
     "spMode": GsDivider(
         "Agent 特殊模式",
@@ -237,11 +270,10 @@ AI_CONFIG: Dict[str, GSC] = {
     ),
     "agent_max_history": GsIntConfig(
         "对话历史保留条数",
-        "单会话注入模型的最大历史消息条数。工具型 run 单轮产生 10+ 条消息, 过小会导致"
-        "几乎每轮触发 compact、provider 前缀缓存反复失效(方案五); 调大可记住更多上文、"
-        "减少 compact, 但更费 Token、也更易超出模型上下文",
-        50,
-        options=[10, 15, 20, 30, 50, 80],
+        "单会话注入模型的最大历史消息条数。默认 15 兼顾上下文连续性与 Token 成本；"
+        "调大可记住更多上文，但在群聊间隔超 30 分钟缓存过期后显著拉高输入成本",
+        15,
+        options=[10, 15, 20, 30, 40, 50, 80, 120],
     ),
     "suppress_intermediate_text": GsBoolConfig(
         "抑制中间文本",
@@ -249,87 +281,15 @@ AI_CONFIG: Dict[str, GSC] = {
         "无 ToolCall 的终局开口。内容仍走已有闸门。调用方显式传 True 时仍强制抑制。修改后即时生效",
         True,
     ),
-    "session_tool_ceiling": GsIntConfig(
-        "会话工具名硬顶",
-        "主会话工具名列表上限; 超顶拒新名、不 evict。修改后即时生效",
-        24,
-        options=[12, 16, 24, 32, 48],
-    ),
-    "group_session_tool_ceiling": GsIntConfig(
-        "群聊会话工具名硬顶",
-        "群聊瘦核下的工具名上限; 超顶拒新名、不 evict。闲聊保持瘦核, 有持久实体时才 append。修改后即时生效",
-        20,
-        options=[12, 16, 20, 24, 32],
-    ),
-    "main_channel_visible_limit": GsIntConfig(
-        "主通道单轮出站上限",
-        "本项管模型单轮能发几段 TextPart（委派开场句 + 终局各占一格）。"
-        "一段拆几条由人格「说话强度」决定，两闸相乘。修改后即时生效",
-        2,
-        options=[1, 2, 3, 4, 5, 6],
-    ),
     "group_lurk_mode": GsBoolConfig(
         "群聊未点名默认静默",
-        "开启后群聊未点名且非主人/呼名/省略跟进/活跃任务时默认 SILENCE。不含 soft_continue。默认关闭。修改后即时生效",
+        "开启后群聊未点名且非主人/呼名/省略跟进/活跃任务时默认 SILENCE。默认关闭。修改后即时生效",
         False,
-    ),
-    "group_at_list_max": GsIntConfig(
-        "群聊 at 列表展开上限",
-        "at_list 超过该长度则拒绝扩写点名, 只记条数。修改后即时生效",
-        8,
-        options=[4, 8, 12, 16],
-    ),
-    "group_repeat_body_n": GsIntConfig(
-        "同人短窗同文重复次数",
-        "同一用户短窗内相同正文达到该次数则本轮 SILENCE。修改后即时生效",
-        3,
-        options=[2, 3, 5, 8],
-    ),
-    "heartbeat_hook_require_human_span": GsBoolConfig(
-        "巡检话头必须引用人类原句",
-        "开启后 context_hook 对不上近窗人类句或刚完成的事则沉默。修改后即时生效",
-        True,
-    ),
-    "heartbeat_repeat_window": GsIntConfig(
-        "巡检近窗去重条数",
-        "与最近 N 条主动正文过相似则沉默。修改后即时生效",
-        8,
-        options=[4, 6, 8, 12],
-    ),
-    "thinking_text_max": GsIntConfig(
-        "thinking 蒸馏字数上限",
-        "hook_ctx.thinking_text 取 thinking 尾部的最大字数。修改后即时生效",
-        2000,
-        options=[500, 1000, 2000, 4000],
-    ),
-    "remember_fact_trunc": GsIntConfig(
-        "短工具回执 FACT 截断字数",
-        "未落盘的短工具回执写入 FACT 时的摘要截断长度。修改后即时生效",
-        200,
-        options=[80, 120, 200, 400],
-    ),
-    "outbound_topic_n": GsIntConfig(
-        "出站 topic 缺省字数",
-        "record_outbound 的 topic 为空时, 用可见文本前 N 字。修改后即时生效",
-        12,
-        options=[8, 12, 16, 24],
-    ),
-    "capability_roster_line_max": GsIntConfig(
-        "能力花名册单行字数上限",
-        "system 花名册每行 when_to_use 上限；不截断丢节点。详情走 capability_map。修改后下次新建会话生效",
-        45,
-        options=[45, 60, 80, 120, 200],
     ),
     "mcp_profile_llm_enable": GsBoolConfig(
         "MCP 中文介绍 LLM 补全",
         "注册 MCP 服务后若缺中文描述, 后台调用高级模型生成中文能力说明供路由使用; 关闭则只用拼接文案",
         True,
-    ),
-    "mcp_profile_llm_timeout_sec": GsIntConfig(
-        "MCP 介绍生成超时(秒)",
-        "MCP 中文介绍单次 LLM 调用超时时间, 超时只影响生成质量, 不影响工具注册",
-        60,
-        options=[30, 60, 90, 120],
     ),
     "agent_max_run_attempts": GsIntConfig(
         "核心请求重试次数",
@@ -366,7 +326,7 @@ AI_CONFIG: Dict[str, GSC] = {
     # 安全防线（见 docs/SESSION_LOG_SECURITY_FINDINGS_20260707.md）
     "SecurityGuard": GsDivider(
         "安全防线",
-        "输出出戏防火墙 / 内容守卫 / 好感度约束",
+        "输出出戏防火墙 / 内容守卫 / 好感度总开关",
         "安全防线",
     ),
     "output_firewall_enable": GsBoolConfig(
@@ -392,77 +352,14 @@ AI_CONFIG: Dict[str, GSC] = {
         "开启后, 群消息中疑似'伪造工具返回'的文本会被降权标注, 防止粘贴伪造结果注入",
         True,
     ),
-    "favor_floor": GsIntConfig(
-        "好感度下限",
-        "好感度可达的最小值(clamp), 防止越界无限下跌",
-        -100,
-        options=[-100, -50, -200],
-    ),
-    "favor_ceil": GsIntConfig(
-        "好感度上限",
-        "好感度可达的最大值(clamp), 防止越界无限上涨",
-        100,
-        options=[100, 150, 200],
-    ),
-    "favor_daily_decay": GsIntConfig(
-        "好感度闲置衰减步长",
-        "闲置超过'闲置衰减天数'的用户每日向中性(0)回归的步长, 0=不衰减。活跃用户不衰减",
-        1,
-        options=[0, 1, 2, 3],
-    ),
-    "Relationship": GsDivider(
-        "关系温度(好感度)引擎",
-        "好感度 = 人格对'这个人'的长期关系温度: 由互动质量与越界行为驱动, 不是聊天条数",
-        "关系温度(好感度)引擎",
-    ),
     "favor_engine_enable": GsBoolConfig(
         "关系引擎总开关",
         "关闭则只读不写(管理员 set_user_favorability 工具除外), 用于回滚",
         True,
     ),
-    "favor_idle_days": GsIntConfig(
-        "闲置衰减天数",
-        "距最近一次正向互动超过该天数才开始每日衰减; 天天水群的用户不会被衰减掉档",
-        3,
-        options=[1, 3, 7, 14],
-    ),
-    "favor_daily_gain_cap": GsIntConfig(
-        "每日增益上限",
-        "同一用户单日最多涨多少好感, 防止'聊得多就涨满'",
-        3,
-        options=[1, 2, 3, 5],
-    ),
-    "favor_session_gain_cap": GsIntConfig(
-        "会话窗增益上限",
-        "同一用户在'会话窗分钟数'内普通正信号最多涨多少",
-        1,
-        options=[1, 2, 3],
-    ),
-    "favor_session_window_minutes": GsIntConfig(
-        "会话窗分钟数",
-        "普通正信号的节流窗口长度(分钟)",
-        30,
-        options=[15, 30, 60],
-    ),
-    "favor_high_zone_diminish": GsBoolConfig(
-        "高分段递减",
-        "开启后 familiar 及以上区间忽略普通正信号, 只保留显著正信号",
-        True,
-    ),
-    "favor_meaningful_min_len": GsIntConfig(
-        "有内容对话最小字数",
-        "闲聊轮要被算作'当日首次有内容'所需的最小文本长度",
-        12,
-        options=[8, 12, 20],
-    ),
-    "favor_care_signal_enable": GsBoolConfig(
-        "正向照顾信号",
-        "开启后'分享情绪/身体状况且本轮履约'可 +1; 关闭则只保留负向规则与当日首次有内容",
-        True,
-    ),
     "OutputRendering": GsDivider(
         "长文本呈现",
-        "长 markdown 整篇出图, 防止 agent 长报告按空行拆成几十条刷屏群聊",
+        "长 markdown 整篇出图兜底",
         "长文本呈现",
     ),
     "render_long_markdown_as_image": GsBoolConfig(
@@ -472,18 +369,6 @@ AI_CONFIG: Dict[str, GSC] = {
         "未启用出图或没交出图片时，才用 render_md_to_bytes。"
         "默认关闭，避免主人格浅分析被渲成丑图。判定刻意保守。",
         False,
-    ),
-    "markdown_image_min_chars": GsIntConfig(
-        "整篇出图最小字符数",
-        "文本短于该字符数一律不出图(仍按空行拆条连发), 避免把简短回复也变成图片",
-        400,
-        options=[210, 300, 400, 500, 800],
-    ),
-    "markdown_image_max_width": GsIntConfig(
-        "整篇出图最大宽度",
-        "长 markdown 渲染成图片时的最大宽度(像素); 表格列很多时可调大",
-        760,
-        options=[600, 760, 900, 1080],
     ),
     "ToolTuning": GsDivider(
         "工具检索装配调参",
@@ -519,35 +404,6 @@ AI_CONFIG: Dict[str, GSC] = {
         "知识库混合检索 dense 分支的余弦下限(方案六): 挡住跨域低相关条目(如金融问题召回"
         "游戏词条)。只作用于 dense 分支, BM25 精确词命中不受影响; 调高更严、调低更宽",
         0.35,
-    ),
-    "web_search_default_limit": GsIntConfig(
-        "Web搜索默认结果数",
-        "web_search_tool 未显式指定时返回的搜索结果条数默认值",
-        10,
-        options=[5, 10, 15, 20],
-    ),
-    "InteractionScaffold": GsDivider(
-        "交互脚手架调参",
-        "C-1~C-3 交互脚手架的触发阈值(默认值按评测分布标定, 上线后按[Scaffold]日志的生产分布重标)",
-        "交互脚手架调参",
-    ),
-    "scaffold_followup_max_len": GsIntConfig(
-        "省略式跟进最长字数",
-        "C-1省略式跟进判定的消息字数上限, 超过视为有独立语义的实质发言不触发",
-        FOLLOWUP_MAXLEN_DEFAULT,
-        options=[16, 24, 32, 48],
-    ),
-    "scaffold_ambient_max_len": GsIntConfig(
-        "催被@者短句字数上限",
-        "C-3扩展判定(上一条@了别人,本条为短促催促)的字数上限, 超过视为实质发言不封工具",
-        AMBIENT_MAXLEN_DEFAULT,
-        options=[12, 20, 28, 40],
-    ),
-    "history_merge_window": GsIntConfig(
-        "同人连发合并窗口(秒)",
-        "历史渲染时同一用户在窗口内的相邻消息合并为一个发言块; 块跨度受此上限约束(时间失真上限=窗口值)",
-        120,
-        options=[60, 120, 180, 300],
     ),
     "AgentKits": GsDivider(
         "Agent 套件与 Hook 总线",
@@ -686,6 +542,72 @@ EXA_CONFIG: Dict[str, GSC] = {
     ),
 }
 
+SPECSTREAM_CONFIG: Dict[str, GSC] = {
+    "api_key": GsListStrConfig(
+        "SpecStream API密钥",
+        "指定 SpecStream Search API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
+        "请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。支持多 Key 池轮询",
+        [],
+        options=[],
+        secret=True,
+    ),
+    "max_results": GsIntConfig(
+        "最大搜索结果数",
+        "GET /v1/web-search 的 num，默认 10，范围 1–20",
+        10,
+        max_value=20,
+        options=[5, 10, 15, 20],
+    ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 SpecStream Search API 的超时时间，默认 30 秒，范围 5–60 秒",
+        30,
+        max_value=60,
+        options=[10, 15, 20, 30, 45, 60],
+    ),
+    "speed": GsStrConfig(
+        "搜索档位",
+        "default：标准档，结果更完整；fast：低延迟档，更快返回结果与摘要",
+        "default",
+        options=["default", "fast"],
+    ),
+}
+
+KEENABLE_CONFIG: Dict[str, GSC] = {
+    "api_key": GsListStrConfig(
+        "Keenable API密钥（可选）",
+        "可留空，走公开端点 /v1/search/public 与 /v1/fetch/public；填写后使用带 Key 的 /v1/search 与 /v1/fetch"
+        "（仅读取本配置，不读环境变量）。请前往 https://keenable.ai 获取 API Key。"
+        "无效 Key 不会回落匿名。支持多 Key 池轮询",
+        [],
+        options=[],
+    ),
+    "max_results": GsIntConfig(
+        "最大搜索结果数",
+        "POST /v1/search 的 max_results，默认 10，范围 1–50",
+        10,
+        max_value=50,
+        options=[5, 10, 15, 20, 50],
+    ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 Keenable Search / Fetch 的超时时间",
+        20,
+        options=[10, 15, 20, 30, 45, 60],
+    ),
+    "mode": GsStrConfig(
+        "搜索模式",
+        "pro：深度检索与更佳排序（默认）；realtime：最低延迟响应",
+        "pro",
+        options=["pro", "realtime"],
+    ),
+    "fetch_live": GsBoolConfig(
+        "抓取实时回源(live)",
+        "为 True 时从目标站点实时抓取（不读 Keenable 索引缓存），默认 False",
+        False,
+    ),
+}
+
 ANYSEARCH_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "AnySearch API密钥",
@@ -703,7 +625,7 @@ ANYSEARCH_CONFIG: Dict[str, GSC] = {
     ),
     "timeout": GsIntConfig(
         "请求超时(秒)",
-        "调用 api.anysearch.com/v1/search 的超时时间",
+        "调用 api.anysearch.com /v1/search 与 /v1/extract 的超时时间",
         30,
         options=[10, 15, 20, 30, 45, 60],
     ),
@@ -892,12 +814,14 @@ WEB_FETCH_CONFIG: Dict[str, GSC] = {
 LOCAL_EMBEDDING_CONFIG: Dict[str, GSC] = {
     "embedding_model_name": GsStrConfig(
         "指定嵌入模型名称",
-        "本地 fastembed 模型。bge-small-en-v1.5 为 384 维英文模型，中文工具召回由 CJK-BM25 补齐",
+        "本地 fastembed 模型。bge-small-en-v1.5 为 384 维英文模型，中文工具召回由 CJK-BM25 补齐；"
+        "minishlab/potion-multilingual-128M 为 256 维多语言静态嵌入，NumPy 查表无 ONNX 内存池膨胀",
         "BAAI/bge-small-en-v1.5",
         options=[
             "jinaai/jina-embeddings-v2-base-zh",
             "BAAI/bge-small-zh-v1.5",
             "BAAI/bge-small-en-v1.5",
+            "minishlab/potion-multilingual-128M",
         ],
     ),
     "embedding_modalities": GsListStrConfig(
@@ -1055,6 +979,31 @@ MEMORY_CONFIG: Dict[str, GSC] = {
         "按人格配置",
         options=["按人格配置", "全部群聊"],
     ),
+    "external_bot_ids": GsListStrConfig(
+        "同群外部机器人账号列表",
+        "同群其他机器人的平台用户 ID（如 QQ 号）；前缀 `!账号ID` 表示显式豁免自动识别。"
+        "外部 Bot 消息保留在短期会话历史供当场引用，但拦截在唤醒、长期记忆与图片记忆之外",
+        [],
+        options=[],
+    ),
+    "window_max_messages": GsIntConfig(
+        "记忆聚合单窗消息上限",
+        "单个摄入窗口最多聚合的消息条数，放宽至 50 条以保留完整多轮对话语境",
+        50,
+        options=[28, 40, 50, 65, 80],
+    ),
+    "window_idle_seconds": GsIntConfig(
+        "记忆聚合空闲刷盘秒数",
+        "群聊安静超过该秒数且累积满 6 条消息后触发刷盘（默认 480 秒即 8 分钟），避免短暂停顿切碎对话",
+        480,
+        options=[180, 300, 480, 600, 900],
+    ),
+    "window_max_age_seconds": GsIntConfig(
+        "记忆聚合窗口最长驻留秒数",
+        "窗口内自首条消息起算的最长等待秒数，超过则强制刷盘（默认 3600 秒即 1 小时）",
+        3600,
+        options=[1800, 3600, 7200],
+    ),
     "MemoryRecall": GsDivider(
         "记忆检索设置",
         "记忆检索设置",
@@ -1068,15 +1017,17 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     ),
     "memory_inject_max_chars": GsIntConfig(
         "记忆注入字符预算",
-        "单次注入对话上下文的记忆文本最大字符数, 调大可保留更多历史但更费 Token",
-        8000,
+        "单次注入对话上下文的记忆文本严格字符上限（无隐藏宽档特判），调大可保留更多历史但更费 Token",
+        2000,
         options=[800, 2000, 4000, 8000, 16000],
     ),
-    "memory_inject_wide_chars": GsIntConfig(
-        "记忆注入宽档预算",
-        "逐份材料覆盖 / 排序摘要长时序题的记忆整块上限, 不低于上面的常规预算。GSUID_MEMORY_INJECT_WIDE_CHARS 可覆盖",
-        48000,
-        options=[16000, 28000, 48000, 64000, 96000],
+    "memory_relevance_floor": GsFloatConfig(
+        "记忆检索相关度下限",
+        "记忆检索相关度门阈值（开启 Reranker 时作用于 rerank 分，未开启时作用于原始余弦分）；"
+        "低于该值且未命中 FTS 精确词面的条目不注入（bge-small-zh 校准默认 0.45）",
+        0.45,
+        min_value=0.0,
+        max_value=1.0,
     ),
     "session_gap_seconds": GsIntConfig(
         "Session 切分静默阈值（秒）",
@@ -1104,9 +1055,9 @@ MEMORY_CONFIG: Dict[str, GSC] = {
     ),
     "fact_max_inject": GsIntConfig(
         "核心事实单次注入条数上限",
-        "单次回复最多注入的核心事实条数; 与字符预算双限取严, 防止大量短句占满上下文",
-        12,
-        options=[6, 12, 20, 30],
+        "检索与面板展开时单次最多注入的核心事实条数；主会话 H05 自动注入再按 ≤5 条封顶取严，防止大量短句占满上下文",
+        8,
+        options=[3, 5, 8, 12, 20],
     ),
     "preference_max_per_context": GsIntConfig(
         "偏好单能力域保留上限",
@@ -1126,16 +1077,6 @@ MEMORY_CONFIG: Dict[str, GSC] = {
         "命中纠错意图的 scope 走优先 flush 快路径(带去抖), 让数分钟内的'下一次'请求即可召回纠错偏好, "
         "而非等聚合大窗。关闭则纠错偏好随常规摄入窗口落库",
         True,
-    ),
-    "MemoryExtra": GsDivider(
-        "记忆其他设置",
-        "记忆其他设置",
-        "记忆其他设置",
-    ),
-    "eval_mode": GsBoolConfig(
-        "记忆评测模式",
-        "指定是否启用记忆评测模式, 启用后跳过预测误差降级并在评测结束时统一执行故事线归并",
-        False,
     ),
 }
 
@@ -1180,6 +1121,18 @@ exa_config = StringConfig(
     "GsCore AI Exa搜索配置",
     get_res_path("ai_core") / "exa_config.json",
     EXA_CONFIG,
+)
+
+specstream_config = StringConfig(
+    "GsCore AI SpecStream搜索配置",
+    get_res_path("ai_core") / "specstream_config.json",
+    SPECSTREAM_CONFIG,
+)
+
+keenable_config = StringConfig(
+    "GsCore AI Keenable搜索抓取配置",
+    get_res_path("ai_core") / "keenable_config.json",
+    KEENABLE_CONFIG,
 )
 
 anysearch_config = StringConfig(

@@ -1,15 +1,27 @@
+from __future__ import annotations
+
+import sys
 import asyncio
 import inspect
-from typing import Dict, List, Tuple, Union, TypeVar, Callable, Optional, Awaitable, cast, overload, get_type_hints
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    List,
+    Tuple,
+    Union,
+    TypeVar,
+    Callable,
+    Optional,
+    Awaitable,
+    cast,
+    overload,
+    get_type_hints,
+)
 from pathlib import Path
-
-from pydantic_ai import RunContext, ToolReturn
-from pydantic_ai.tools import Tool
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.segment import Message
-from gsuid_core.ai_core.utils import handle_tool_result
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.tool_health import (
     is_tool_frozen,
@@ -18,6 +30,9 @@ from gsuid_core.ai_core.tool_health import (
 )
 
 from .models import ToolBase, ImageEntity, KnowledgeBase, KnowledgePoint, ManualKnowledgeBase, ManualKnowledgeUpdate
+
+if TYPE_CHECKING:
+    from pydantic_ai import RunContext, ToolReturn
 
 _PARAM_ERROR_HINTS: Dict[str, str] = {
     "render_chart_spec": '⚠️ 缺少 data。正确格式：data=[{"label":"A","value":1}, ...]',
@@ -48,36 +63,48 @@ def _param_error_hint(tool_name: str, raw_result: str) -> str:
 
 # 工具函数返回契约：str/Message/bytes 经 handle_tool_result 序列化；
 # ToolReturn 原样透传 pydantic_ai（多模态内容注入会话，如 read_image 直投）
-ToolFunc = Callable[..., Awaitable[Union[str, Message, bytes, ToolReturn]]]
+ToolFunc = Callable[..., Awaitable[Union[str, Message, bytes, "ToolReturn"]]]
 F = TypeVar("F", bound=ToolFunc)
 
 # 定义 check_func 的类型 - 支持同步和异步函数
 CheckFunc = Callable[..., Union[Tuple[bool, str], Awaitable[Tuple[bool, str]]]]
 
 
-def _get_plugin_name_from_module(module_path: str) -> str:
-    """根据模块路径获取插件名称
-
-    Args:
-        module_path: 函数的模块路径，例如 gsuid_core.ai_core.buildin_tools.web_search
-
-    Returns:
-        插件名称，如果在plugins下则返回插件文件夹名，否则返回"core"
-    """
-    parts = module_path.split(".")
-    # 查找 gsuid_core.plugins 的位置
+def _plugin_name_from_source_file(func: Optional[Callable[..., object]]) -> str:
+    """从函数源码路径提取 plugins/<Name>，兼容顶层包导入且防父目录同名 plugins 误命中。"""
+    if func is None:
+        return ""
     try:
-        plugins_idx = parts.index("plugins")
-        if plugins_idx >= 0 and plugins_idx < len(parts) - 1:
-            # 返回 plugins 后的第一个文件夹名称
-            return parts[plugins_idx + 1]
-    except ValueError:
-        pass
+        src = inspect.getsourcefile(func) or inspect.getfile(func)
+    except (OSError, TypeError):
+        return ""
+    if not src:
+        return ""
+    parts = Path(src).resolve().parts
+    for require_core_parent in (True, False):
+        for i in range(len(parts) - 2, -1, -1):
+            if parts[i] != "plugins":
+                continue
+            if require_core_parent and (i == 0 or parts[i - 1] != "gsuid_core"):
+                continue
+            name = parts[i + 1][:-3] if parts[i + 1].endswith(".py") else parts[i + 1]
+            if name and not name.startswith("_") and name != "gsuid_core":
+                return name
+    return ""
 
-    # 如果不在plugins下，检查是否在 gsuid_core 目录下（核心模块）
+
+def _get_plugin_name_from_module(module_path: str, func: Optional[Callable[..., object]] = None) -> str:
+    """根据模块路径与源码路径获取插件名称；buildin_plugins 保持 core 归属。"""
+    parts = module_path.split(".")
+    if "plugins" in parts:
+        idx = parts.index("plugins")
+        if idx + 1 < len(parts) and parts[idx + 1]:
+            return parts[idx + 1]
     if "gsuid_core" in parts:
         return "core"
-
+    from_file = _plugin_name_from_source_file(func)
+    if from_file:
+        return from_file
     return "unknown"
 
 
@@ -86,11 +113,248 @@ _CORE_ONLY_CATEGORIES = frozenset({"self", "buildin", "meta"})
 
 # 工具注册表: Dict[分类名, Dict[工具名, ToolBase]]
 _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {}
+
+# 服务工具集最近一次注册/重注册时间；旧自述召回按此截断（§4.7）。
+service_changed_at: Dict[str, float] = {}
+
+
+def note_service_changed(service: str) -> None:
+    import time as _time
+
+    service_changed_at[service] = _time.time()
+
+
 _ENTITIES: List[Union[KnowledgePoint, KnowledgeBase, ImageEntity]] = []  # 来自插件注册的知识和图片
 _MANUAL_ENTITIES: List[ManualKnowledgeBase] = []  # 手动添加的知识，不会自动同步
 _IMAGE_ENTITIES: List[ImageEntity] = []  # 来自插件注册的图片
 # 别名注册表 {scope: {别名: [正式名, ...]}}，隔离同名别名并支持一对多映射。
 _ALIASES: Dict[str, Dict[str, List[str]]] = {}
+
+
+def _mark_evidence_error() -> None:
+    from gsuid_core.ai_core.evidence.capture import current_evidence_mark
+
+    mark = current_evidence_mark()
+    if mark is not None:
+        mark.outcome_hint = "error"
+
+
+async def run_tool_check_func(
+    check_func: CheckFunc,
+    ctx: RunContext[ToolContext],
+    check_kwargs: Optional[Dict[str, object]] = None,
+) -> Tuple[bool, str]:
+    """统一执行工具权限/前置检查函数，供 @ai_tools、MCP 包装与 call_tool 复用。"""
+    check_sig = inspect.signature(check_func)
+    check_call_kwargs: Dict[str, object] = {}
+    for pname, param in check_sig.parameters.items():
+        anno_str = str(param.annotation)
+        if "RunContext" in anno_str:
+            check_call_kwargs[pname] = ctx
+        elif "ToolContext" in anno_str:
+            check_call_kwargs[pname] = ctx.deps
+        elif "Event" in anno_str:
+            check_call_kwargs[pname] = ctx.deps.ev
+        elif "Bot" in anno_str:
+            check_call_kwargs[pname] = ctx.deps.bot
+        elif pname == "ctx":
+            check_call_kwargs[pname] = ctx
+        elif pname == "deps":
+            check_call_kwargs[pname] = ctx.deps
+        elif pname in ("ev", "event"):
+            check_call_kwargs[pname] = ctx.deps.ev
+        elif pname == "bot":
+            check_call_kwargs[pname] = ctx.deps.bot
+
+    final_check_kwargs = {**check_call_kwargs, **(check_kwargs or {})}
+    check_result = check_func(**final_check_kwargs)
+    if asyncio.iscoroutine(check_result):
+        is_passed, message = await check_result
+        return bool(is_passed), str(message)
+    if isinstance(check_result, Tuple):
+        return bool(check_result[0]), str(check_result[1])
+    logger.warning(t("log.register.ai_tools_decorator_check"))
+    return False, "@ai_tools 装饰器 check_func 存在问题, 请开发者检查"
+
+
+async def execute_guarded_tool(
+    name: str,
+    ctx: RunContext[ToolContext],
+    call: Callable[[], Awaitable[object]],
+    *,
+    call_with_ctx: Optional[Callable[[RunContext[ToolContext]], Awaitable[object]]] = None,
+    check_func: Optional[CheckFunc] = None,
+    check_kwargs: Optional[Dict[str, object]] = None,
+    timeout: Optional[float] = 60.0,
+    approval: Optional[str] = None,
+    approval_args_repr: str = "",
+    track_health: bool = True,
+    raw_passthrough: bool = False,
+    background: bool = False,
+    background_grace: float = 5.0,
+    background_label: str = "",
+    background_args_key: str = "",
+) -> Union[str, bytes, "ToolReturn"]:
+    """统一工具执行脊柱：check_func → 熔断门 → 审批闸 → 超时/后台宽限 → 健康度与结果归一化。"""
+    from pydantic_ai import ToolReturn
+
+    from gsuid_core.ai_core.delivery import handle_tool_result
+
+    if check_func is not None:
+        is_passed, message = await run_tool_check_func(check_func, ctx, check_kwargs)
+        if not is_passed:
+            _mark_evidence_error()
+            return message
+
+    if track_health and is_tool_frozen(name):
+        _mark_evidence_error()
+        from gsuid_core.ai_core.tool_health import frozen_tool_reply
+
+        need = ctx.deps.ev.raw_text or "" if ctx.deps.ev is not None else ""
+        return await frozen_tool_reply(name, ctx.deps.extra, need)
+
+    async def _execute_post_approval(
+        run_ctx: RunContext[ToolContext],
+        *,
+        from_approval: bool = False,
+    ) -> Union[str, bytes, ToolReturn]:
+        async def _invoke() -> object:
+            if call_with_ctx is not None:
+                return await call_with_ctx(run_ctx)
+            return await call()
+
+        bg_grace = max(0.0, background_grace)
+        if from_approval:
+            bg_grace = min(bg_grace, 0.5)
+        ran_in_bg_grace = False
+        raw_result: object = None
+        if background and (timeout is None or timeout > bg_grace):
+            from gsuid_core.ai_core.background_tools import (
+                should_detach_background,
+                run_with_background_grace,
+            )
+
+            if should_detach_background(run_ctx.deps):
+                try:
+                    finished, bg_result = await run_with_background_grace(
+                        name=name,
+                        label=background_label or name,
+                        ctx=run_ctx,
+                        call=_invoke,
+                        timeout=timeout,
+                        grace_seconds=bg_grace,
+                        track_health=track_health,
+                        raw_passthrough=raw_passthrough,
+                        args_key=background_args_key or approval_args_repr,
+                    )
+                except asyncio.TimeoutError as inner_exc:
+                    _mark_evidence_error()
+                    if track_health:
+                        record_tool_failure(name, "timeout")
+                    logger.warning(t("log.register.tool_inner_timeout", p0=name, e=inner_exc))
+                    return (
+                        f"⚠️ 工具 {name} 内部超时/失败（{type(inner_exc).__name__}: {inner_exc}），请稍后重试或换个方式"
+                    )
+                if not finished:
+                    ack = bg_result if isinstance(bg_result, str) else str(bg_result)
+                    if from_approval:
+                        from gsuid_core.ai_core.approval.models import APPROVAL_HOLD_MARK
+
+                        return f"{APPROVAL_HOLD_MARK}{ack}"
+                    return ack
+                raw_result = bg_result
+                ran_in_bg_grace = True
+
+        if not ran_in_bg_grace:
+            if timeout is None:
+                raw_result = await _invoke()
+            else:
+
+                async def _run_call() -> object:
+                    return await _invoke()
+
+                _task = asyncio.create_task(_run_call())
+                try:
+                    raw_result = await asyncio.wait_for(_task, timeout=timeout)
+                except asyncio.TimeoutError:
+                    _mark_evidence_error()
+                    _drop_running_task(_task)
+                    timeout_sec = int(timeout)
+                    if track_health:
+                        record_tool_failure(name, "timeout")
+                    if _task.done() and not _task.cancelled():
+                        inner_exc = _task.exception()
+                        logger.warning(t("log.register.tool_inner_timeout", p0=name, e=inner_exc))
+                        err_type = type(inner_exc).__name__ if inner_exc else "TimeoutError"
+                        return f"⚠️ 工具 {name} 内部超时/失败（{err_type}: {inner_exc}），请稍后重试或换个方式"
+                    logger.warning(t("log.register.timeout_sec_aborted", p0=name, timeout_sec=timeout_sec))
+                    return f"⚠️ 工具 {name} 执行超时（超过 {timeout_sec} 秒），请稍后重试或换个方式"
+                except asyncio.CancelledError:
+                    _drop_running_task(_task)
+                    raise
+
+        if raw_result is None:
+            if track_health:
+                record_tool_success(name)
+            return "（工具已执行，无文本返回）"
+        if isinstance(raw_result, ToolReturn):
+            if track_health:
+                record_tool_success(name)
+            return raw_result
+
+        out: Union[str, bytes] = (
+            raw_result
+            if (raw_passthrough and isinstance(raw_result, (str, bytes)))
+            else (str(raw_result) if raw_passthrough else await handle_tool_result(run_ctx.deps.bot, raw_result))
+        )
+        if track_health:
+            if isinstance(out, str) and out.lstrip().startswith("❌"):
+                _mark_evidence_error()
+                record_tool_failure(name, out)
+                hint = _param_error_hint(name, out)
+                if hint:
+                    out = f"{out}\n{hint}"
+            else:
+                record_tool_success(name)
+        elif isinstance(out, str) and out.lstrip().startswith("❌"):
+            _mark_evidence_error()
+        return out
+
+    if approval in ("user", "master"):
+        from dataclasses import replace as _dc_replace
+
+        from gsuid_core.ai_core.approval import tool_call_gate
+        from gsuid_core.ai_core.async_delivery import resolve_live_bot
+
+        _stale_keys = frozenset(
+            {"run_sent_texts", "run_sent_order", "direct_user_sent", "sent_user_ids", "async_dispatch_uids"}
+        )
+
+        async def _run_approved_body() -> Union[str, bytes, ToolReturn]:
+            clean_extra = {k: v for k, v in ctx.deps.extra.items() if k not in _stale_keys}
+            live_bot = (
+                resolve_live_bot(ctx.deps.ev.WS_BOT_ID or "", ctx.deps.ev, ctx.deps.bot)
+                if ctx.deps.ev is not None
+                else ctx.deps.bot
+            )
+            clean_deps = _dc_replace(
+                ctx.deps,
+                bot=live_bot if live_bot is not None else ctx.deps.bot,
+                extra=clean_extra,
+            )
+            return await _execute_post_approval(_dc_replace(ctx, deps=clean_deps), from_approval=True)
+
+        gate_msg = await tool_call_gate(
+            ctx.deps.ev,
+            name,
+            approval,
+            approval_args_repr,
+            _run_approved_body,
+        )
+        if gate_msg is not None:
+            return gate_msg
+
+    return await _execute_post_approval(ctx)
 
 
 @overload
@@ -107,6 +371,21 @@ def ai_tools(
     *,
     category: str = "default",
     check_func: Optional[CheckFunc] = None,
+    context_tags: Optional[List[str]] = None,
+    capability_domain: Optional[str] = None,
+    covers: Optional[List[str]] = None,
+    aliases: Optional[List[str]] = None,
+    visible_when: Optional[Callable[..., Union[bool, Awaitable[bool]]]] = None,
+    timeout: Optional[float] = 60.0,
+    background: bool = False,
+    background_grace: float = 5.0,
+    approval: Optional[str] = None,
+    brief: str = "",
+    code_callable: bool = True,
+    track_health: bool = True,
+    raw_passthrough: bool = False,
+    hide_from_main: Optional[bool] = None,
+    skip_persist: bool = False,
     **check_kwargs,
 ) -> Callable[[F], F]: ...
 
@@ -123,9 +402,15 @@ def ai_tools(
     aliases: Optional[List[str]] = None,
     visible_when: Optional[Callable[..., Union[bool, Awaitable[bool]]]] = None,
     timeout: Optional[float] = 60.0,
+    background: bool = False,
+    background_grace: float = 5.0,
     approval: Optional[str] = None,
     brief: str = "",
     code_callable: bool = True,
+    track_health: bool = True,
+    raw_passthrough: bool = False,
+    hide_from_main: Optional[bool] = None,
+    skip_persist: bool = False,
     **check_kwargs,
 ) -> Callable[[F], F] | F:
     """
@@ -139,8 +424,7 @@ def ai_tools(
             self/buildin/meta 为框架特权分类，仅核心代码可用；插件声明时会被
             自动重定向到 common 注册（见 _CORE_ONLY_CATEGORIES）。
         check_func: 可选的权限校验函数
-        context_tags: 可选的语境标签列表，如 ["游戏", "资讯"]。
-            声明后，框架会在匹配该语境的群聊中自动加载本工具（语境工具池）。
+        context_tags: 语境标签列表。语境工具池已移除，当前不影响工具装配，仅为兼容保留。
         capability_domain: 可选的能力域名称，如 "网络搜索"、插件自定的域名。
             声明后，框架会按 domain 聚合成自然语言能力清单注入自我认知（C3-d），
             替代生硬的函数名罗列。未声明时按 category 兜底。
@@ -162,6 +446,11 @@ def ai_tools(
             超时后工具返回错误字符串，agent 可继续而不会永久挂起。
             设为 None 表示不限制超时。
             需长时间等待的工具（如 ask_user / 长命令 / 子代理）应显式声明更大值或 None。
+        background: 长耗时工具是否支持超宽限自动转后台执行并在完成后回灌主会话。
+            默认 False；开启后在交互主会话中等待 ``background_grace`` 秒，未结束即转后台
+            释放主会话锁，同时自动将 ``code_callable`` 置为 False。
+        background_grace: ``background=True`` 时的同步宽限秒数，默认 5.0 秒。
+            宽限内完成（如参数/凭据校验报错或快速返回）直接同步返回，不走后台回灌。
         approval: 可选的强制审批级别（"user" / "master"）。声明后每次调用先过
             统一审批中心策略门：user 级可被「完全访问」豁免（照常留审计记录）、
             master 级永不可豁免。无放行时提交审批并结束本轮；批准后执行这一次
@@ -169,6 +458,8 @@ def ai_tools(
         code_callable: 为 True 时，本轮已经暴露的该工具可被 ``run_code`` 里的
             Python ``await``。默认 True，插件只读工具不必声明。发消息、写入、
             委派必须显式 ``False``。
+        skip_persist: 为 True 时表示工具返回内容已有本地真身或属工程瞬时输出，
+            跳过 FileOS 落盘、Qdrant 索引、句柄卡折叠以及认知层短事实回流。默认 False。
         **check_kwargs: 传递给 check_func 的额外参数
     """
 
@@ -181,6 +472,9 @@ def ai_tools(
                 return cast(F, fn)
         except Exception:
             pass
+
+        from pydantic_ai import RunContext
+        from pydantic_ai.tools import Tool
 
         # 1. 解析原函数的参数签名
         sig = inspect.signature(fn)
@@ -204,133 +498,40 @@ def ai_tools(
             elif "Bot" in anno_str:
                 injected_params[p.name] = "Bot"
 
-        # 3. 构造实际被 PydanticAI 调用的 wrapper
+        # 3. 构造实际被 PydanticAI 调用的 wrapper（共享统一执行脊柱）
         async def wrapped_tool(ctx: RunContext[ToolContext], *args, **kwargs):
-            # 执行拦截器校验
-            if check_func:
-                # 根据 check_func 的参数签名自动注入依赖
-                check_sig = inspect.signature(check_func)
-
-                # 构建调用参数
-                check_call_kwargs: Dict[str, object] = {}
-
-                for name, param in check_sig.parameters.items():
-                    # 获取类型注解的字符串表示
-                    anno_str = str(param.annotation)
-                    if "RunContext" in anno_str:
-                        check_call_kwargs[name] = ctx
-                    elif "ToolContext" in anno_str:
-                        check_call_kwargs[name] = ctx.deps
-                    elif "Event" in anno_str:
-                        check_call_kwargs[name] = ctx.deps.ev
-                    elif "Bot" in anno_str:
-                        check_call_kwargs[name] = ctx.deps.bot
-
-                # 合并用户传入的 check_kwargs
-                final_check_kwargs = {**check_call_kwargs, **check_kwargs}
-
-                # 支持同步和异步 check_func
-                check_result = check_func(**final_check_kwargs)
-                if asyncio.iscoroutine(check_result):
-                    is_passed, message = await check_result
-                elif isinstance(check_result, Tuple):
-                    is_passed, message = check_result[0], check_result[1]
-                else:
-                    logger.warning(t("log.register.ai_tools_decorator_check"))
-                    return "@ai_tools 装饰器 check_func 存在问题, 请开发者检查"
-
-                if not is_passed:
-                    return message
-
-            # 复制一份 kwargs 以防修改原始引用
-            call_kwargs = dict(kwargs)
-            for param_name, inject_type in injected_params.items():
-                if inject_type == "Event":
-                    call_kwargs[param_name] = ctx.deps.ev
-                elif inject_type == "Bot":
-                    call_kwargs[param_name] = ctx.deps.bot
-
-            # ===== 智能传参 =====
-            async def _call() -> Union[str, Message, bytes, ToolReturn]:
+            async def _call_with_ctx(run_ctx: RunContext[ToolContext]) -> Union[str, Message, bytes, ToolReturn]:
+                call_kwargs = dict(kwargs)
+                for param_name, inject_type in injected_params.items():
+                    if inject_type == "Event":
+                        call_kwargs[param_name] = run_ctx.deps.ev
+                    elif inject_type == "Bot":
+                        call_kwargs[param_name] = run_ctx.deps.bot
                 if func_takes_run_context:
-                    return await fn(ctx, *args, **call_kwargs)
-                elif func_takes_tool_context:
-                    return await fn(ctx.deps, *args, **call_kwargs)
-                else:
-                    return await fn(*args, **call_kwargs)
+                    return await fn(run_ctx, *args, **call_kwargs)
+                if func_takes_tool_context:
+                    return await fn(run_ctx.deps, *args, **call_kwargs)
+                return await fn(*args, **call_kwargs)
 
-            # 工具健康度（方案九）：冻结期内短路执行；第 2 次附替代名。
-            if is_tool_frozen(fn.__name__):
-                from gsuid_core.ai_core.tool_health import frozen_tool_reply
+            async def _call() -> Union[str, Message, bytes, ToolReturn]:
+                return await _call_with_ctx(ctx)
 
-                need = ""
-                if ctx.deps.ev is not None:
-                    need = ctx.deps.ev.raw_text or ""
-                return await frozen_tool_reply(fn.__name__, ctx.deps.extra, need)
-
-            # 审批在函数体闭包之后：通过时回调跑的是这一份，不会再次进门。
-            if approval in ("user", "master"):
-                from gsuid_core.ai_core.approval import tool_call_gate
-
-                gate_msg = await tool_call_gate(ctx.deps.ev, fn.__name__, approval, str(kwargs)[:2000], _call)
-                if gate_msg is not None:
-                    return gate_msg
-
-            # create_task+wait_for：区分工具内部 TimeoutError 与外层包装取消
-            # （直接 wait_for(coro) 会把内部超时误记成包装默认秒数）
-            if timeout is None:
-                raw_result = await _call()
-            else:
-                _task = asyncio.create_task(_call())
-                try:
-                    raw_result = await asyncio.wait_for(_task, timeout=timeout)
-                except asyncio.TimeoutError:
-                    _drop_running_task(_task)
-                    timeout_sec = int(timeout)
-                    record_tool_failure(fn.__name__, "timeout")
-                    if _task.done() and not _task.cancelled():
-                        inner_exc = _task.exception()
-                        logger.warning(
-                            t(
-                                "log.register.tool_inner_timeout",
-                                p0=fn.__name__,
-                                e=inner_exc,
-                            )
-                        )
-                        return (
-                            f"⚠️ 工具 {fn.__name__} 内部超时/失败"
-                            f"（{type(inner_exc).__name__ if inner_exc else 'TimeoutError'}:"
-                            f" {inner_exc}），请稍后重试或换个方式"
-                        )
-                    logger.warning(
-                        t(
-                            "log.register.timeout_sec_aborted",
-                            p0=fn.__name__,
-                            timeout_sec=timeout_sec,
-                        )
-                    )
-                    return f"⚠️ 工具 {fn.__name__} 执行超时（超过 {timeout_sec} 秒），请稍后重试或换个方式"
-                except asyncio.CancelledError:
-                    _drop_running_task(_task)
-                    raise
-
-            # 健康度记账（方案九）：❌ 开头视为失败信号，其余视为成功（成功清零连败）
-            if isinstance(raw_result, str) and raw_result.startswith("❌"):
-                record_tool_failure(fn.__name__, raw_result)
-                hint = _param_error_hint(fn.__name__, raw_result)
-                if hint:
-                    raw_result = f"{raw_result}\n{hint}"
-            else:
-                record_tool_success(fn.__name__)
-
-            # ToolReturn 原样透传给 pydantic_ai（多模态内容注入会话，如 read_image 直投图片）。
-            # 走 handle_tool_result 会被兜底 str() 成 dataclass repr——模型只会看到裸 base64 文本
-            if isinstance(raw_result, ToolReturn):
-                return raw_result
-
-            # 处理并返回结果
-            result = await handle_tool_result(ctx.deps.bot, raw_result)
-            return result
+            return await execute_guarded_tool(
+                fn.__name__,
+                ctx,
+                _call,
+                call_with_ctx=_call_with_ctx,
+                check_func=check_func,
+                check_kwargs=check_kwargs,
+                timeout=timeout,
+                approval=approval,
+                approval_args_repr=str(kwargs)[:2000],
+                track_health=track_health,
+                raw_passthrough=raw_passthrough,
+                background=background,
+                background_grace=background_grace,
+                background_args_key=repr((args, sorted(kwargs.items()))) if (args or kwargs) else "",
+            )
 
         # 4. 手动复制核心元数据 (必须包含 __module__ 和 __annotations__)
         wrapped_tool.__name__ = fn.__name__
@@ -383,7 +584,7 @@ def ai_tools(
             prepare_fn = _prepare
 
         # 获取插件名称
-        plugin_name = _get_plugin_name_from_module(fn.__module__)
+        plugin_name = _get_plugin_name_from_module(fn.__module__, fn)
         from gsuid_core.logger import hl_plugin
         from gsuid_core.ai_core.schema_brief import brief_looks_thin, make_schema_brief
 
@@ -454,19 +655,37 @@ def ai_tools(
             )
 
         pred_name = getattr(visible_when, "__name__", "") if visible_when is not None else ""
+        resolved_hide_from_main = (
+            bool(hide_from_main) if hide_from_main is not None else (pred_name == "visible_to_capability_only")
+        )
+        from gsuid_core.ai_core.tool_risk import check_pm, check_high_risk_operator, visible_to_master_operator
+        from gsuid_core.ai_core.buildin_tools.visibility import visible_to_admin
+
+        resolved_pm = (
+            0
+            if (
+                check_func in (check_pm, check_high_risk_operator)
+                or visible_when in (visible_to_admin, visible_to_master_operator)
+            )
+            else 6
+        )
         tool_base = ToolBase(
             name=fn.__name__,
             description=tool_description,
             plugin=plugin_name,
             tool=tool_obj,
+            check_func=check_func,
             context_tags=context_tags,
             capability_domain=capability_domain,
             covers=covers,
             aliases=aliases,
             schema_brief=schema_brief,
             category=reg_category,
-            hide_from_main=pred_name == "visible_to_capability_only",
-            code_callable=code_callable,
+            hide_from_main=resolved_hide_from_main,
+            code_callable=False if background else code_callable,
+            check_in_wrapper=True,
+            skip_persist=skip_persist,
+            pm=resolved_pm,
         )
 
         # 根据 category 分类注册工具
@@ -516,13 +735,17 @@ def unregister_tool(tool_name: str) -> bool:
 
 
 def unregister_tools_of_plugin(plugin_name: str) -> int:
-    """按插件名批量卸工具（热重载）。返回卸掉的数量。"""
+    """按插件名批量卸工具（热重载），同步取消该插件在途后台工具。返回卸掉的数量。"""
     victims = [
         name
         for category_tools in _TOOL_REGISTRY.values()
         for name, tb in category_tools.items()
         if tb.plugin == plugin_name
     ]
+    if victims and "gsuid_core.ai_core.background_tools" in sys.modules:
+        from gsuid_core.ai_core.background_tools import cancel_background_tools_for_names
+
+        cancel_background_tools_for_names(victims)
     for name in victims:
         unregister_tool(name)
     return len(victims)
@@ -565,7 +788,7 @@ def _family_bucket(domain: str) -> str:
     return d
 
 
-_MAIN_ROSTER_SKIP_CATEGORIES: frozenset[str] = frozenset({"media", "plugin_dev", "default", "meta"})
+_MAIN_ROSTER_SKIP_CATEGORIES: frozenset[str] = frozenset({"media", "default", "meta"})
 
 
 def main_persona_roster_ok(tb: ToolBase) -> bool:
@@ -575,24 +798,6 @@ def main_persona_roster_ok(tb: ToolBase) -> bool:
     from gsuid_core.ai_core.agent_run.support import _capability_exclusive_tool_names
 
     return tb.name not in _capability_exclusive_tool_names()
-
-
-def collapse_family_domains(domains: List[str]) -> List[str]:
-    """同前缀 ≥3 个域折成一条索引名（后缀 …）。"""
-    buckets: dict[str, list[str]] = {}
-    for domain in domains:
-        d = (domain or "").strip()
-        if not d:
-            continue
-        buckets.setdefault(_family_bucket(d), []).append(d)
-    titles: list[str] = []
-    for bucket in sorted(buckets):
-        members = sorted(set(buckets[bucket]))
-        if len(members) >= 3:
-            titles.append(f"{bucket}…")
-        else:
-            titles.extend(members)
-    return titles
 
 
 def format_capability_family_overview(*, max_families: int = 30, max_chars: int = 1200) -> str:
@@ -646,7 +851,7 @@ def get_tools_by_capability_domain(domain: str) -> List[ToolBase]:
 
     能力族 = 注册时 ``@ai_tools(capability_domain="定时任务")`` 声明的同名工具集合。
     用于"能力族整体召回（L4）"：召回族内任一工具时把整族一起加载，
-    保证"能创建就能改/删"（如召回 add_once_task 即带出 modify/cancel_scheduled_task）。
+    保证"能创建就能改/删"（如召回 schedule_task 即带出 modify/cancel_scheduled_task）。
     """
     if not domain:
         return []
@@ -1062,3 +1267,82 @@ def ai_skill(path: Union[str, Path], plugin: Optional[str] = None) -> None:
         )
     else:
         logger.warning(t("log.register.ai_registry_skill_directory_fail", p0=result["msg"]))
+
+
+AIRegisterHook = Callable[[], Union[None, Awaitable[None]]]
+_AI_REGISTER_HOOKS: List[AIRegisterHook] = []
+_EXECUTED_AI_REGISTER_HOOKS: List[AIRegisterHook] = []
+
+
+def _hook_belongs_to_plugin(hook: AIRegisterHook, plugin_name: str) -> bool:
+    mod = hook.__module__ if inspect.isfunction(hook) or inspect.ismethod(hook) else type(hook).__module__
+    return (
+        mod == plugin_name
+        or mod.startswith(f"{plugin_name}.")
+        or f".{plugin_name}." in mod
+        or mod.endswith(f".{plugin_name}")
+    )
+
+
+def on_ai_register(fn: AIRegisterHook) -> AIRegisterHook:
+    """插件 AI 延迟注册装饰器：仅在 AI 启用且进入 init_ai_core（RAG 同步前）才执行。
+
+    用于把读取大体积 JSON、构造 ai_entity / ai_alias / ai_image 等重操作从插件 import 期
+    移到 AI 初始化阶段，避免 AI 关闭时白占内存与启动耗时。支持同步或异步函数。
+    """
+    if not any(existing is fn for existing in _AI_REGISTER_HOOKS):
+        _AI_REGISTER_HOOKS.append(fn)
+    return fn
+
+
+def unregister_ai_register_hooks_of_plugin(plugin_name: str) -> int:
+    """热重载清理：摘除指定插件的 @on_ai_register 回调及已执行记录。"""
+    before = len(_AI_REGISTER_HOOKS)
+    _AI_REGISTER_HOOKS[:] = [h for h in _AI_REGISTER_HOOKS if not _hook_belongs_to_plugin(h, plugin_name)]
+    _EXECUTED_AI_REGISTER_HOOKS[:] = [
+        h for h in _EXECUTED_AI_REGISTER_HOOKS if not _hook_belongs_to_plugin(h, plugin_name)
+    ]
+    return before - len(_AI_REGISTER_HOOKS)
+
+
+def has_pending_ai_register_hooks(plugin_name: Optional[str] = None) -> bool:
+    """返回是否存在尚未执行的 @on_ai_register 回调（可按插件名过滤）。"""
+    for hook in _AI_REGISTER_HOOKS:
+        if plugin_name is not None and not _hook_belongs_to_plugin(hook, plugin_name):
+            continue
+        if not any(done is hook for done in _EXECUTED_AI_REGISTER_HOOKS):
+            return True
+    return False
+
+
+async def run_ai_register_hooks(plugin_name: Optional[str] = None) -> int:
+    """执行尚未运行过的 @on_ai_register 回调，返回本次成功执行的数量。"""
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    if not ai_config.get_config("enable").data:
+        return 0
+
+    executed = 0
+    for hook in list(_AI_REGISTER_HOOKS):
+        if plugin_name is not None and not _hook_belongs_to_plugin(hook, plugin_name):
+            continue
+        if any(done is hook for done in _EXECUTED_AI_REGISTER_HOOKS):
+            continue
+        try:
+            res = hook()
+            if inspect.isawaitable(res):
+                await res
+            _EXECUTED_AI_REGISTER_HOOKS.append(hook)
+            executed += 1
+        except Exception as e:
+            hook_name = hook.__name__ if inspect.isfunction(hook) or inspect.ismethod(hook) else repr(hook)
+            logger.exception(
+                t(
+                    "log.register.ai_register_hook_fail",
+                    name=hook_name,
+                    e=e,
+                )
+            )
+    if executed:
+        logger.info(t("log.register.ai_register_hooks_done", count=executed))
+    return executed

@@ -19,6 +19,7 @@
   - [3. 日志文件详情（按文件名，调试用）](#3-日志文件详情按文件名调试用)
   - [4. 日志统计概览](#4-日志统计概览)
   - [5. 查询会话关联 Agent](#5-查询会话关联-agent)
+  - [5.5. 会话链 Token 用量](#55-会话链-token-用量)
   - [6. 日志分类（按会话来源聚合）](#6-日志分类按会话来源聚合)
   - [7. 日志数据结构](#7-日志数据结构)
     - [Entry 类型说明](#entry-类型说明)
@@ -37,14 +38,17 @@
 
 **端点**: `GET /api/ai/session_logs`
 
-**描述**: 获取 AI Session 日志列表，**自动合并内存活跃会话与磁盘持久化文件，按 session_uuid 去重**。每个条目包含 `source` 字段标识来源（`"memory"` 或 `"disk"`），`is_active` 字段标识是否仍在运行。结果按创建时间倒序排列。
+**描述**: 获取 AI Session 日志列表，**自动合并内存活跃会话与磁盘持久化文件，按 session_uuid 去重**。每个条目包含 `source` 字段标识来源（`"memory"` 或 `"disk"`），`is_active` 字段标识是否仍在运行。结果按最近更新时间（`updated_at`，缺失时回退 `created_at`）倒序排列。
 
 **请求参数**（Query）:
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | session_id | string | 否 | 按 session_id 精确筛选 |
-| create_by | string | 否 | 按创建来源筛选（Chat/SubAgent/BuildPersona/LLM） |
+| search | string | 否 | 模糊搜索关键词（大小写不敏感，跨 session_id / file_name / persona_name / create_by / task_kind 子串匹配） |
+| create_by | string | 否 | 按创建来源筛选（Chat/SubAgent/BuildPersona/LLM；`Unknown` 匹配空来源） |
+| task_kind | string | 否 | 按任务类型筛选（对齐 `/api/ai_task_models`；`capability_agent` 匹配全部能力代理，`capability_agent:<node_id>` 精确匹配单代理） |
+| unmapped_only | bool | 否 | 仅保留未归入任何 `task_kind` 的记录（配合 `create_by` 使用，与 `categories.unmapped` 计数严格一致），默认 `false` |
 | persona_name | string | 否 | 按 Persona 名称筛选 |
 | is_active | bool | 否 | 按是否活跃筛选（true=仅活跃，false=仅已结束） |
 | date_from | string | 否 | 起始日期，格式 YYYY-MM-DD |
@@ -64,6 +68,7 @@
 | segments | array | 链内各分段的有序轻量元数据（见下表），供前端按序懒加载/拼接各分段详情 |
 | persona_name | string | Persona 名称 |
 | create_by | string | 创建来源（Chat/SubAgent/BuildPersona/LLM），取最新分段 |
+| task_kind | string \| null | 任务类型 ID（如 `chat`、`memory_algebra`、`capability_agent:render_agent`）；旧日志缺省时按注册表与前缀推断 |
 | is_subagent | bool | 是否为子 Agent |
 | created_at | float | 链创建时间 = 各分段最早（Unix 时间戳） |
 | created_at_str | string | 创建时间格式化字符串 |
@@ -79,6 +84,7 @@
 | file_name | string \| null | 持久化文件名 |
 | linked_agents | array | 关联的 Agent 列表（见下表） |
 | linked_agent_count | int | 关联 Agent 数量 |
+| usage | object | **链内整链 token 用量聚合**（input/output/cache_read/cache_write/runs/models），仅当链内全部分段摘要都带 usage 时出现；缺省时调 [用量接口](#55-会话链-token-用量) 补齐 |
 
 > `entry_count` / `type_counts` 为**链内各分段求和**；`updated_at` 取最新分段；`ended_at` / `is_active` 由**最新分段**决定（链是否仍在写）；`duration_seconds` = 链结束 − 链创建（活跃则用当前时间近似）。
 
@@ -450,6 +456,58 @@ GET /api/ai/session_logs/ws-onebot:onebot:bot_001:group:123456/abc12345/detail
 
 ---
 
+## 5.5. 会话链 Token 用量
+
+**端点**: `GET /api/ai/session_logs/usage`
+
+**描述**: 获取**整条逻辑会话链**的 token 用量聚合（覆盖链内全部分段，含前端尚未懒加载的分段）。详情页头部的用量/费用统计以本接口为准，避免超长会话只显示最新分段的局部数据。内存活跃分段按实时 entries 聚合；磁盘分段优先读文件头预聚合 `usage`（新格式），头部缺该字段时对该文件整解析一次并回填摘要缓存。
+
+**请求参数**（Query）:
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| chain_id | string | 是 | 逻辑会话链标识（列表卡片的 `chain_id`；旧文件即 `session_uuid`） |
+
+**响应示例**:
+
+```json
+{
+    "status": 0,
+    "msg": "ok",
+    "data": {
+        "input_tokens": 601200,
+        "output_tokens": 8410,
+        "cache_read_tokens": 427100,
+        "cache_write_tokens": 0,
+        "runs": 39,
+        "models": [
+            {
+                "model": "gpt-5",
+                "input_tokens": 601200,
+                "output_tokens": 8410,
+                "cache_read_tokens": 427100,
+                "cache_write_tokens": 0
+            }
+        ]
+    }
+}
+```
+
+**data 字段说明**：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| input_tokens | int | 输入 token 总量（含缓存读/写，与 entry 口径一致） |
+| output_tokens | int | 输出 token 总量 |
+| cache_read_tokens | int | 前缀缓存命中读入的 token 量 |
+| cache_write_tokens | int | 写入前缀缓存的 token 量 |
+| runs | int | 计量到的 run 数（token_usage 条目数；无则按 step_usage） |
+| models | array | 按模型归并的计价单元（同模型合并，可直接送费用估算） |
+
+> 用量口径：总量优先按各轮 `token_usage`（结算总量），无任何 `token_usage` 时回退 `step_usage`；计价单元按 run 隔离、run 内优先 `step_usage`（每步真实模型），与前端 `usage.ts` 同口径。找不到链或全链无用量数据时返回 `status: 1`。
+
+---
+
 ## 6. 日志分类（按会话来源聚合）
 
 **端点**: `GET /api/ai/session_logs/categories`
@@ -511,7 +569,25 @@ GET /api/ai/session_logs/ws-onebot:onebot:bot_001:group:123456/abc12345/detail
             "heartbeat": 12,
             "proactive": 4
         },
-        "total": 4
+        "total": 4,
+        "task_kinds": {
+            "chat": { "count": 100, "active_count": 2, "subagent_count": 0 },
+            "capability_agent:render_agent": { "count": 6, "active_count": 0, "subagent_count": 6 }
+        },
+        "unmapped": [
+            {
+                "create_by": "Proactive_heartbeat",
+                "label": "主动消息(heartbeat)",
+                "description": "主动消息发送器触发的会话",
+                "group": "proactive",
+                "count": 4,
+                "active_count": 0,
+                "subagent_count": 0
+            }
+        ],
+        "personas": [
+            { "persona_name": "测试人格A", "count": 96, "active_count": 2 }
+        ]
     }
 }
 ```
@@ -523,6 +599,9 @@ GET /api/ai/session_logs/ws-onebot:onebot:bot_001:group:123456/abc12345/detail
 | categories | array | 分类列表，按 `count` 倒序排列（见下表） |
 | groups | object | 分组维度的会话数量聚合 `{group: count}` |
 | total | int | 分类种类数（即 categories 长度） |
+| task_kinds | object | 按 `task_kind` 聚合的实时计数 `{task_kind: {count, active_count, subagent_count}}`，可直接与 `/api/ai_task_models` 合并渲染分层筛选 |
+| unmapped | array | 未归入任何 `task_kind` 的来源列表（结构同 `categories`），前端配合 `create_by` + `unmapped_only=true` 筛选 |
+| personas | array | 全量日志中出现的人格列表（不受列表分页限制），每项含 `{persona_name, count, active_count}`，按 `count` 倒序 |
 
 **categories 条目字段说明**：
 
@@ -658,7 +737,7 @@ GET /api/ai/session_logs/ws-onebot:onebot:bot_001:group:123456/abc12345/detail
 2. **收集内存活跃会话的当前分段**：遍历 `AISessionRegistry._ai_sessions`，从每个 `GsCoreAIAgent._session_logger` 提取当前分段摘要
 3. **按 session_uuid 合并单分段**：同一 session_uuid 在内存和磁盘中都存在时，**优先使用内存版本**（数据更新）；磁盘分段做 `is_active` 修正（`ended_at` 为 null 但不在内存 registry 中的视为已结束）
 4. **按 chain_id 归并为链卡片**：把同一 `chain_id` 的多个分段聚合成一张卡片（条数/类型计数求和、时长取整段、`linked_agents` 跨分段去重合并、身份取最新分段），并附有序 `segments[]`
-5. **按 created_at 倒序排列**
+5. **按 `updated_at`（最近更新时间，缺失时回退 `created_at`）倒序排列**
 
 > 单分段会话（`segment_count === 1`，含全部旧格式文件）归并后行为与旧版一致——每张卡片仍对应一个 `session_uuid`。
 

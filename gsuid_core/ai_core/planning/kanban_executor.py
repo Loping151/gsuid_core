@@ -22,15 +22,19 @@
 import re
 import time
 import asyncio
-from typing import List, Tuple, Optional
+from typing import List, Tuple, Literal, Optional, Protocol, Sequence
+from datetime import datetime
+from contextlib import suppress, contextmanager
+from dataclasses import field, dataclass
+from collections.abc import Iterator, MutableMapping
 
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.proactive import emit_proactive_message
-from gsuid_core.ai_core.control.mailbox import drain_one, post_to_session
-from gsuid_core.ai_core.control.directive import Directive
+from gsuid_core.ai_core.control.lines import MEDIA_HANDLE_RE
+from gsuid_core.ai_core.journal.sanitizer import NO_BROADCAST_TOKEN, is_silent_payload
 
 from . import kanban
 from .models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact, RecurringStatus
@@ -46,99 +50,60 @@ from .workspace import put_artifact, ensure_workspace
 
 _VALID_USER_TYPES = ("group", "direct", "channel", "sub_channel")
 
-# 围栏代码块匹配（含语言标注的 ```python ... ```）。用于在"转译兜底"时剥离能力代理
-# 原始产出里的大段代码 / 原始数据——它们绝不该直接回灌给用户（群聊刷屏与污染）。
-_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
-
-
-def _artifact_text_excerpt(arts: List[AIAgentArtifact], *, limit: int = 4000) -> str:
-    """拼接 text/* artifact 正文摘要（优先 inline，再读 path），供主人格转述。"""
-    from gsuid_core.ai_core.planning.tool_output_protocol import load_payload_text
-
-    if limit <= 0 or not arts:
-        return ""
-    chunks: List[str] = []
-    remaining = limit
-    for a in arts:
-        if remaining <= 0:
-            break
-        mime = (a.mime or "text/plain").strip().lower()
-        if mime.startswith("image/"):
-            continue
-        body, err = load_payload_text(
-            payload_inline=a.payload_inline,
-            payload_path=a.payload_path or "",
-        )
-        if err or not body:
-            summary = (a.summary or "").strip()
-            if not summary:
-                continue
-            piece = summary[:remaining]
-        else:
-            piece = body[:remaining]
-        if piece:
-            chunks.append(piece)
-            remaining -= len(piece)
-    return "\n---\n".join(chunks)
-
-
-def _sanitize_for_user(text: str) -> str:
-    """剥离面向用户文本里的围栏代码块并限长，用于转译为空 / 转译异常时的兜底返回。
-
-    设计原则：宁可丢失原始细节，也绝不把能力代理（plugin_developer_agent /
-    code_agent 等）产出的代码 / 原始数据当作播报正文直接发给用户。正常情况下人格
-    转译已遵循"只点结论、不复述细节"，本函数只兜底那条 `or raw_result` 退路。
-    """
-    if not text:
-        return text
-    sanitized = _CODE_FENCE_RE.sub("〔代码已省略〕", text)
-    # 半个未配对的围栏：从首个 ``` 处截断，杜绝半截代码块漏出
-    if "```" in sanitized:
-        sanitized = sanitized.split("```", 1)[0].rstrip() + " 〔代码已省略〕"
-    return sanitized.strip()[:600]
-
-
-_RELAY_META_LINE_RE = re.compile(
-    r"(?im)^.*(?:artifact|res_[0-9a-f]{6,}|img_[0-9a-f]{6,}|send_message_by_ai|"
-    r"create_subagent|主人格|句柄|Kanban|tool_return).*$"
+_WORKSPACE_FILE_WRITE_TOOLS = frozenset(
+    {
+        "render_html_to_image",
+        "render_chart_spec",
+        "render_card",
+        "render_markdown_to_image",
+    }
 )
 
 
-def _sanitize_relay_spoken(text: str) -> str:
-    """转译产物清洗：去掉内部句柄/工具名/元流程台词，并过 OOC。"""
-    from gsuid_core.ai_core.output_firewall import check_ooc
+def _node_tool_names(profile: Optional[str]) -> set[str]:
+    """解析能力节点声明的全部工具名（packs + 显式名单）。"""
+    if not profile:
+        return set()
+    from gsuid_core.ai_core.agent_node import get_node, resolve_pack_tool_names
 
-    raw = (text or "").strip()
-    if not raw:
-        return ""
-    cleaned = _RELAY_META_LINE_RE.sub("", raw)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    if not cleaned:
-        return "搞定了。"
-    hit = check_ooc(cleaned)
-    if hit is not None:
-        # 再剥一轮框架泄漏后仍脏 → 极短中性兜底，绝不把 API 念给用户
-        cleaned2 = _RELAY_META_LINE_RE.sub("", cleaned).strip()
-        if not cleaned2 or check_ooc(cleaned2) is not None:
-            return "搞定了，图里有。"
-        return cleaned2[:400]
-    return cleaned[:600]
+    node = get_node(profile)
+    if node is None:
+        return set()
+    return set(resolve_pack_tool_names(node.tool_packs)) | set(node.tool_names)
+
+
+def _node_can_write_workspace(profile: Optional[str]) -> bool:
+    """判断能力节点是否持有 Artifact Workspace 本地文件写入能力。"""
+    if not profile:
+        return False
+    from gsuid_core.ai_core.agent_node import get_node
+
+    node = get_node(profile)
+    if node is not None and node.workspace_writable:
+        return True
+    return bool(_node_tool_names(profile) & _WORKSPACE_FILE_WRITE_TOOLS)
+
+
+def _sanitize_fallback_spoken(text: str) -> str:
+    """无主 session 后台兜底播报清洗：委托共享异步回灌内核。"""
+    from gsuid_core.ai_core.async_delivery import sanitize_fallback_spoken
+
+    return sanitize_fallback_spoken(text)
 
 
 def _build_event(task: AIAgentTask) -> Event:
-    user_type = task.user_type if task.user_type in _VALID_USER_TYPES else "direct"
-    return Event(
+    from gsuid_core.ai_core.async_delivery import build_delivery_event
+
+    # 还原派活时的权限等级，否则退回 Event 默认 6（非管理员）
+    return build_delivery_event(
         bot_id=task.bot_id,
         user_id=task.owner_user_id,
         bot_self_id=task.bot_self_id,
-        user_type=user_type,
+        user_type=task.user_type,
         group_id=task.group_id,
         real_bot_id=task.bot_id,
-        msg_id="",
-        # 还原派活时的权限等级，否则退回 Event 默认 6（非管理员），pm 门控工具
-        # （check_pm，如 plugin_dev 全家）会拒绝主人本人派出的子代理。
         user_pm=task.user_pm,
-        WS_BOT_ID=task.WS_BOT_ID,
+        ws_bot_id=task.WS_BOT_ID,
     )
 
 
@@ -153,15 +118,7 @@ def _get_bot(task: AIAgentTask, ev: Event) -> Optional[Bot]:
 def _persona_resource_hint(profile: Optional[str], persona_name: Optional[str]) -> str:
     """委派人人格资源提示：仅当画像持有 get_self_persona_info 时注入，
     避免给无该工具的节点留悬空指令；是否拉取由执行体按任务语义判断。"""
-    if not profile or not persona_name:
-        return ""
-    from gsuid_core.ai_core.agent_node import get_node, resolve_pack_tool_names
-
-    node = get_node(profile)
-    if node is None:
-        return ""
-    names = set(resolve_pack_tool_names(node.tool_packs)) | set(node.tool_names)
-    if "get_self_persona_info" not in names:
+    if not profile or not persona_name or "get_self_persona_info" not in _node_tool_names(profile):
         return ""
     return (
         f"【委派人人格】{persona_name}\n"
@@ -179,7 +136,6 @@ def _format_subtask_prompt(
     root: AIAgentTask,
     child: AIAgentTask,
     upstream_artifacts: List[AIAgentArtifact],
-    resume_hint: str = "",
 ) -> str:
     """拼装喂给能力代理的任务文本（含上游 artifact + 工作区约束）。
 
@@ -215,10 +171,6 @@ def _format_subtask_prompt(
     hint = _persona_resource_hint(child.agent_profile, child.persona_name or root.persona_name)
     if hint:
         parts.append(hint)
-    # 断点续作提示：审批挂起→批准→重新调度后，能力代理 history 为空、会从头重做；
-    # 这段提示放在任务描述紧后面（高显著位），让它直接接着上一轮的断点往下做。
-    if resume_hint:
-        parts.append(resume_hint)
     if child.params_override:
         # JSON 而非 Python repr——避免 dict 渲染成 {'k': 'v'} 让 LLM 误以为是
         # Python 字面量；JSON 格式更接近代理实际要往 record_put / state_set 里塞
@@ -235,15 +187,28 @@ def _format_subtask_prompt(
             parts.append(f"- [{art.id}] kind={art.artifact_kind} from={art.from_profile or '-'} | {art.summary[:120]}")
             if preview:
                 parts.append(f"  preview: {preview}")
+    can_write_files = _node_can_write_workspace(child.agent_profile)
+    if can_write_files:
+        file_rule = (
+            "\n- 真实文件落地产物（PNG / PDF / CSV / 二进制等）必须用"
+            ' `artifact_put(file_path="workspace 内文件名", summary=...)` 登记；'
+            '**不要**用 `artifact_put(payload=\'{"file": "..."}\')` 这种 JSON 元数据冒充文件——'
+            "只有真实文件 artifact 才能被主人格经 `send_message_by_ai` 作为图片/文件发出"
+            "（图片用 image_ids，文件用 file_ids，单文件 ≤10MB）。"
+        )
+    else:
+        file_rule = (
+            "\n- 本节点无本地文件写入与 HTML 出图能力：**禁止**尝试生成 PNG/图片、"
+            "探测本地目录路径或借网页抓取调外部截图接口；即使任务描述提及排版或信息图，"
+            "也只负责采集/计算并用 `artifact_put(payload=...)` 交付纯文本/Markdown 事实包，出图由上游另派。"
+        )
     parts.append(
-        "【交付要求】"
-        "\n- 真实文件落地产物（PNG / PDF / CSV / 二进制等）必须用"
-        ' `artifact_put(file_path="workspace 内文件名", summary=...)` 登记；'
-        '**不要**用 `artifact_put(payload=\'{"file": "..."}\')` 这种 JSON 元数据冒充文件——'
-        "只有真实文件 artifact 才能被主人格经 `send_message_by_ai` 作为图片/文件发出"
-        "（图片用 image_ids，文件用 file_ids，单文件 ≤10MB）。"
-        '\n- 纯文本结论 / 报告正文：`artifact_put(payload="...", summary="...")`。'
-        "\n- 持久化业务数据（签到名单、流水、任务条目等）：用 `record_put` / "
+        "【交付要求】" + file_rule + "\n- 媒体生成产物（调用工具直接返回的 img_ / aud_ / vid_ 资源 ID）："
+        "内存已登记就绪，直接在返回值结论中附带该 ID（如 img_xxxxxxxx），"
+        "由上游直接发送；无需也不强制用 artifact_put 登记文件。"
+        '\n- 纯文本结论 / 报告正文：`artifact_put(payload="...", summary="...")`'
+        + ("（严禁编造假图片文件路径，视觉渲染由上游另派）。" if child.agent_profile != "render_agent" else "。")
+        + "\n- 持久化业务数据（签到名单、流水、任务条目等）：用 `record_put` / "
         "`record_append` / `record_update` 写入框架统一的 `record:<集合名>` 集合，"
         "**不要**只塞进 state_set 大 JSON 块或自己写文件——其它子任务读不到。"
         "\n- 返回值：一两句**事实结论摘要**（给上游编排用），禁止写「交给主人格/请转译/发图」"
@@ -251,30 +216,12 @@ def _format_subtask_prompt(
         "\n- 若本轮确实没有值得向主人播报的新进展（如决策全为观望/无变化），请在返回"
         f"结论开头单独一行写 {KANBAN_NO_BROADCAST_MARK}——任务照常完成归档，但不推群打扰。"
     )
-    parts.append(
-        "【工作区】你的唯一可写目录是框架绑定的 Artifact Workspace，禁止写入项目根目录、系统临时目录或其它任务目录。"
-    )
-    return "\n".join(parts)
-
-
-async def _build_resume_hint(child: AIAgentTask) -> str:
-    """重新调度时给能力代理的「断点续作」提示（目前仅插件开发的多步安装流程需要）。
-
-    审批挂起 → 批准 → 重新调度后，能力代理的对话 history 为空、会从头重做（重读指南 /
-    重新 scaffold）。这里按画像读对应的进度账本，给一段明确的续作指引，让它直接接着
-    copy/load/test，而不是把整套流程重跑一遍。非该类画像或无进行中流程时返回空串。
-    """
-    if child.agent_profile != "plugin_developer_agent":
-        return ""
-    try:
-        from gsuid_core.ai_core.buildin_tools.plugin_developer import (
-            install_resume_hint_for_task,
+    if can_write_files:
+        parts.append(
+            "【工作区】你的唯一可写目录是框架绑定的 Artifact Workspace，"
+            "禁止写入项目根目录、系统临时目录或其它任务目录。"
         )
-
-        return await install_resume_hint_for_task(child.id)
-    except Exception as e:
-        logger.debug(t("log.ai.kanban_construct_resume_checkpoint_fail", e=e))
-        return ""
+    return "\n".join(parts)
 
 
 async def _collect_upstream_artifacts(child: AIAgentTask) -> List[AIAgentArtifact]:
@@ -298,146 +245,53 @@ async def _collect_upstream_artifacts(child: AIAgentTask) -> List[AIAgentArtifac
     for dep_id in deps:
         rows = await AIAgentArtifact.list_for_task(dep_id)
         for r in rows:
+            if r.artifact_kind == "draft":
+                continue
             if r.id not in seen:
                 bag.append(r)
                 seen.add(r.id)
     return bag
 
 
-async def _persona_relay(
-    task: AIAgentTask, raw_result: str, is_approval_request: bool = False
-) -> Tuple[str, List[str]]:
-    """人格转译：能力代理结果再过一遍主人格口吻。
+def select_delivery_artifacts(
+    task: AIAgentTask,
+    arts: Sequence[AIAgentArtifact],
+) -> tuple[list[AIAgentArtifact], Optional[AIAgentArtifact]]:
+    """过滤重渲草稿并选定主产物：render_agent 同任务只交付最后一张定稿图。"""
+    from gsuid_core.ai_core.planning.tool_output_store import is_raster_image_mime
 
-    ``is_approval_request=True`` 时只说明在等私聊确认，不说任务已完成。
+    if not arts:
+        return [], None
 
-    把本子任务登记的 ``workspace_file`` / ``output`` artifact 显式列在转译 prompt
-    里——否则主人格转译时看不到 ``res_xxx`` 句柄，主人事后追问"刚才那张图呢"
-    会无法发出去。同时给转译 Agent 注入 ``send_message_by_ai`` 工具——它现在
-    支持 ``image_id="res_xxx"`` 自动从 Kanban artifact 读 payload、自动转 RM 发送，
-    所以单个工具就能覆盖文本 / 图片两种产物（详见
-    ``buildin_tools/message_sender.py``）。
+    active = [a for a in arts if a.artifact_kind != "draft"]
+    if not active:
+        active = [arts[-1]]
 
-    **优先发送二进制文件 artifact**：本函数会把 artifact 按"图片落盘文件 → 其它落盘
-    文件 → 纯文本 inline"三档排序，并把"推荐发送"句柄单独高亮，避免转译 agent 在
-    多份 artifact 里随机挑一个 inline 文本 artifact 发出去（实测 ``love_heart`` 会话
-    曾出现 code_agent 自己又叠了一份 HTML 模板预览图、转译 agent 发错那张的问题）。
+    def _is_img(a: AIAgentArtifact) -> bool:
+        return bool(a.payload_path) and is_raster_image_mime(a.mime or "")
 
-    转译 Agent 启用 SubAgent 日志（``is_subagent=True``）。早期为了避免 60+KB 噪声
-    曾经禁用过这个日志，但归一到 ``emit_proactive_message`` 后转译日志会作为
-    ``generator_log_files`` 挂到主 session 的 ``linked_agents`` 上——事后审计
-    "为什么转译时是这种口吻"必须有日志才能复盘。
+    output_id = (task.output_artifact_id or "").strip()
+    imgs = [a for a in active if _is_img(a)]
+    primary_img: Optional[AIAgentArtifact] = None
+    if imgs:
+        if output_id:
+            primary_img = next((a for a in imgs if a.id == output_id), None)
+        if primary_img is None:
+            # 同时间戳按出现先后取最后一份（list_for_task 按 created_at 升序）
+            primary_img = max(enumerate(imgs), key=lambda pair: (pair[1].created_at, pair[0]))[1]
 
-    返回 ``(转译后文本, 转译 SubAgent 日志路径列表)``。
-    """
-    if not task.persona_name:
-        return raw_result, []
+    if task.agent_profile == "render_agent" and primary_img is not None and len(imgs) > 1:
+        selected = [a for a in active if not _is_img(a) or a.id == primary_img.id]
+    else:
+        selected = list(active)
 
-    from gsuid_core.ai_core.persona import build_persona_prompt
-    from gsuid_core.ai_core.gs_agent import GsCoreAIAgent, create_agent
-    from gsuid_core.ai_core.register import get_all_tools
-    from gsuid_core.ai_core.session_logger import AISessionLogger
-
-    relay_log_files: List[str] = []
-    agent: Optional[GsCoreAIAgent] = None
-    relay_logger: Optional[AISessionLogger] = None
-
-    try:
-        arts = await AIAgentArtifact.list_for_task(task.id)
-        artifact_block: str = ""
-        if arts:
-            # 排序：图片落盘 > 其它落盘 > 纯 inline 文本；同档按时间倒序（最新先）
-            def _priority(a: AIAgentArtifact) -> int:
-                if a.payload_path and a.mime.startswith("image/"):
-                    return 0
-                if a.payload_path:
-                    return 1
-                return 2
-
-            sorted_arts = sorted(arts, key=lambda a: (_priority(a), -a.created_at.timestamp()))
-            recommended: Optional[AIAgentArtifact] = next(
-                (a for a in sorted_arts if a.payload_path and a.mime.startswith("image/")),
-                None,
-            ) or next((a for a in sorted_arts if a.payload_path), None)
-
-            lines: List[str] = []
-            for a in sorted_arts[:8]:
-                payload_hint = f" path={a.payload_path}" if a.payload_path else " (inline 文本)"
-                star = " ⭐" if recommended is not None and a.id == recommended.id else ""
-                lines.append(
-                    f"- {a.id} | kind={a.artifact_kind} | mime={a.mime}{payload_hint} | {a.summary[:80]}{star}"
-                )
-            hint = ""
-            if recommended is not None:
-                hint = (
-                    f"\n【待发媒体】优先把 `{recommended.id}`（{recommended.mime}）"
-                    "作为图片/文件发出；不要发纯文本预览档。"
-                )
-            # 句柄只给工具参数用；对用户可见台词禁止提 id / 工具名
-            artifact_block = (
-                "\n\n【内部·勿写入对用户台词】可用媒体/文件列表：\n"
-                + "\n".join(lines)
-                + hint
-                + "\n有图片时：用发送工具把图发出，台词只写一两句角色短句（结论/情绪）。"
-                "\n**严禁**在台词里出现：工具名、res_/img_ 句柄、artifact、主人格、"
-                "「交给谁发」、流程说明。"
-            )
-
-        base: str = await build_persona_prompt(task.persona_name, include_meme_protocol=False)
-        # 启用 SubAgent 日志：转译过程要进 generator_log_files，由 emitter
-        # 挂到主 session 的 linked_agents 上做事后审计。
-        relay_session_id: str = f"kanban_relay_{task.id[:8]}_{int(time.time())}"
-        agent = create_agent(
-            system_prompt=base,
-            create_by="Kanban_Relay",
-            persona_name=task.persona_name,
-            task_level="low",
-            session_id=relay_session_id,
-            is_subagent=True,
-        )
-        relay_logger = agent._session_logger
-
-        # 给转译 agent 准备最小工具池：只装 send_message_by_ai（已统一支持
-        # img_xxx / res_xxx / http / base64 多种来源，无需额外的 send_original_pic）
-        relay_tools = []
-        all_tools = get_all_tools()
-        if "send_message_by_ai" in all_tools:
-            relay_tools.append(all_tools["send_message_by_ai"].tool)
-
-        ev = _build_event(task)
-        if is_approval_request:
-            instruction = (
-                f"【播报转译·审批】助手完成了「{task.display_name}」，需要主人点头才能继续。"
-                "用你自己的角色口吻简短转告，并请主人同意或拒绝。"
-                "不要复述代码/细节，不要提工具名或内部流程，不要替主人做决定。"
-            )
-        else:
-            instruction = (
-                f"【播报转译】助手完成了「{task.display_name}」。"
-                "用你自己的角色口吻、一两句把结论告诉用户；"
-                "有图就调用发送工具把图发出去，台词只留角色短句。"
-                "**禁止**：复述大段数据；说「主人格/代理/句柄/artifact/工具名」；"
-                "把内部流程说明念给用户听；原样贴代码或原始报告。"
-            )
-        spoken: str = await agent.run(
-            user_message=f"{instruction}\n---\n{raw_result[:1500]}" + artifact_block,
-            ev=ev,
-            bot=_get_bot(task, ev),
-            tools=relay_tools,
-            return_mode="return",
-        )
-        clean = _sanitize_relay_spoken(spoken)
-        if clean:
-            return clean, relay_log_files
-        return _sanitize_relay_spoken(_sanitize_for_user(raw_result)), relay_log_files
-    except Exception as e:
-        logger.debug(t("log.ai.kanban_persona_rendition_code_fail", e=e))
-        return _sanitize_for_user(raw_result), relay_log_files
-    finally:
-        # 无论成功或异常，均记录并关闭转译 SubAgent 的 logger。
-        if relay_logger is not None:
-            relay_log_files.append(str(relay_logger._file_path))
-            relay_logger.close()
+    primary: Optional[AIAgentArtifact] = primary_img
+    if primary is None:
+        if output_id:
+            primary = next((a for a in selected if a.id == output_id), None)
+        if primary is None and selected:
+            primary = max(enumerate(selected), key=lambda pair: (pair[1].created_at, pair[0]))[1]
+    return selected, primary
 
 
 async def _notify(
@@ -445,8 +299,8 @@ async def _notify(
     message: str,
     trigger_reason: str,
     generator_log_files: Optional[List[str]] = None,
-) -> None:
-    """通过统一主动消息出口把转译 / 失败播报送给主人。
+) -> bool:
+    """通过统一主动消息出口把转译 / 失败播报送给主人，返回是否实际送出。
 
     替代旧 ``bot.send`` 直发的写法——经过 ``emit_proactive_message`` 后会自动：
     1. 在主用户 session 的 pydantic_ai history 里追加一条 assistant-only turn；
@@ -465,10 +319,11 @@ async def _notify(
     )
     if not sent:
         logger.warning(t("log.ai.kanban_fail_send_msg_task_failed", p0=task.ordinal))
+    return bool(sent)
 
 
-# 子任务播报静默信号 能力代理在最终输出里以本标记单独成段/作行首前缀，声明"本轮没有值得播报的
-KANBAN_NO_BROADCAST_MARK = "<<NO_BROADCAST>>"
+# 子任务播报静默信号：复用 journal.sanitizer.NO_BROADCAST_TOKEN 单一真源
+KANBAN_NO_BROADCAST_MARK = NO_BROADCAST_TOKEN
 # 只认行首位置（大小写不敏感）：正文中途提及该字面串不触发静默、也不被剥离
 _NO_BROADCAST_PATTERN = re.compile(
     rf"^[ \t]*{re.escape(KANBAN_NO_BROADCAST_MARK)}[ \t]*",
@@ -492,118 +347,388 @@ def _strip_no_broadcast(raw: str) -> Tuple[str, bool]:
     return stripped.strip(), True
 
 
-# 交互式 create_subagent：主人格转述、执行体不推群（进程内 set，见 §能力代理）。
-_INTERACTIVE_RELAY_ROOTS: set[str] = set()
-# 同步等待已超时：完成后唤醒主人格交付，禁止 _persona_relay 替发（2026-08-04）。
-_DEFERRED_MAIN_DELIVERY_ROOTS: set[str] = set()
+_DELIVERED_ROOT_TTL_SEC = 1800.0
+_KANBAN_NODE_HARD_TIMEOUT_SEC = 900.0
+_DELIVERY_COALESCE_SEC = 0.45
+_DELIVERY_WAKE_WINDOW_SEC = 180.0
+_DELIVERY_WAKE_MAX = 4
+# 交互式一次性群聊任务超过此时长后静默归档，避免数小时后突兀打扰群聊
+_STALE_INTERACTIVE_GROUP_DELIVERY_SEC = 1800.0
 
 
-def has_pending_interactive_deliveries() -> bool:
-    """进程内是否仍有等待回灌给主人格的交互式子任务。"""
-    return bool(_DEFERRED_MAIN_DELIVERY_ROOTS or _delivery_pending or _delivery_flush_tasks)
+class _CancellableTask(Protocol):
+    def done(self) -> bool: ...
+    def cancelled(self) -> bool: ...
+    def cancel(self, msg: object = None) -> bool: ...
 
 
-def mark_interactive_relay_root(root_id: str) -> None:
-    """登记「主人格转述、执行体静默」的交互式叶子根。"""
-    _INTERACTIVE_RELAY_ROOTS.add(root_id)
+@dataclass
+class _KanbanRuntime:
+    """进程内 Kanban 调度与回灌运行时态（单实例收口，取代分散全局集合）。"""
+
+    interactive_relay_roots: set[str] = field(default_factory=set)
+    deferred_delivery_roots: set[str] = field(default_factory=set)
+    active_delivery_wakes: set[str] = field(default_factory=set)
+    inline_claimed_roots: dict[str, float] = field(default_factory=dict)
+    delivered_roots: dict[str, float] = field(default_factory=dict)
+    running_node_tasks: dict[str, _CancellableTask] = field(default_factory=dict)
+    root_running_nodes: dict[str, set[str]] = field(default_factory=dict)
+    delivery_pending: dict[str, tuple[AIAgentTask, str]] = field(default_factory=dict)
+    delivery_flush_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    delivery_wake_hits: dict[str, list[float]] = field(default_factory=dict)
 
 
-def discard_interactive_relay_root(root_id: str) -> None:
-    """撤销 interactive + deferred 登记。"""
-    _INTERACTIVE_RELAY_ROOTS.discard(root_id)
-    _DEFERRED_MAIN_DELIVERY_ROOTS.discard(root_id)
+_rt = _KanbanRuntime()
 
 
-def mark_deferred_main_delivery(root_id: str) -> None:
-    """超时后保持静默，完成后改走 ``_wake_main_agent_for_delivery``。"""
-    _INTERACTIVE_RELAY_ROOTS.add(root_id)
-    _DEFERRED_MAIN_DELIVERY_ROOTS.add(root_id)
+@contextmanager
+def track_running_node(
+    root_id: str,
+    task_id: str,
+    task: _CancellableTask | None = None,
+) -> Iterator[None]:
+    """登记在途任务节点协程，供暂停 / 取消 / 改派即时中断并在退出时自动清理。"""
+    active: _CancellableTask | None = task if task is not None else asyncio.current_task()
+    if root_id not in _rt.root_running_nodes:
+        _rt.root_running_nodes[root_id] = set()
+    _rt.root_running_nodes[root_id].add(task_id)
+    if active is not None:
+        _rt.running_node_tasks[task_id] = active
+    try:
+        yield
+    finally:
+        if active is not None and task_id in _rt.running_node_tasks and _rt.running_node_tasks[task_id] is active:
+            _rt.running_node_tasks.pop(task_id, None)
+        if root_id in _rt.root_running_nodes:
+            _rt.root_running_nodes[root_id].discard(task_id)
+            if not _rt.root_running_nodes[root_id]:
+                _rt.root_running_nodes.pop(root_id, None)
 
 
-def try_claim_deferred_for_inline_return(root_id: str) -> bool:
-    """超时边界：deferred 仍在则 claim 并 True（本轮 tool_return，避免与 wake 双份）。"""
-    if root_id in _DEFERRED_MAIN_DELIVERY_ROOTS:
-        _DEFERRED_MAIN_DELIVERY_ROOTS.discard(root_id)
+def cancel_running_node(task_id: str) -> bool:
+    """取消指定任务节点正在运行的能力代理协程。"""
+    running = _rt.running_node_tasks.pop(task_id, None)
+    if running is not None and not running.done():
+        running.cancel()
         return True
     return False
 
 
+def _cancel_queued_delivery_wake(root_task_id: str) -> bool:
+    """取消尚未进入 session.run 的合并等待回灌，返回是否拦截到了排队项。"""
+    suffix = f"|{root_task_id}"
+    intercepted = False
+    for key in [k for k in list(_rt.delivery_pending) if k.endswith(suffix)]:
+        if key in _rt.delivery_pending:
+            _rt.delivery_pending.pop(key, None)
+            intercepted = True
+        ft = _rt.delivery_flush_tasks.pop(key, None)
+        if ft is not None and not ft.done():
+            ft.cancel()
+    return intercepted
+
+
+def cancel_running_root(root_task_id: str, *, clear_delivery: bool = True) -> int:
+    """取消整棵任务树下所有在途协程，并清理待回灌队列。"""
+    node_ids = set(_rt.root_running_nodes.pop(root_task_id, set()))
+    node_ids.add(root_task_id)
+    cancelled = sum(1 for nid in node_ids if cancel_running_node(nid))
+    if clear_delivery:
+        discard_interactive_relay_root(root_task_id)
+        _cancel_queued_delivery_wake(root_task_id)
+    return cancelled
+
+
+def has_pending_interactive_deliveries() -> bool:
+    """进程内是否仍有等待回灌给主人格的交互式子任务。"""
+    return bool(_rt.deferred_delivery_roots or _rt.delivery_pending or _rt.delivery_flush_tasks)
+
+
+def discard_interactive_relay_root(root_id: str) -> None:
+    """撤销 interactive + deferred 登记。"""
+    _rt.interactive_relay_roots.discard(root_id)
+    _rt.deferred_delivery_roots.discard(root_id)
+    _rt.inline_claimed_roots.pop(root_id, None)
+
+
+def mark_deferred_main_delivery(root_id: str) -> None:
+    """超时后保持静默，完成后改走 ``_wake_main_agent_for_delivery``。"""
+    _rt.interactive_relay_roots.add(root_id)
+    _rt.deferred_delivery_roots.add(root_id)
+
+
+def claim_inline_delivery(root_id: str, *, track_delivery: bool = True, now: float | None = None) -> bool:
+    """内联/轮询原子认领终态交付权：拦截未触发或排队中的后台回灌，严防双发。"""
+    rid = (root_id or "").strip()
+    if not rid:
+        return False
+    claimed = False
+    if rid in _rt.deferred_delivery_roots:
+        _rt.deferred_delivery_roots.discard(rid)
+        _cancel_queued_delivery_wake(rid)
+        claimed = True
+    elif _cancel_queued_delivery_wake(rid):
+        claimed = True
+    if claimed and track_delivery and rid not in _rt.delivered_roots:
+        _rt.inline_claimed_roots[rid] = now if now is not None else time.time()
+    return claimed
+
+
+def release_inline_claim(root_id: str) -> None:
+    """认领后查无任务行时回滚内联认领记号，避免长期滞留 completed_queued。"""
+    rid = (root_id or "").strip()
+    if rid:
+        _rt.inline_claimed_roots.pop(rid, None)
+
+
+def release_inline_claimed_roots(extra: MutableMapping[str, object]) -> None:
+    """主通道异常中断或静默结束时清理本轮未送达的内联认领记号，防残留 completed_queued。"""
+    raw = extra[_INLINE_CLAIMED_EXTRA_KEY] if _INLINE_CLAIMED_EXTRA_KEY in extra else None
+    if not isinstance(raw, list):
+        return
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            release_inline_claim(item)
+    raw.clear()
+
+
+_INLINE_CLAIMED_EXTRA_KEY = "inline_claimed_roots"
+
+
+def record_inline_claimed_root(extra: MutableMapping[str, object], root_id: str) -> None:
+    """记录本轮内联认领但尚未确认发出的根任务，供收尾发送后统一打 delivered。"""
+    rid = (root_id or "").strip()
+    if not rid:
+        return
+    raw = extra[_INLINE_CLAIMED_EXTRA_KEY] if _INLINE_CLAIMED_EXTRA_KEY in extra else None
+    if isinstance(raw, list):
+        if rid not in raw:
+            raw.append(rid)
+        return
+    extra[_INLINE_CLAIMED_EXTRA_KEY] = [rid]
+
+
+def mark_inline_claimed_roots_delivered(extra: MutableMapping[str, object]) -> None:
+    """主通道完成可见回复后，将本轮内联认领的根任务标为已送达。"""
+    raw = extra[_INLINE_CLAIMED_EXTRA_KEY] if _INLINE_CLAIMED_EXTRA_KEY in extra else None
+    if not isinstance(raw, list):
+        return
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            mark_root_delivered(item)
+    raw.clear()
+
+
+DeliveryPhase = Literal["running", "completed_queued", "delivered"]
+
+
+def _prune_delivery_timestamps(ts_now: float) -> None:
+    for store in (_rt.inline_claimed_roots, _rt.delivered_roots):
+        for k in [k for k, ts in store.items() if ts_now - ts > _DELIVERED_ROOT_TTL_SEC]:
+            store.pop(k, None)
+
+
+def mark_root_delivered(root_id: str, *, now: float | None = None) -> None:
+    """标记该根任务已实际通过主通道或兜底通道送达用户。"""
+    rid = (root_id or "").strip()
+    if not rid:
+        return
+    ts_now = now if now is not None else time.time()
+    _prune_delivery_timestamps(ts_now)
+    _rt.inline_claimed_roots.pop(rid, None)
+    _rt.delivered_roots[rid] = ts_now
+
+
+def get_delivery_phase(root_id: str, *, now: float | None = None) -> DeliveryPhase:
+    """区分终态任务的真实出站阶段：running / completed_queued（待主通道发出）/ delivered（已送达）。"""
+    rid = (root_id or "").strip()
+    if not rid:
+        return "running"
+    ts_now = now if now is not None else time.time()
+    _prune_delivery_timestamps(ts_now)
+    if rid in _rt.delivered_roots:
+        return "delivered"
+    suffix = f"|{rid}"
+    if (
+        rid in _rt.active_delivery_wakes
+        or rid in _rt.deferred_delivery_roots
+        or rid in _rt.inline_claimed_roots
+        or any(key.endswith(suffix) for key in _rt.delivery_pending)
+    ):
+        return "completed_queued"
+    return "running"
+
+
 def _consume_interactive_relay(root_id: str) -> bool:
     """读即弃：是否 interactive 静默。"""
-    if root_id in _INTERACTIVE_RELAY_ROOTS:
-        _INTERACTIVE_RELAY_ROOTS.discard(root_id)
+    if root_id in _rt.interactive_relay_roots:
+        _rt.interactive_relay_roots.discard(root_id)
         return True
     return False
 
 
 def _consume_deferred_main_delivery(root_id: str) -> bool:
     """读即弃：是否需唤醒主人格。"""
-    if root_id in _DEFERRED_MAIN_DELIVERY_ROOTS:
-        _DEFERRED_MAIN_DELIVERY_ROOTS.discard(root_id)
+    if root_id in _rt.deferred_delivery_roots:
+        _rt.deferred_delivery_roots.discard(root_id)
         return True
     return False
+
+
+_DELIVERY_CARD_LIMIT = 8
+
+
+_INLINE_CLAIM_DELIVERY_NOTE = (
+    "[delivery_state=completed_queued]（产物尚未发给用户，须由你本轮发出；未发出前严禁声称已送达）"
+)
+
+
+def _task_attribution_bits(task: AIAgentTask, owner: str) -> list[str]:
+    bits: list[str] = []
+    if owner:
+        bits.append(f"发起人：`@{owner}`")
+    if isinstance(task.created_at, datetime):
+        bits.append(f"发起时间：{task.created_at.strftime('%H:%M:%S')}")
+    goal_brief = " ".join((task.goal or "").split())[:40]
+    if goal_brief:
+        bits.append(f"原提问：{goal_brief}")
+    return bits
 
 
 def _format_delivery_for_main_agent(
     task: AIAgentTask,
     raw_result: str,
-    arts: List[AIAgentArtifact],
+    arts: Sequence[AIAgentArtifact],
     *,
     allow_render: bool = True,
 ) -> str:
-    """拼给主人格的交付包：与 PersistedHandleCard 同形，禁止全文塞 prompt。"""
-    _ = raw_result
-    from gsuid_core.ai_core.planning.tool_output_protocol import PersistedHandleCard
+    """统一终态交付收据格式化（同步纯计算核心）。"""
+    from gsuid_core.ai_core.planning.tool_output_store import (
+        PersistedHandleCard,
+        load_payload_text,
+        is_raster_image_mime,
+    )
+    from gsuid_core.ai_core.planning.tool_output_helper import payload_is_long_structured
 
+    owner = (task.owner_user_id or "").strip()
+    attr_bits = _task_attribution_bits(task, owner)
+    if task.status == "failed":
+        reason = (task.failure_reason or raw_result or "执行受阻").strip()[:360]
+        parts = [f"【子任务未完成】任务#{task.ordinal}「{task.display_name}」未能完成。"]
+        if attr_bits:
+            parts.append("｜".join(attr_bits) + "。")
+        parts.append(f"内部受阻原因（仅供知情，勿对用户复述内部细节，禁止为此出图）: {reason}")
+        return "\n".join(parts)
+
+    selected_arts, primary_art = select_delivery_artifacts(task, arts)
+    truncated_cards = len(selected_arts) > _DELIVERY_CARD_LIMIT
+    if truncated_cards:
+        # 超限时优先保留主产物与最新非日志产物，防止早期探针挤掉终稿
+        ordered = sorted(
+            enumerate(selected_arts),
+            key=lambda pair: (
+                0 if (primary_art is not None and pair[1].id == primary_art.id) else 1,
+                1 if pair[1].artifact_kind == "log" else 0,
+                -pair[0],
+            ),
+        )
+        picked_arts = [a for _, a in ordered[:_DELIVERY_CARD_LIMIT]]
+    else:
+        picked_arts = selected_arts
     cards: List[str] = []
-    primary = ""
-    primary_is_image = False
-    for a in arts[:8]:
+    seen_ids: set[str] = set()
+    for a in picked_arts:
+        seen_ids.add(a.id)
         mime = a.mime or "text/plain"
-        is_img = bool(mime.startswith("image/"))
-        size = len((a.payload_inline or "").encode("utf-8")) if a.payload_inline else 0
+        is_img = bool(a.payload_path) and is_raster_image_mime(mime)
+        body = ""
+        if not is_img:
+            loaded, err = load_payload_text(payload_inline=a.payload_inline, payload_path=a.payload_path or "")
+            body = loaded if not err else (a.payload_inline or a.summary or "")
+        size = len(body.encode("utf-8")) if body else 0
+        is_long = (not is_img) and payload_is_long_structured(body)
         card = PersistedHandleCard(
             id=a.id,
             kind="image" if is_img else "artifact",
             mime=mime,
-            summary=(a.summary or "")[:200],
+            summary=(a.summary or body[:200] or "")[:200],
             size_bytes=size,
             read_tool="read_handle",
-            long_structured=not is_img,
+            long_structured=is_long,
             speech_expand=False,
-            render_allowed=allow_render,
+            render_allowed=allow_render and is_long,
         )
         cards.append(card.format())
-        if is_img and not primary:
-            primary = a.id
-            primary_is_image = True
-    if not primary and arts:
-        primary = arts[0].id
-        primary_is_image = bool((arts[0].mime or "").startswith("image/"))
-
-    owner = (task.owner_user_id or "").strip()
-    parts = [
-        f"【子任务交付】任务#{task.ordinal}「{task.display_name}」已完成。",
+    primary = primary_art.id if primary_art is not None else ""
+    primary_is_image = (
+        primary_art is not None and bool(primary_art.payload_path) and is_raster_image_mime(primary_art.mime or "")
+    )
+    direct_media = [
+        m.group(0)
+        for m in MEDIA_HANDLE_RE.finditer(raw_result or "")
+        if not m.group(0).startswith("res_") and m.group(0) not in seen_ids
     ]
-    if owner:
-        parts.append(f"发起人：`@{owner}`。本帧产物只发给该发起人，禁止改 user_id，禁止发送其它任务的句柄。")
+
+    if task.status == "waiting_approval":
+        status_word = "等待审批"
+    elif task.status == "cancelled":
+        status_word = "已取消"
+    else:
+        status_word = "已完成"
+    parts = [f"【子任务交付】任务#{task.ordinal}「{task.display_name}」{status_word}。"]
+    if attr_bits:
+        tail_rule = "。本帧产物只发给该发起人，禁止改 user_id，禁止发送其它任务的句柄。" if owner else "。"
+        parts.append("｜".join(attr_bits) + tail_rule)
     if cards:
         parts.append("产物句柄卡：")
         parts.extend(cards)
         if primary and primary_is_image:
             parts.append(f"💡 主图：`{primary}` → send_message_by_ai(image_id=)。")
-    elif task.failure_reason:
-        parts.append(f"失败原因: {task.failure_reason[:500]}")
+        if truncated_cards and raw_result.strip():
+            parts.append(f"结论摘要: {raw_result.strip()[:400]}")
+    elif raw_result.strip():
+        parts.append(f"结论摘要: {raw_result.strip()[:400]}")
+    if direct_media:
+        uniq_media = ", ".join(list(dict.fromkeys(direct_media))[:4])
+        parts.append(f"💡 媒体资源: {uniq_media} → send_message_by_ai 对应媒体参数发送（勿把句柄写入台词）。")
     return "\n".join(parts)
 
 
-# 回灌合并：payload 按 session|root 存最新，邮箱记「有消息」，flush 控节奏
-_delivery_pending: dict[str, tuple[AIAgentTask, str]] = {}
-_delivery_flush_tasks: dict[str, asyncio.Task] = {}
-_DELIVERY_COALESCE_SEC = 0.45
-_DELIVERY_WAKE_WINDOW_SEC = 180.0
-_DELIVERY_WAKE_MAX = 4
-_delivery_wake_hits: dict[str, list[float]] = {}
+async def format_task_delivery_receipt(
+    task: AIAgentTask,
+    raw_result: str = "",
+    arts: Optional[Sequence[AIAgentArtifact]] = None,
+    *,
+    allow_render: bool = True,
+    inline_claimed: bool = False,
+) -> str:
+    """统一终态交付收据（子节点按节点取产物防上游污染，根节点按整树汇总）。"""
+    if task.status == "failed":
+        resolved_arts: Sequence[AIAgentArtifact] = ()
+    elif arts is not None:
+        resolved_arts = arts
+    elif task.parent_task_id:
+        resolved_arts = await AIAgentArtifact.list_for_task(task.id)
+    else:
+        resolved_arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
+    receipt = _format_delivery_for_main_agent(task, raw_result, resolved_arts, allow_render=allow_render)
+    if inline_claimed and task.status == "completed":
+        return f"{receipt}\n{_INLINE_CLAIM_DELIVERY_NOTE}"
+    return receipt
+
+
+# 回灌合并：payload 按 session|root 存最新，延迟 task 控唤醒合并节奏
+def stale_interactive_group_minutes(task: AIAgentTask, *, now: Optional[datetime] = None) -> int:
+    """一次性群聊交互子任务超时则返回已耗时分钟数，否则返回 0。"""
+    if task.parent_task_id or task.recurring_trigger or task.template_root_id or task.template_subtask_id:
+        return 0
+    if (task.user_type if task.user_type in _VALID_USER_TYPES else "direct") == "direct":
+        return 0
+    created = task.created_at
+    if not isinstance(created, datetime):
+        return 0
+    elapsed = ((now or datetime.now(tz=created.tzinfo)) - created).total_seconds()
+    return max(1, int(elapsed // 60)) if elapsed >= _STALE_INTERACTIVE_GROUP_DELIVERY_SEC else 0
 
 
 def _delivery_wake_key(session_id: str, root_id: str) -> str:
@@ -611,12 +736,12 @@ def _delivery_wake_key(session_id: str, root_id: str) -> str:
 
 
 def _prune_delivery_wake_hits(key: str, now: float) -> list[float]:
-    hits = _delivery_wake_hits[key] if key in _delivery_wake_hits else []
+    hits = _rt.delivery_wake_hits[key] if key in _rt.delivery_wake_hits else []
     kept = [ts for ts in hits if now - ts <= _DELIVERY_WAKE_WINDOW_SEC]
     if kept:
-        _delivery_wake_hits[key] = kept
-    elif key in _delivery_wake_hits:
-        del _delivery_wake_hits[key]
+        _rt.delivery_wake_hits[key] = kept
+    elif key in _rt.delivery_wake_hits:
+        del _rt.delivery_wake_hits[key]
     return kept
 
 
@@ -630,7 +755,7 @@ def record_delivery_wake(session_id: str, root_id: str, *, now: float | None = N
     key = _delivery_wake_key(sid, rid)
     kept = _prune_delivery_wake_hits(key, ts)
     kept.append(ts)
-    _delivery_wake_hits[key] = kept
+    _rt.delivery_wake_hits[key] = kept
     return len(kept)
 
 
@@ -651,67 +776,55 @@ def delivery_wake_blocks_new_delegate(session_id: str) -> bool:
 
 
 async def _wake_main_agent_for_delivery(task: AIAgentTask, raw_result: str) -> None:
-    """能力代理完成后回灌主 session；同 root 短窗合并为一次。
-
-    payload 与「有消息」分开存：邮箱槽位按 (kind, root) 精确消费，绝不用会话级
-    drain 当布尔量——那会把兄弟 root 的待投递一并抽走，后到 flush 就静默丢单。
-    """
+    """能力代理完成后回灌主 session；同 root 短窗合并为一次。"""
     session_id = (task.session_id or "").strip()
     root_id = task.root_task_id or task.id
     key = f"{session_id}|{root_id}"
     # 同 root 二次完成：payload 覆盖为最新，避免 wake 用过期结果
-    _delivery_pending[key] = (task, raw_result)
-    post_to_session(
-        session_id,
-        Directive(
-            kind="delivery",
-            reason_code="kanban_delivery",
-            observation=f"子任务 {task.display_name or root_id} 已结束。",
-        ),
-        merge_key=root_id,
-    )
-    existing = _delivery_flush_tasks.get(key)
+    _rt.delivery_pending[key] = (task, raw_result)
+    existing = _rt.delivery_flush_tasks[key] if key in _rt.delivery_flush_tasks else None
     if existing is not None and not existing.done():
         return
 
     async def _flush() -> None:
         try:
             await asyncio.sleep(_DELIVERY_COALESCE_SEC)
-            _delivery_flush_tasks.pop(key, None)
-            item = _delivery_pending.pop(key, None)
-            # 邮箱只作顾问记录（prepare 尚未 drain）。唤醒只看 payload，避免 AND 闩丢单。
-            drain_one(session_id, "delivery", root_id)
+            _rt.delivery_flush_tasks.pop(key, None)
+            item = _rt.delivery_pending.pop(key, None)
             if item is not None:
                 await _wake_main_agent_for_delivery_now(item[0], item[1])
         except Exception as e:
             logger.warning(t("log.ai.delivery_coalesce_flush_skip", e=e))
-            _delivery_flush_tasks.pop(key, None)
-            _delivery_pending.pop(key, None)
+            _rt.delivery_flush_tasks.pop(key, None)
+            _rt.delivery_pending.pop(key, None)
 
-    _delivery_flush_tasks[key] = asyncio.create_task(_flush())
+    _rt.delivery_flush_tasks[key] = asyncio.create_task(_flush())
 
 
 async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) -> None:
     """实际唤醒主人格（合并后单次）。"""
-    arts = await AIAgentArtifact.list_for_task(task.id)
+    stale_mins = stale_interactive_group_minutes(task)
+    if stale_mins > 0:
+        logger.warning(t("log.ai.kanban_stale_delivery_suppressed", task=task.id[:8], mins=stale_mins))
+        return
+    is_failed = task.status == "failed"
     from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
 
-    allow_render = persona_allows_capability_agent(task.persona_name, "render_agent")
-    delivery = _format_delivery_for_main_agent(task, raw_result, arts, allow_render=allow_render)
+    allow_render = (not is_failed) and persona_allows_capability_agent(task.persona_name, "render_agent")
+    delivery = await format_task_delivery_receipt(task, raw_result, allow_render=allow_render)
     ev = _build_event(task)
     bot = _get_bot(task, ev)
 
-    from gsuid_core.ai_core.session_registry import get_ai_session_registry
+    from gsuid_core.ai_core.async_delivery import (
+        build_delivery_hints,
+        resolve_live_session,
+        note_delivery_followup_if_sent,
+    )
 
     session_id = (task.session_id or "").strip()
-    session = get_ai_session_registry().get_ai_session(session_id) if session_id else None
-    if session is None and session_id and bot is not None:
-        from gsuid_core.ai_core.ai_router import get_ai_session
-
-        session = await get_ai_session(ev)
+    session = await resolve_live_session(session_id, ev, bot)
 
     if session is None or bot is None:
-        # 兜底通知没有跑主人格，不能占用本窗的委派次数。
         logger.warning(
             t(
                 "log.ai.kanban_deferred_wake_fallback_relay",
@@ -719,47 +832,59 @@ async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) 
                 reason=f"session={session is not None},bot={bot is not None}",
             )
         )
-        if bot is not None:
-            short = _sanitize_relay_spoken(_sanitize_for_user(raw_result or ""))
-            if short:
-                await _notify(
-                    task,
-                    short,
-                    trigger_reason=f"delivery_no_session:{task.display_name}",
-                )
+        if bot is not None and not is_failed:
+            short = _sanitize_fallback_spoken(raw_result or "")
+            if short and await _notify(
+                task,
+                short,
+                trigger_reason=f"delivery_no_session:{task.display_name}",
+            ):
+                mark_root_delivered((task.root_task_id or task.id).strip())
         return
 
     root_id = (task.root_task_id or task.id).strip()
     owner = (task.owner_user_id or "").strip()
-    # 私聊（direct）里消息只会发给发起人本人，@ 没有提醒意义、反而污染台词；
-    # 只在群聊/频道场景注入 @提示（user_type 口径与 _build_event 一致）。
     _user_type = task.user_type if task.user_type in _VALID_USER_TYPES else "direct"
-    at_hint = f"收尾时 @发起人 `@{owner}`。" if owner and _user_type != "direct" else ""
-    title_ban = ""
-    if owner:
-        from gsuid_core.ai_core.utils import _is_master_user
-        from gsuid_core.ai_core.persona.settings import get_master_title
+    is_group = _user_type != "direct"
+    at_hint, title_ban = build_delivery_hints(
+        owner=owner,
+        is_group=is_group,
+        persona_name=task.persona_name,
+    )
+    from gsuid_core.ai_core.control.lines import failure_wake_line, delivery_wake_line
 
-        if not _is_master_user(owner):
-            title = get_master_title(task.persona_name or "")
-            if title:
-                title_ban = f"发起人不是主人，禁止称「{title}」。"
-    from gsuid_core.ai_core.control.lines import delivery_wake_line
+    frame_text = (
+        failure_wake_line(delivery, at_hint, title_ban)
+        if is_failed
+        else delivery_wake_line(delivery, at_hint, title_ban, allow_render=allow_render)
+    )
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
 
-    frame_text = delivery_wake_line(delivery, at_hint, title_ban, allow_render=allow_render)
     record_delivery_wake(session_id, root_id)
     root_token = bind_delivery_root(root_id)
+    _rt.active_delivery_wakes.add(root_id)
     try:
-        await session.run(
-            user_message=frame_text,
-            bot=bot,
-            ev=ev,
-            return_mode="by_bot",
-            has_active_task=True,
-            is_framework_injection=True,
-        )
+        with detached_turn_scope():
+            await session.run(
+                user_message=frame_text,
+                bot=bot,
+                ev=ev,
+                return_mode="by_bot",
+                has_active_task=not is_failed,
+                is_framework_injection=True,
+            )
     finally:
+        _rt.active_delivery_wakes.discard(root_id)
         reset_delivery_root(root_token)
+    if session.last_run_sent_visible_reply or session.last_run_sent_image:
+        mark_root_delivered(root_id)
+    note_delivery_followup_if_sent(
+        session,
+        session_id=session_id,
+        ev=ev,
+        owner=owner,
+        is_group=is_group,
+    )
     logger.info(t("log.ai.kanban_deferred_main_delivery_done", task=task.id[:8]))
 
 
@@ -773,10 +898,7 @@ async def _finish_capability_delivery(
     is_failure: bool = False,
     is_approval: bool = False,
 ) -> None:
-    """能力代理终态统一出口：交互/有主 session → 回灌主人格；否则极简推群。
-
-    **交互路径绝不 ``_persona_relay``**——完成后只 ``_wake_main_agent_for_delivery``。
-    """
+    """能力代理终态统一出口：交互/有主 session → 回灌主人格；否则极简推群。"""
     interactive = _consume_interactive_relay(root.id)
     deferred = _consume_deferred_main_delivery(root.id)
 
@@ -800,25 +922,28 @@ async def _finish_capability_delivery(
 
     # 无主 session 的纯后台：失败/审批/结论走 notify，不跑 Kanban_Relay LLM
     if is_failure:
-        await _notify_failure(root, child, raw_result)
+        if await _notify_failure(root, child, raw_result):
+            mark_root_delivered(root.id)
         return
     if is_approval or (raw_result and not no_broadcast):
-        short = _sanitize_relay_spoken(_sanitize_for_user(raw_result))
-        if short:
-            await _notify(
-                child,
-                short,
-                trigger_reason=(
-                    f"approval_request:{child.display_name}" if is_approval else f"subtask={child.display_name}"
-                ),
-            )
+        short = _sanitize_fallback_spoken(raw_result)
+        if short and await _notify(
+            child,
+            short,
+            trigger_reason=(
+                f"approval_request:{child.display_name}" if is_approval else f"subtask={child.display_name}"
+            ),
+        ):
+            mark_root_delivered(root.id)
 
 
 async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
     """派活单个子任务节点。"""
     lock = kanban.get_task_node_lock(child.id)
     if lock.locked():
-        return
+        active_cap = _rt.running_node_tasks[child.id] if child.id in _rt.running_node_tasks else None
+        if active_cap is not None and not active_cap.done() and not active_cap.cancelled():
+            return
     async with lock:
         # 再读一次最新状态防 race
         fresh = await AIAgentTask.get_by_id(child.id)
@@ -842,11 +967,10 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
             )
             return
 
-        # 1) 条件 SQL 抢锁
+        # 1) 条件 SQL 抢锁（同步回写 fresh.status）
         won = await kanban.mark_subtask_running(fresh)
         if not won:
             return
-        fresh.status = "running"
 
         # 2) 绑定工作区 + 上下文
         workspace = ensure_workspace(root.id, fresh.id, agent_profile=fresh.agent_profile)
@@ -863,30 +987,66 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
         ev = _build_event(fresh)
         bot = _get_bot(fresh, ev)
         upstream = await _collect_upstream_artifacts(fresh)
-        resume_hint = await _build_resume_hint(fresh)
-        prompt = _format_subtask_prompt(root, fresh, upstream, resume_hint)
+        prompt = _format_subtask_prompt(root, fresh, upstream)
 
-        # 3) 让能力代理执行
+        # 3) 让能力代理执行（登记在途协程供暂停/终结/改派即时中断）
         raw_result: str = ""
+        cap_task: asyncio.Task[str] | None = None
         try:
             from gsuid_core.ai_core.capability_agents.runner import run_capability_agent
 
             profile_id = fresh.agent_profile or "research_agent"
-            raw_result = await run_capability_agent(
-                profile_id=profile_id,
-                task=prompt,
-                ev=ev,
-                bot=bot,
-                session_id_suffix=f"kanban_{root.id[:6]}_{fresh.id[:6]}",
-                persona_name=fresh.persona_name or root.persona_name or "",
+            cap_task = asyncio.create_task(
+                run_capability_agent(
+                    profile_id=profile_id,
+                    task=prompt,
+                    ev=ev,
+                    bot=bot,
+                    session_id_suffix=f"kanban_{root.id[:6]}_{fresh.id[:6]}",
+                    persona_name=fresh.persona_name or root.persona_name or "",
+                )
             )
-        except Exception as e:
-            logger.exception(t("log.ai.kanban_subtask_raised_fail", e=e))
-            await kanban.mark_subtask_failed(fresh, f"{type(e).__name__}: {e}")
+            with track_running_node(root.id, fresh.id, cap_task):
+                async with asyncio.timeout(_KANBAN_NODE_HARD_TIMEOUT_SEC) as _hard_to:
+                    raw_result = await cap_task
+        except TimeoutError as e:
+            if _hard_to.expired():
+                if cap_task is not None:
+                    if not cap_task.done():
+                        cap_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await cap_task
+                mins = max(1, int(_KANBAN_NODE_HARD_TIMEOUT_SEC // 60))
+                reason = f"执行超时（超过 {mins} 分钟）"
+                logger.warning(t("log.ai.kanban_node_hard_timeout", task=fresh.id[:8], mins=mins))
+            else:
+                logger.exception(t("log.ai.kanban_subtask_raised_fail", e=e))
+                reason = f"{type(e).__name__}: {e}"
+            await kanban.mark_subtask_failed(fresh, reason)
             await _finish_capability_delivery(
                 root=root,
                 child=fresh,
-                raw_result=f"{type(e).__name__}: {e}",
+                raw_result=reason,
+                bot=bot,
+                is_failure=True,
+            )
+            return
+        except asyncio.CancelledError:
+            cur_node = await AIAgentTask.get_by_id(fresh.id)
+            cur_root = await AIAgentTask.get_by_id(root.id) if root.id != fresh.id else cur_node
+            if (cur_node is not None and cur_node.status != "running") or (
+                cur_root is not None and cur_root.status in ("paused", "failed", "cancelled")
+            ):
+                return
+            raise
+        except Exception as e:
+            logger.exception(t("log.ai.kanban_subtask_raised_fail", e=e))
+            err_reason = f"{type(e).__name__}: {e}"
+            await kanban.mark_subtask_failed(fresh, err_reason)
+            await _finish_capability_delivery(
+                root=root,
+                child=fresh,
+                raw_result=err_reason,
                 bot=bot,
                 is_failure=True,
             )
@@ -900,10 +1060,28 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
             # 纯标记输出也要留档，下游依赖本节点 artifact 时不至于拿到空上游
             raw_result = "（本轮无值得播报的进展）"
 
-        # 4) 挂起不留档、不叫醒主人格。批准后的回灌另走调用会话。
+        # 4) 挂起、暂停、取消或已被重派重置为 pending 时：禁止反写 completed 或回灌发群。
         latest = await AIAgentTask.get_by_id(fresh.id)
-        if latest is not None and latest.status == "waiting_approval":
+        latest_root = await AIAgentTask.get_by_id(root.id) if root.id != fresh.id else latest
+        if latest is None or latest.status != "running":
             return
+        if latest_root is not None and latest_root.status in ("paused", "failed", "cancelled"):
+            return
+        from gsuid_core.ai_core.capability_agents.runner import is_capability_error_text
+
+        if is_capability_error_text(raw_result or ""):
+            err_body = (raw_result or "").strip()[:1000]
+            await kanban.mark_subtask_failed(fresh, err_body)
+            await _finish_capability_delivery(
+                root=root,
+                child=fresh,
+                raw_result=err_body,
+                bot=bot,
+                no_broadcast=no_broadcast,
+                is_failure=True,
+            )
+            return
+
         output_id = latest.output_artifact_id if latest and latest.output_artifact_id else ""
         if not output_id and raw_result:
             art = await put_artifact(
@@ -915,7 +1093,6 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
             )
             if art is not None:
                 output_id = art.id
-        # 子代理终态落盘（FileOS）；I/O 失败不阻断终态
         from gsuid_core.ai_core.planning.tool_output_helper import persist_subagent_result
 
         try:
@@ -924,47 +1101,31 @@ async def _run_one_task_node(root: AIAgentTask, child: AIAgentTask) -> None:
                 content=raw_result,
                 task=fresh,
                 res_handle=output_id or "",
-                is_silent_check=no_broadcast,
+                is_silent_check=no_broadcast and is_silent_payload(raw_result),
             )
         except Exception as _pe:
             logger.debug(t("log.ai.persist_subagent_result_skip", e=_pe))
 
-        # 5) 落终态
-        from gsuid_core.ai_core.capability_agents.runner import (
-            CAPABILITY_AGENT_ERROR_PREFIX,
+        await kanban.mark_subtask_completed(fresh, output_artifact_id=output_id)
+        if no_broadcast:
+            logger.debug(
+                t(
+                    "log.ai.kanban_subtask_declared_silence",
+                    p0=fresh.display_name,
+                    KANBAN_NO_BROADCAST_MARK=KANBAN_NO_BROADCAST_MARK,
+                )
+            )
+        await _finish_capability_delivery(
+            root=root,
+            child=fresh,
+            raw_result=raw_result or "",
+            bot=bot,
+            no_broadcast=no_broadcast,
         )
 
-        if (raw_result or "").startswith(CAPABILITY_AGENT_ERROR_PREFIX):
-            await kanban.mark_subtask_failed(fresh, raw_result[:1000])
-            await _finish_capability_delivery(
-                root=root,
-                child=fresh,
-                raw_result=raw_result[:1000],
-                bot=bot,
-                no_broadcast=no_broadcast,
-                is_failure=True,
-            )
-        else:
-            await kanban.mark_subtask_completed(fresh, output_artifact_id=output_id)
-            if no_broadcast:
-                logger.debug(
-                    t(
-                        "log.ai.kanban_subtask_declared_silence",
-                        p0=fresh.display_name,
-                        KANBAN_NO_BROADCAST_MARK=KANBAN_NO_BROADCAST_MARK,
-                    )
-                )
-            await _finish_capability_delivery(
-                root=root,
-                child=fresh,
-                raw_result=raw_result or "",
-                bot=bot,
-                no_broadcast=no_broadcast,
-            )
 
-
-async def _notify_failure(root: AIAgentTask, child: AIAgentTask, reason: str) -> None:
-    """子任务失败时按 failure_policy 通知主人格。默认 notify_persona。
+async def _notify_failure(root: AIAgentTask, child: AIAgentTask, reason: str) -> bool:
+    """子任务失败时按 failure_policy 通知主人格，返回是否实际送出。默认 notify_persona。
 
     §8.1 改造：失败播报同样走 ``emit_proactive_message``——否则主 session 不知道
     任务失败发生过，用户追问"刚那条警告是啥意思"时主人格会失忆。
@@ -972,19 +1133,18 @@ async def _notify_failure(root: AIAgentTask, child: AIAgentTask, reason: str) ->
     policy = root.failure_policy or "notify_persona"
     if policy == "auto_abort":
         await kanban.fail_task_tree(root.id, f"子任务 {child.display_name} 失败：{reason[:200]}")
-        await _notify(
+        return await _notify(
             child,
             f"⚠️ 任务「{root.display_name}」整树终止：{reason[:200]}",
             trigger_reason=f"failure_abort:{child.display_name}",
         )
-        return
     # notify_persona：把失败原因转告人格，让主人格走 respawn / fail 决策
     spoken = (
         f"⚠️ 子任务「{child.display_name}」失败：{reason[:300]}\n"
         f"请用 respawn_subtask 修参数重派（达上限会自动转 waiting_approval）；"
         f"或 fail_task_tree 终结整树。"
     )
-    await _notify(
+    return await _notify(
         child,
         spoken,
         trigger_reason=f"failure:{child.display_name}",
@@ -1004,6 +1164,14 @@ async def execute_ready_tasks(root_task_id: str) -> None:
       永远不在此处直接执行——它们只是被克隆的样板，由 ``recurring._fire_template``
       到点克隆出实例树后再走本函数推进实例。
     """
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
+
+    # 后台任务树可能在前台对话内经 create_task 派发，必须在入口脱离前台轮次与出站绑定。
+    with detached_turn_scope():
+        await _execute_ready_tasks_detached(root_task_id)
+
+
+async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     root, children = await kanban.get_task_tree(root_task_id)
     if root is None:
         return

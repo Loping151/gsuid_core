@@ -18,21 +18,13 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
-from gsuid_core.utils.database.base_models import BaseModel, BaseIDModel, with_session, with_read_session
-
-
-def _clamp_favor(value: int) -> int:
-    """把分数钳到 favor_floor / favor_ceil。两项已在配置模板注册。"""
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    floor: int = ai_config.get_config("favor_floor").data
-    ceil: int = ai_config.get_config("favor_ceil").data
-    return max(floor, min(ceil, value))
-
-
-def _escape_like(text: str) -> str:
-    # LIKE 的 % 和 _ 必须按字面量匹配，不能变成通配符。
-    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+from gsuid_core.utils.database.base_models import (
+    BaseModel,
+    BaseIDModel,
+    escape_like,
+    with_session,
+    with_read_session,
+)
 
 
 class UserFavorability(BaseModel, table=True):
@@ -87,7 +79,7 @@ class UserFavorability(BaseModel, table=True):
         return level_name_of(self.favorability)
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_user_favorability(
         cls,
         session: AsyncSession,
@@ -173,7 +165,7 @@ class UserFavorability(BaseModel, table=True):
             conds.append(col(cls.persona_name) == pname)
         kw = keyword.strip()
         if kw:
-            pattern = f"%{_escape_like(kw)}%"
+            pattern = f"%{escape_like(kw)}%"
             conds.append(
                 or_(
                     col(cls.user_id).like(pattern, escape="\\"),
@@ -292,7 +284,7 @@ class UserFavorability(BaseModel, table=True):
         return result
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_scores_for(
         cls,
         session: AsyncSession,
@@ -324,7 +316,7 @@ class UserFavorability(BaseModel, table=True):
         return best
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_all_user_favorability(
         cls,
         session: AsyncSession,
@@ -351,7 +343,7 @@ class UserFavorability(BaseModel, table=True):
             return []
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_top_favorability_users(
         cls,
         session: AsyncSession,
@@ -477,6 +469,36 @@ class UserFavorability(BaseModel, table=True):
             .values(**values)
         )
         await session.execute(stmt)
+
+    @classmethod
+    @with_read_session
+    async def list_by_persona(cls, session: AsyncSession, persona_name: str) -> List["UserFavorability"]:
+        stmt = select(cls).where(col(cls.persona_name) == persona_name).order_by(col(cls.id))
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def count_by_persona(cls, session: AsyncSession, persona_name: str) -> int:
+        stmt = select(func.count()).select_from(cls).where(col(cls.persona_name) == persona_name)
+        raw = (await session.execute(stmt)).scalar_one()
+        return raw if isinstance(raw, int) else 0
+
+    @classmethod
+    @with_session
+    async def delete_by_persona(cls, session: AsyncSession, persona_name: str) -> int:
+        """人格重置：删掉该人格对所有用户、所有 bot 的关系行（含相处契约）。"""
+        result = await session.execute(delete(cls).where(col(cls.persona_name) == persona_name))
+        await session.commit()
+        return result.rowcount if isinstance(result, CursorResult) else 0
+
+    @classmethod
+    @with_session
+    async def restore_rows(cls, session: AsyncSession, rows: List["UserFavorability"]) -> int:
+        """还原备份行。自增 id 交给数据库重新分配，避免撞上其他人格新写入的行。"""
+        fresh = [cls.model_validate(row.model_dump(exclude={"id"})) for row in rows]
+        session.add_all(fresh)
+        await session.commit()
+        return len(fresh)
 
     @classmethod
     @with_session
@@ -892,6 +914,21 @@ class AIKnowledgeChunk(SQLModel, table=True):
             await session.execute(delete(cls).where(col(cls.doc_id) == doc_id))
         return qids
 
+    @classmethod
+    async def delete_by_source(cls, source: str) -> tuple[int, list[str]]:
+        """按来源批量删除分片，返回 (删除行数, 非空 qdrant_id 列表)。"""
+        await cls.ensure_table()
+        return await cls._delete_by_source(source)
+
+    @classmethod
+    @with_session
+    async def _delete_by_source(cls, session: AsyncSession, source: str) -> tuple[int, list[str]]:
+        rows = (await session.execute(select(cls).where(col(cls.source) == source))).scalars().all()
+        qids = [r.qdrant_id for r in rows if r.qdrant_id]
+        if rows:
+            await session.execute(delete(cls).where(col(cls.source) == source))
+        return len(rows), qids
+
 
 class AIAutonomyActivity(BaseIDModel, table=True):
     """自主行动审计。表名 ``aiautonomyactivity``。
@@ -1017,6 +1054,35 @@ class AIAutonomyActivity(BaseIDModel, table=True):
 
     @classmethod
     @with_read_session
+    async def group_topic_stats_since(
+        cls,
+        session: AsyncSession,
+        persona_name: str,
+        since: float,
+    ) -> dict[str, tuple[float, int]]:
+        """返回各群在 ``since`` 之后 ``group_topic`` 的 (最近时间戳, 次数)。"""
+        stmt = select(col(cls.target_session_key), col(cls.created_at)).where(
+            col(cls.persona_name) == persona_name,
+            col(cls.drive_kind) == "group_topic",
+            col(cls.created_at) >= since,
+        )
+        stats: dict[str, tuple[float, int]] = {}
+        for raw_key, raw_ts in (await session.execute(stmt)).all():
+            if not isinstance(raw_key, str) or not raw_key.startswith("group:"):
+                continue
+            gid = raw_key[len("group:") :].strip()
+            if not gid or isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                continue
+            ts = float(raw_ts)
+            if gid in stats:
+                prev_ts, prev_cnt = stats[gid]
+                stats[gid] = (ts if ts > prev_ts else prev_ts, prev_cnt + 1)
+            else:
+                stats[gid] = (ts, 1)
+        return stats
+
+    @classmethod
+    @with_read_session
     async def latest_created_at(
         cls,
         session: AsyncSession,
@@ -1058,6 +1124,35 @@ class AIAutonomyActivity(BaseIDModel, table=True):
         latest = await _latest_activity_rows(session, name)
         names = await _activity_persona_names(session)
         return items, total, latest, names
+
+    @classmethod
+    @with_read_session
+    async def list_by_persona(cls, session: AsyncSession, persona_name: str) -> List["AIAutonomyActivity"]:
+        stmt = select(cls).where(col(cls.persona_name) == persona_name).order_by(col(cls.id))
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def count_by_persona(cls, session: AsyncSession, persona_name: str) -> int:
+        stmt = select(func.count()).select_from(cls).where(col(cls.persona_name) == persona_name)
+        raw = (await session.execute(stmt)).scalar_one()
+        return raw if isinstance(raw, int) else 0
+
+    @classmethod
+    @with_session
+    async def delete_by_persona(cls, session: AsyncSession, persona_name: str) -> int:
+        result = await session.execute(delete(cls).where(col(cls.persona_name) == persona_name))
+        await session.commit()
+        return result.rowcount if isinstance(result, CursorResult) else 0
+
+    @classmethod
+    @with_session
+    async def restore_rows(cls, session: AsyncSession, rows: List["AIAutonomyActivity"]) -> int:
+        """还原备份行。自增 id 交给数据库重新分配，避免撞上重置后新写入的行。"""
+        fresh = [cls.model_validate(row.model_dump(exclude={"id"})) for row in rows]
+        session.add_all(fresh)
+        await session.commit()
+        return len(fresh)
 
 
 def first_row_per_persona(rows: Sequence[AIAutonomyActivity]) -> List[AIAutonomyActivity]:

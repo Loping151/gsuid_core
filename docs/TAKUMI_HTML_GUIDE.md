@@ -38,6 +38,7 @@ Takumi / pytakumi 是一个「HTML/CSS → 位图」的离线渲染引擎，适�
 
 ```python
 from gsuid_core.utils.html_render import (
+    register_html_font,
     render_html_to_bytes,
     render_md_to_bytes,
     render_text_to_bytes,
@@ -364,8 +365,9 @@ font-family: "MiSans", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-se
 
 项目封装会自动把 `MiSans` 加入 `font_families`，但 CSS 里也建议显式写上。
 
-共享 Renderer **只**注册这一张 VF，且 **不传** `weight=`（否则整张钉死）。
+共享 Renderer 的中文主脸**只**注册这一张 VF，且 **不传** `weight=`（否则整张钉死）。
 不要同时注册 `MiSans-Bold.ttf` 为 `"MiSans"`，否则 700 档会被静态面短路。
+插件自定义字体不影响内置脸，注册方式见 §7.5。
 
 ### 7.2 字重表（MiSans VF）
 
@@ -419,6 +421,39 @@ MiSans 对部分符号覆盖不完整。优先：
 
 `✗` / `✘` / `▸` 在 MiSans 里没有字形；模板层会把 `✗` / `✘` 归一化成 `✕`。
 emoji（☔⚠📌 等）走 `Twemoji Mozilla` 回退脸；图标仍优先 `icon:mdi`。
+
+### 7.5 插件注册自定义字体
+
+插件需要专用字体时，调用 `register_html_font` 向共享渲染器增量注册，不要裸调 `pytakumi` 或私有 `_ensure_renderer`。该接口是新增能力，需要兼容旧 Core 时先 `try/except ImportError` 探测。
+
+```python
+from pathlib import Path
+from gsuid_core.utils.html_render import register_html_font, render_html_to_bytes
+
+FONT_DIR = Path(__file__).resolve().parent / "assets"
+register_html_font(FONT_DIR / "Brand-Regular.ttf", name="MyPlugin-BrandSans", weight=400, style="normal", plugin="MyPlugin")
+register_html_font(FONT_DIR / "Brand-Bold.ttf", name="MyPlugin-BrandSans", weight=700, style="normal", plugin="MyPlugin")
+
+img = await render_html_to_bytes(
+    html,
+    max_width=800,
+    font_families=["MyPlugin-BrandSans"],
+)
+```
+
+约束：
+
+- 不可用保留名 `MiSans`、`Mono`、`Twemoji Mozilla`，也不能用 CSS 通用族名 `sans-serif` / `serif` / `monospace`；`name=None` 时会校验字体内嵌家族名。
+- `plugin` 必须与 `Plugins(name=...)` 或插件目录名一致，否则热重载无法按名注销；建议为自定义 `name` 加插件前缀（如 `MyPlugin-Sans`）。
+- 不同插件在同一 `(name, weight, style)` 下注册不同字体文件时，框架会拒绝覆盖既有字体并打 warning；同族不同字重/样式可以共存。
+- 多个插件共用同一字体文件时应各自调用 `register_html_font(..., plugin=...)`，不要隐式依赖其他插件；框架按引用计数共享一份注册，仅最后一方热重载后清理。
+- 热重载会自动清理本插件归属；卸载插件不会 unload 运行中的代码，字体随进程重启释放。
+- 返回 `False` 表示字体无法解析、与其他插件撞键异字节或 pytakumi 缺失；保留名、通用族名与非法参数抛 `ValueError`。
+- `font_families` 同样适用于 `render_md_to_bytes` / `render_text_to_bytes`。
+- `get_registered_html_fonts()` 可查看当前注册表；通常不需要手动调 `unregister_html_fonts()`，热重载会按 `plugin` 自动注销。
+- 字体文件随插件包分发（放插件目录，不要放 `data/` 或临时目录）。
+- 静态拆分字重按同一 `name` 分别传 `weight` 与 `style`（`normal` / `italic` / `oblique`）；可变字体不传 `weight`。
+- 多个自定义字体叠加时通过 `font_families=[...]` 指定回退顺序，末尾仍自动保底 `MiSans` 与 `Twemoji Mozilla`。
 
 ---
 
@@ -628,32 +663,32 @@ async def render_card(title: str, lines: list[str]) -> bytes:
 
 ## 10. Agent 写 HTML 前检查清单
 
-- [ ] 是否优先使用了 `im_templates`？
-- [ ] 是否通过 `render_html_to_bytes` 渲染，而不是裸调 pytakumi？
-- [ ] 中文字体栈是否包含 `MiSans`？
-- [ ] 字重是否落在 330–700（标题 630 / 正文 330–400；勿写 800/900）？
-- [ ] 代码块是否使用 `"Mono", Consolas, Menlo, monospace`？
-- [ ] 布局是否主要使用 flexbox？
-- [ ] 是否避免了 `display:table`、`float`、原生 `<ul>` marker？
-- [ ] 是否避免了远程资源和 JavaScript？
-- [ ] 用户内容是否 HTML 转义？
-- [ ] 是否避免使用 `✗`、`✘`、`▸` 等可能缺字的符号？
-- [ ] 空内容是否有兜底，避免高度为 0？
-- [ ] ≥3 个可比数值是否先 `render_chart_spec` 再嵌 SVG（禁止 CSS 色条冒充图）？
-- [ ] 多实体对比是否用 `series`+图例，而不是把身份拍扁进 label？
+- [ ] 是否通过 `render_html_to_bytes` / `render_html_to_image` 渲染，而不是裸调 pytakumi？
+- [ ] 中文字体栈是否包含 `MiSans`，字重落在 `150–700`（正文 400、小标题 600、主标题/大数字 700；勿写 800/900）？
+- [ ] 使用自定义字体时，是否在插件加载阶段 `register_html_font(..., plugin=插件名)`，并在渲染时通过 `font_families` 指定回退栈？
+- [ ] 是否**禁用**了 Takumi 不支持的 `:first-child` / `:last-child`，改用 `gap` 或相邻兄弟选择器 `+`？
+- [ ] 横排 flex 行中，左侧键名/标签/图标外框是否显式写了 `flex: none; white-space: nowrap`（防中文两字竖排挤压）？
+- [ ] 卡片内部是否有 `padding: 20px 22px`，纵向堆叠容器是否设了 `display: flex; flex-direction: column; gap: 16px`？
+- [ ] 是否避免了 `display:table`、`float`、原生 `<ul>` marker、照片用 `background-image`？
+- [ ] 彩色语义图标是否使用 `icon:mdi/<name>?color=<hex>`（十六进制不带 `#`）？
+- [ ] ≥3 个可比数值是否按形态选对 `render_chart_spec`（`benchmark` 胶囊对标、`levels` 非零锚定关键位阶梯、`bar`/`hbar` 正负比例柱、`line` 趋势、`donut` 环形图），且 `dark` 参数与卡片底色一致？
+- [ ] 状态转移 / 架构流程图是否使用 `<pre class="mermaid">`（服务端经 `mermaid_ink` 转自适应矢量图）或结构化卡片？
 
 ---
 
 ## 11. 相关代码与测试
 
 - 渲染封装：`gsuid_core/utils/html_render/__init__.py`
-- IM 模板：`gsuid_core/utils/html_render/im_templates.py`
-- 迁移回归测试：`tests/test_pytakumi_migration.py`
-- 模板测试：`tests/test_im_templates.py`
-- 图表编码：`tests/test_chart_encoding_and_inflight.py` / `gsuid_core/ai_core/buildin_tools/chart_svg.py`
+- 自定义字体注册与渲染冒烟：`tests/test_html_render_fonts.py`
+- SVG 图表缩放与文字提升：`gsuid_core/utils/html_render/svg_chart_rewrite.py`
+- Mermaid 矢量转换：`gsuid_core/utils/html_render/mermaid_ink.py`
+- 声明式图表原语：`gsuid_core/ai_core/buildin_tools/chart_svg.py`
+- 组件库与 HTML 出图工具：`gsuid_core/ai_core/buildin_tools/render_kit.py`、`gsuid_core/ai_core/buildin_tools/html_render_tools.py`
+- 版式画廊实测脚本：`eval/manual/render_layout_gallery.py`
+- 单元防线：`tests/test_tool_registry.py`
 
 运行验证：
 
 ```powershell
-python -m pytest tests/test_pytakumi_migration.py tests/test_im_templates.py
+uv run --dev pytest tests/test_tool_registry.py -q
 ```

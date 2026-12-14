@@ -16,28 +16,49 @@ from gsuid_core.models import Event
 from gsuid_core.ai_core.memory.scope import scope_key_for_conversation
 from gsuid_core.ai_core.planning.models import AIAgentTask
 from gsuid_core.ai_core.planning.workspace import ARTIFACT_ROOT
-from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
-from gsuid_core.ai_core.planning.tool_output_metrics import fileos_metrics
-from gsuid_core.ai_core.planning.tool_output_protocol import (
+from gsuid_core.ai_core.planning.tool_output_store import (
+    AIToolOutputRecord,
     PersistedHandleCard,
     extract_inline_head,
     extract_info_summary,
     extract_persist_title,
     looks_like_handle_card,
 )
-from gsuid_core.ai_core.planning.tool_output_sanitize import sanitize_for_persist
+
+# 落盘前脱敏（密钥/令牌/Cookie/巨型 data-uri），无业务域词
+_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]+=*\b", re.I),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
+    re.compile(r"(?i)\b(api[_-]?key|access[_-]?token|secret|password|passwd)\s*[:=]\s*['\"]?[^\s'\"]{8,}"),
+    re.compile(r"(?i)\b(cookie|set-cookie)\s*[:=]\s*[^\n]{12,}"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|token|password|passwd)\s*[:=]\s*['\"]?[A-Fa-f0-9]{32,}\b"),
+    re.compile(r"(?i)\b(sha256|checksum|digest)\s*[:=]\s*['\"]?[A-Fa-f0-9]{64}\b"),
+    re.compile(r"data:image/[^;]+;base64,[A-Za-z0-9+/]{200,}={0,2}"),
+)
+
+
+def sanitize_for_persist(text: str) -> str:
+    """落盘前脱敏敏感凭据与巨型 data-uri。"""
+    if not text:
+        return text
+    out = text
+    for pat in _SECRET_RES:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
 
 _MIN_PERSIST_CHARS = 800
 _MIN_SEARCH_PERSIST_CHARS = 40
 _SEARCH_ERROR_PREFIXES = ("错误：", "错误:", "error:")
 _INLINE_MAX = 4096
 _TTL_DAYS = 30
-# 自适应折叠：私聊 / 群聊 / 能力代理
+# 自适应折叠：私聊 / 群聊 / 后台任务执行体
 _FOLD_PRIVATE = 1200
 _FOLD_GROUP = 900
-_FOLD_CAPABILITY = 12000
-# 折叠卡内嵌要点上限（仅私聊；群聊主人格只留 summary，不当事实总线）
-_INLINE_HEAD_PRIVATE = 1400
+_FOLD_CAPABILITY = 4000
+# 折叠卡内嵌要点上限（统一群/私聊，非长结构工具统一带紧凑预览）
+_INLINE_HEAD_MAX = 800
 # 只读/回读类：内容已在 artifact/FileOS 真身里，禁止再落一份 tool_output
 _SKIP_PERSIST_TOOLS = frozenset(
     {
@@ -67,19 +88,34 @@ def content_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def fold_threshold(*, is_group: bool = False, is_capability: bool = False) -> int:
+def _tool_skips_persist(tool_name: str) -> bool:
+    """内置只读工具或声明 skip_persist=True 的工具，跳过落盘、折叠与认知回流。"""
+    tn = (tool_name or "").strip()
+    if not tn:
+        return False
+    if tn in _SKIP_PERSIST_TOOLS:
+        return True
+    from gsuid_core.ai_core.register import find_tool_base
+
+    tb = find_tool_base(tn)
+    return tb is not None and tb.skip_persist
+
+
+def fold_threshold(*, is_group: bool = False, is_capability: bool = False, fold_limit: int | None = None) -> int:
     if is_capability:
-        return _FOLD_CAPABILITY
+        return fold_limit if fold_limit is not None else _FOLD_CAPABILITY
     return _FOLD_GROUP if is_group else _FOLD_PRIVATE
 
 
-def should_persist_tool_return(tool_name: str, content: str) -> bool:
-    """结构门：过短 / 挂起 ack / 只读回读工具 / 已是句柄卡 不落盘。"""
+def should_persist_tool_return(tool_name: str, content: str, *, min_chars: int = _MIN_PERSIST_CHARS) -> bool:
+    """结构门：过短 / 报错回执 / 挂起 ack / 只读回读工具 / 已是句柄卡 不落盘。"""
+    from gsuid_core.ai_core.agent_run.support import tool_output_is_error
+
     tn = (tool_name or "").strip()
-    if tn in _SKIP_PERSIST_TOOLS:
+    if _tool_skips_persist(tn):
         return False
     body = (content or "").strip()
-    if looks_like_handle_card(body):
+    if tool_output_is_error(body) or looks_like_handle_card(body):
         return False
     if "后台执行" in body and "自动回灌" in body:
         return False
@@ -90,7 +126,7 @@ def should_persist_tool_return(tool_name: str, content: str) -> bool:
         if any(body.startswith(p) or lowered.startswith(p.lower()) for p in _SEARCH_ERROR_PREFIXES):
             return False
         return len(body) >= _MIN_SEARCH_PERSIST_CHARS
-    if len(body) < _MIN_PERSIST_CHARS:
+    if len(body) < min_chars:
         return False
     return True
 
@@ -101,15 +137,56 @@ def should_fold_for_model(
     tool_name: str = "",
     is_group: bool = False,
     is_capability: bool = False,
+    fold_limit: int | None = None,
 ) -> bool:
     """折叠门：句柄卡 / 只读工具 / run_code / 过短不折。"""
     tn = (tool_name or "").strip()
-    if tn in _SKIP_PERSIST_TOOLS or tn == "run_code":
+    if _tool_skips_persist(tn) or tn == "run_code":
+        return False
+    threshold = fold_threshold(is_group=is_group, is_capability=is_capability, fold_limit=fold_limit)
+    if threshold <= 0:
         return False
     body = (content or "").strip()
     if looks_like_handle_card(body):
         return False
-    return len(body) >= fold_threshold(is_group=is_group, is_capability=is_capability)
+    return len(body) >= threshold
+
+
+def _is_valid_scope_key(raw: str) -> bool:
+    """排除空串及缺少实体的半残前缀（如 ``user_global:`` / ``group:``）。"""
+    val = (raw or "").strip()
+    if not val:
+        return False
+    if ":" in val:
+        _, rest = val.split(":", 1)
+        return bool(rest.strip())
+    return True
+
+
+def _merge_scope_fallback(
+    owner: str,
+    fileos_scope: str,
+    cog_scope: str,
+    gid: str,
+    *,
+    fb_owner: str = "",
+    fb_cog: str = "",
+    fb_fileos: str = "",
+) -> tuple[str, str, str]:
+    """统一合并 PlanRunContext / AIAgentTask 兜底属主与两套作用域口径。"""
+    if not owner and fb_owner.strip():
+        owner = fb_owner.strip()
+    valid_fb_cog = fb_cog.strip() if _is_valid_scope_key(fb_cog) else ""
+    if not _is_valid_scope_key(cog_scope) and valid_fb_cog:
+        cog_scope = valid_fb_cog
+    prefer_group_fb = not gid and (bool(fb_fileos.strip()) or valid_fb_cog.startswith("group:"))
+    if not fileos_scope or prefer_group_fb:
+        cand_fileos = fb_fileos.strip() or valid_fb_cog.removeprefix("group:")
+        if cand_fileos:
+            fileos_scope = cand_fileos
+    if not _is_valid_scope_key(cog_scope) and (gid or owner):
+        cog_scope = scope_key_for_conversation(gid or None, owner)
+    return owner, fileos_scope, cog_scope
 
 
 def _scope_from_ev(ev: Optional[Event]) -> tuple[str, str, str]:
@@ -117,13 +194,26 @@ def _scope_from_ev(ev: Optional[Event]) -> tuple[str, str, str]:
 
     两套 scope 口径故意分开：FileOS 自己存裸 ``group_id`` / ``session_id``（历史口径，
     它的检索也用同一个值）；而认知节点表查的是 ``group:{gid}`` / ``user_global:{uid}``。
-    过去把 FileOS 的裸值直接当节点 scope 写，节点永远匹配不上——表只涨不召回。
+    无 Event 或子代理缺 ``ev.user_id`` 时回退读取 ``PlanRunContext`` 补全属主与作用域。
     """
-    if ev is None:
-        return "", "", ""
-    owner = str(ev.user_id or "")
-    fileos_scope = str(ev.group_id or ev.session_id or "")
-    return owner, fileos_scope, scope_key_for_conversation(ev.group_id, owner)
+    from gsuid_core.ai_core.planning.runtime import get_plan_context
+
+    owner = str(ev.user_id or "").strip() if ev is not None else ""
+    gid = str(ev.group_id or "").strip() if ev is not None else ""
+    fileos_scope = (gid or str(ev.session_id or "").strip()) if ev is not None else ""
+    cog_scope = scope_key_for_conversation(gid or None, owner) if (gid or owner) else ""
+    if not owner or not _is_valid_scope_key(cog_scope):
+        pc = get_plan_context()
+        if pc is not None:
+            owner, fileos_scope, cog_scope = _merge_scope_fallback(
+                owner,
+                fileos_scope,
+                cog_scope,
+                gid,
+                fb_owner=pc.owner_user_id or "",
+                fb_cog=pc.scope_key or "",
+            )
+    return owner, fileos_scope, cog_scope
 
 
 def is_searchish_tool(name: str) -> bool:
@@ -144,10 +234,6 @@ def payload_is_long_structured(content: str) -> bool:
     return fact_pack_is_multi_point(body)
 
 
-def _searchish_tool(name: str) -> bool:
-    return is_searchish_tool(name)
-
-
 def _persona_name_for_session(session_id: str) -> str:
     """折叠卡读者的人格名；查不到返回空串（按默认全开口径）。"""
     sid = (session_id or "").strip()
@@ -165,11 +251,12 @@ def fold_card_for_main_prompt(
     card: PersistedHandleCard,
     *,
     content: str,
-    is_group: bool,
+    is_group: bool = False,
     render_allowed: bool = True,
 ) -> PersistedHandleCard:
-    """群聊：summary + 句柄，无 inline。私聊：可带要点供当面问答。"""
-    if is_group:
+    """统一折叠卡格式（无群/私聊分叉）：长结构交出图，其余附 ≤800 字紧凑预览。"""
+    del is_group
+    if card.long_structured:
         return PersistedHandleCard(
             id=card.id,
             kind=card.kind,
@@ -177,7 +264,7 @@ def fold_card_for_main_prompt(
             summary=card.summary,
             size_bytes=card.size_bytes,
             read_tool=card.read_tool,
-            long_structured=card.long_structured,
+            long_structured=True,
             inline_head="",
             speech_expand=False,
             render_allowed=render_allowed,
@@ -189,8 +276,8 @@ def fold_card_for_main_prompt(
         summary=card.summary,
         size_bytes=card.size_bytes,
         read_tool=card.read_tool,
-        long_structured=card.long_structured,
-        inline_head=extract_inline_head(content, max_chars=_INLINE_HEAD_PRIVATE),
+        long_structured=False,
+        inline_head=extract_inline_head(content, max_chars=_INLINE_HEAD_MAX),
         speech_expand=True,
         render_allowed=render_allowed,
     )
@@ -222,10 +309,29 @@ async def persist_tool_return(
     session_id: str,
     task_id: str,
     root_task_id: str,
+    *,
+    min_chars: int = _MIN_PERSIST_CHARS,
 ) -> Optional[PersistedHandleCard]:
-    if not should_persist_tool_return(tool_name, content):
+    if not should_persist_tool_return(tool_name, content, min_chars=min_chars):
         return None
     owner, scope, cog_scope = _scope_from_ev(ev)
+    gid = str(ev.group_id or "").strip() if ev is not None else ""
+    lookup_tid = (task_id or root_task_id or "").strip()
+    if (not owner or not _is_valid_scope_key(cog_scope)) and lookup_tid:
+        from gsuid_core.utils.database.base_models import async_maker
+
+        if async_maker is not None:
+            task_row = await AIAgentTask.get_by_id(lookup_tid)
+            if task_row is not None:
+                owner, scope, cog_scope = _merge_scope_fallback(
+                    owner,
+                    scope,
+                    cog_scope,
+                    gid,
+                    fb_owner=task_row.owner_user_id or "",
+                    fb_cog=task_row.scope_key or "",
+                    fb_fileos=str(task_row.group_id or task_row.session_id or ""),
+                )
     return await _write_record(
         rid_prefix="to",
         content=content,
@@ -238,7 +344,7 @@ async def persist_tool_return(
         tool_name=tool_name or "",
         profile="",
         res_handle="",
-        long_structured=(not _searchish_tool(tool_name)) or payload_is_long_structured(content),
+        long_structured=(not is_searchish_tool(tool_name)) or payload_is_long_structured(content),
     )
 
 
@@ -270,46 +376,85 @@ async def persist_subagent_result(
         long_structured=True,
     )
     if card is not None:
-        from gsuid_core.ai_core.journal.manager import JournalEntry, record_journal_entry
+        from gsuid_core.ai_core.journal.manager import (
+            record_journal_entry,
+            resolve_persona_for_group_or_session,
+        )
+        from gsuid_core.ai_core.journal.storage import JournalEntry
+        from gsuid_core.ai_core.journal.sanitizer import (
+            SILENT_CHECK_SUMMARY,
+            clean_journal_tag,
+            is_silent_payload,
+            sanitize_journal_summary,
+        )
         from gsuid_core.ai_core.agent_node.registry import get_node
 
-        is_private = (task.scope_key or "").startswith("user_global:") and not task.group_id
-        if not is_private:
+        raw_scope = (task.scope_key or "").strip()
+        gid = str(task.group_id).strip() if task.group_id else ""
+        req_uid = (task.owner_user_id or "").strip()
+        if not req_uid and raw_scope.startswith("user_global:"):
+            req_uid = raw_scope[len("user_global:") :].strip()
+        is_private = (not gid) and (raw_scope.startswith("user_global:") or bool(req_uid))
+        owner_persona = resolve_persona_for_group_or_session(
+            persona_name=task.persona_name,
+            session_id=task.session_id or "",
+            group_id=gid,
+        )
+        # 私聊任务必须同时有明确 owner 与人格，绝不回退 self.md 或广播所有人格
+        if not (is_private and (not req_uid or owner_persona is None)):
             node = get_node(profile)
-            tag = (node.display_name if node else profile) or "后台任务"
-            tag = re.sub(r"(代理|Agent|_agent)$", "", tag).strip()
-            clean_summary = extract_info_summary(body, max_len=120)
-            clean_summary = re.sub(r"^[#\s\-*]+", "", clean_summary).strip()
-            now_dt = datetime.now()
-            entry = JournalEntry(
-                timestamp=now_dt.timestamp(),
-                date_str=now_dt.strftime("%Y-%m-%d"),
-                time_str=now_dt.strftime("%H:%M"),
-                tag=tag[:20],
-                summary=clean_summary[:80],
-                handle_id=card.id,
-                group_id=str(task.group_id or "") if task.group_id else "",
-                is_silent_check=is_silent_check or ("<<NO_BROADCAST>>" in content),
+            raw_tag = (node.display_name if node else profile) or "后台任务"
+            tag = clean_journal_tag(raw_tag, max_chars=18)
+            silent_flag = is_silent_check or is_silent_payload(body)
+            raw_summary = extract_info_summary(body, max_len=160)
+            clean_summary = (
+                SILENT_CHECK_SUMMARY if silent_flag else sanitize_journal_summary(raw_summary, max_chars=110)
             )
-            asyncio.create_task(
-                record_journal_entry(
-                    entry,
-                    fanout_all_active=not bool(task.group_id),
+            if clean_summary:
+                now_dt = datetime.now()
+                entry = JournalEntry(
+                    timestamp=now_dt.timestamp(),
+                    date_str=now_dt.strftime("%Y-%m-%d"),
+                    time_str=now_dt.strftime("%H:%M"),
+                    tag=tag,
+                    summary=clean_summary,
+                    handle_id=card.id,
+                    group_id=gid,
+                    is_silent_check=silent_flag,
+                    requested_by=req_uid,
                 )
-            )
+                asyncio.create_task(
+                    record_journal_entry(
+                        entry,
+                        target_personas=[owner_persona] if owner_persona else None,
+                        fanout_all_active=(not is_private and owner_persona is None and not bool(gid)),
+                    )
+                )
     return card
 
 
+_REMEMBER_FACT_TRUNC: int = 200
+_SKIP_SHORT_FACT_TOOLS = _SKIP_PERSIST_TOOLS | frozenset(
+    {"find_tools", "call_tool", "send_message_by_ai", "create_subagent"}
+)
+
+
 async def _remember_short_tool_fact(tool_name: str, content: str, ev: Optional[Event], session_id: str) -> None:
+    from gsuid_core.ai_core.agent_run.support import tool_output_is_error
+
+    tn = (tool_name or "").strip()
+    if tn in _SKIP_SHORT_FACT_TOOLS or _tool_skips_persist(tn):
+        return
     body = (content or "").strip()
-    if not body or looks_like_handle_card(body):
+    if not body or tool_output_is_error(body) or looks_like_handle_card(body):
         return
     from gsuid_core.ai_core.cognition.types import CogKind
-    from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
 
-    trunc = int(ai_config.get_config("remember_fact_trunc").data)
+    trunc = _REMEMBER_FACT_TRUNC
     owner, _fileos, cog_scope = _scope_from_ev(ev)
+    if not owner or not _is_valid_scope_key(cog_scope):
+        return
     digest = content_sha256(body)[:16]
     await remember(
         MemoryWrite(
@@ -334,16 +479,26 @@ async def persist_and_fold_tool_return(
     *,
     is_group: bool = False,
     create_by: str = "",
+    fold_limit: int | None = None,
 ) -> Optional[str]:
-    """过阈值落盘并返回句柄卡；能力代理大阈值且总带 inline_head。"""
-    tn = tool_name or ""
-    if tn == "run_code":
+    """过阈值落盘并返回句柄卡；非主对话通道大阈值且总带 inline_head。"""
+    tn = (tool_name or "").strip()
+    if tn == "run_code" or _tool_skips_persist(tn):
         return None
-    is_cap = create_by == "CapabilityAgent"
-    if not should_persist_tool_return(tn, content):
+    from dataclasses import replace
+
+    from gsuid_core.ai_core.agent_run.support import _MAIN_PERSONA_CREATE_BY
+
+    is_cap = bool(create_by) and create_by not in _MAIN_PERSONA_CREATE_BY
+    eff_min = (
+        min(_MIN_PERSIST_CHARS, fold_limit)
+        if (is_cap and fold_limit is not None and fold_limit > 0)
+        else _MIN_PERSIST_CHARS
+    )
+    if not should_persist_tool_return(tn, content, min_chars=eff_min):
         await _remember_short_tool_fact(tn, content, ev, session_id)
         return None
-    if not should_fold_for_model(content, tool_name=tn, is_group=is_group, is_capability=is_cap):
+    if not should_fold_for_model(content, tool_name=tn, is_group=is_group, is_capability=is_cap, fold_limit=fold_limit):
         if is_searchish_tool(tn):
             await persist_tool_return(
                 tool_name=tn,
@@ -370,21 +525,24 @@ async def persist_and_fold_tool_return(
         session_id=session_id,
         task_id=task_id,
         root_task_id=root_task_id,
+        min_chars=eff_min,
     )
     if card is None:
         return None
-    fileos_metrics.inc_fold()
-    effective_is_group = False if is_cap else is_group
-    # 能力代理本无 create_subagent，花名册口径只对主人格生效
-    render_allowed = True
-    if not is_cap:
-        from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
+    if is_cap:
+        return fold_card_for_main_prompt(
+            replace(card, long_structured=False),
+            content=content,
+            is_group=False,
+            render_allowed=False,
+        ).format()
+    from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
 
-        render_allowed = persona_allows_capability_agent(_persona_name_for_session(session_id), "render_agent")
+    render_allowed = persona_allows_capability_agent(_persona_name_for_session(session_id), "render_agent")
     return fold_card_for_main_prompt(
         card,
         content=content,
-        is_group=effective_is_group,
+        is_group=is_group,
         render_allowed=render_allowed,
     ).format()
 
@@ -404,7 +562,7 @@ async def _write_record(
     res_handle: str,
     long_structured: bool = False,
 ) -> Optional[PersistedHandleCard]:
-    clean, n_redact = sanitize_for_persist(content)
+    clean = sanitize_for_persist(content)
     chash = content_sha256(clean)
     # 去重：owner+scope+hash+tool_name（tool 空时只按 hash）
     existing = await AIToolOutputRecord.get_by_hash(
@@ -414,7 +572,6 @@ async def _write_record(
         tool_name=tool_name or "",
     )
     if existing is not None:
-        fileos_metrics.inc_dedup()
         return _card_for_record(existing, long_structured=long_structured)
 
     date_str = datetime.now().strftime("%Y-%m-%d")
@@ -465,10 +622,8 @@ async def _write_record(
         if payload_path:
             await asyncio.to_thread(Path(payload_path).unlink, missing_ok=True)
         if existing2 is not None:
-            fileos_metrics.inc_dedup()
             return _card_for_record(existing2, long_structured=long_structured)
         raise
-    fileos_metrics.inc_write(size, redacted=n_redact)
     asyncio.create_task(
         _index_chunks_safe(rid, clean, scope_key, cog_scope_key, owner_user_id, tool_name or profile, date_str)
     )
@@ -487,7 +642,7 @@ async def _index_chunks_safe(
     retries: int = 2,
 ) -> None:
     from gsuid_core.ai_core.rag.chunking import split_text
-    from gsuid_core.ai_core.planning.tool_output_index import index_tool_output_chunks
+    from gsuid_core.ai_core.planning.tool_output_store import index_tool_output_chunks
 
     chunks = split_text(content, max_chars=400, overlap=60)
     payload = {
@@ -503,7 +658,6 @@ async def _index_chunks_safe(
     for attempt in range(retries + 1):
         try:
             await index_tool_output_chunks(chunks, payload=payload)
-            fileos_metrics.inc_index(True)
             # 回流认知层：只登记节点 + 摘要，正文仍住 FileOS（索引层，不是第二份正文）
             await _distill_to_cognition(rid, payload, cog_scope_key, owner_user_id, tool_name, date_str)
             return
@@ -511,7 +665,6 @@ async def _index_chunks_safe(
             last_err = e
             if attempt < retries:
                 await asyncio.sleep(0.3 * (attempt + 1))
-    fileos_metrics.inc_index(False)
     logger.debug(t("log.ai.tool_output_index_skip_after_retry", e=last_err))
 
 
@@ -529,6 +682,8 @@ async def _distill_to_cognition(
     session_id，而 ``AICogNode.search`` 查的是 ``group:{gid}`` / ``user_global:{uid}``。
     直接透传会让每一条 tool_output 节点永远匹配不上，表只涨不召回。
     """
+    if not (owner_user_id or "").strip():
+        return
     from gsuid_core.ai_core.cognition.distill import distill_tool_output
 
     summary = str(payload["summary"]) if "summary" in payload else ""

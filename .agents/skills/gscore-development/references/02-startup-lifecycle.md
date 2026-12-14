@@ -16,10 +16,13 @@ uv run core / python -m gsuid_core.core → core.main()
 **两个进程**：父进程只用标准库，不加载 uvicorn 和插件。它一直是终端的前台任务，所以
 Ctrl+C 能同时送到父子两个进程。重启时，`restart_genshinuid` 先跑完关机钩子，
 再让子进程以 `RESTART_EXIT_CODE`（51）退出。父进程等 1 秒后用同样的参数再拉起一个子进程。
-环境里有 `UV`（即 `uv run` 启动）时，拉起前先跑 `uv sync --inexact --no-install-project`
-补上新版 core 加的依赖；失败照常拉起。不重装项目本身：Windows 上 `core.exe` 被启动链占用。
-其他退出码由父进程原样透传，父进程随后退出。开了「使用自定义重启命令」时，
-`restart_genshinuid` 仍走旧路径：杀掉当前进程，再执行 `restart_command`。
+环境里有 `UV`（即 `uv run` 启动）或存在 `data/pending_dep_sync.json` 标记（`uv` 用户
+在 `core更新` / WebConsole 更新 / `更新依赖` 撞文件锁时写入）时，父进程先切到仓库根跑
+`uv sync --inexact --no-install-project` 补齐依赖，成功（`0`）才删标记、失败照常拉起
+（通过 `GSUID_CORE_DEP_SYNC_TRIED=1` 避免子进程重复尝试）。不重装项目本身：Windows 上 `core.exe`
+被启动链占用。若未经守护重启直接冷启动，子进程会在 `serve()` 加载重依赖前由
+`_flush_pending_dep_sync()` 消费同一标记。其他退出码由父进程原样透传，父进程随后退出。
+开了「使用自定义重启命令」时，`restart_genshinuid` 仍走旧路径：杀掉当前进程，再执行 `restart_command`。
 
 信号：Windows 的 Ctrl+C / Ctrl+Break 由控制台直接发给父子两个进程，父进程不转发。
 POSIX 上父进程把 SIGTERM 转发给子进程。父进程只转发第二次起的 SIGINT，因为终端已经把
@@ -68,7 +71,7 @@ def on_core_shutdown(func=None, /, priority: int = 0): ...      # 关闭
 
 | 钩子 | 模块 | 优先级 | 功能 |
 |------|------|--------|------|
-| `move_database` | `utils/database/startup.py` | -100 | 旧 `GsData.db` 迁移到新路径 + 清 `global_val/*.json` |
+| `move_database` | `utils/database/startup.py` | -100 | 旧 `GsData.db` 迁移到新路径 + 归档 `global_val/*.json` 到 `_legacy_backup/` |
 | `create_core_tables` | `utils/database/startup.py` | -90 | 建核心表（**AI 总开关关闭时跳过 AI 表**） |
 | `trans_adapter` | `utils/database/startup.py` | -80 | 执行 ALTER / CREATE INDEX 等 Schema 升级 |
 | `load_global_val` | `buildin_plugins/.../command_global_val.py` | 0 | 加载 Bot 流量统计 / QPS 配置 |
@@ -96,14 +99,14 @@ AI 子系统**不再各自** `@on_core_start`，而是由 `ai_core/startup.py` �
 
 | # | 名称 | 实现 | 主要工作 |
 |---|------|------|----------|
-| 1 | **Agent 套件** | `kits/__init__.py::load_enabled_kits()` | 按 `kit_slots.*` 装载 18 个第一方套件（**只挂 hook**，重依赖在 hook 体内懒导入，实测 0.14s） |
+| 1 | **Agent 套件** | `kits/__init__.py::load_enabled_kits()` | 按 `kit_slots.*` 装载 20 个第一方套件（**只挂 hook**，重依赖在 hook 体内懒导入，实测 0.14s） |
 | 2 | RAG | `rag/startup.py::init_all()` | 预下载模型 → 线程内初始化嵌入模型 → 建 tools/knowledge/image collection → 同步工具/知识/图片 |
 | 3 | Persona | `persona/startup.py` | 写默认 Persona「早柚」+ 迁移旧配置 |
 | 4 | 审批中心 | `ai_core/approval` | 注册内置审批类别 + 预热 pending |
 | 5 | 定时任务 | `scheduled_task/startup.py` | `reload_pending_tasks()` 把 DB 中 pending 任务挂回 APScheduler |
 | 6 | 长任务编排 | `planning/startup.py` | 注册 Kanban 工具 + 内置/用户 Capability 画像 + 僵尸子任务恢复 + 每日 04:00 Artifact TTL 清理 |
 | 7 | Memory | `memory/startup.py` | Qdrant collection 检查 → `IngestionWorker` 主循环后台 task → 多模态摄入 worker → 每周记忆生命周期 job |
-| 8 | MCP 工具 | `mcp/startup.py` | 读 `mcp_configs/*.json`（旧 `schema_version` 自动迁移写回）→ 连 enabled 服务器 → 注册工具到 `_TOOL_REGISTRY["mcp"]`（仅 `register_as_ai_tools=true`）→ 每个启用服务建 `source="mcp"` 能力节点（`in_roster=False`）+ 孤儿节点清理 + 预热 + 异步 LLM 介绍补全 |
+| 8 | MCP 工具 | `mcp/startup.py` | 读 `mcp_configs/*.json`（旧 `schema_version` 自动迁移写回）→ 连 enabled 服务器 → 注册工具到 `_TOOL_REGISTRY["mcp"]`（仅 `register_as_ai_tools=true`）→ 每个启用服务建 `source="mcp"` 能力节点 + 孤儿节点清理 + 预热 + 异步 LLM 介绍补全 |
 | 9 | Meme | `meme/startup.py` | 建 inbox/common/rejected 目录 → 表情包 collection → 打标 worker |
 | 10 | 统计 | `statistics/startup.py` | `AISessionRegistry` 空闲清理循环 + Heartbeat 巡检 + 当日数据回灌 |
 | 11 | MCP Server | `mcp/server.py` | 把 `_TOOL_REGISTRY` 整库通过 MCP 暴露：默认 **http 挂载主 app `/api/mcp`（同端口 8765）**；stdio 为独立 task |
@@ -168,6 +171,7 @@ HTTP Agent 路由在 `app_life` 构造 app 时按总开关决定是否 `include_
 
 | 钩子 | 模块 | 优先级 | 功能 |
 |------|------|--------|------|
+| `cancel_background_tools_on_shutdown` | `ai_core/startup.py` | -10 | 先于会话落盘取消所有在途后台长耗时工具及监控协程 |
 | `flush_ai_sessions_on_shutdown` | `ai_core/startup.py` | 0 | 强制把未达兜底间隔的 AI 会话日志落盘 |
 | `_flush_user_buffer_on_shutdown` | `handler.py` | 0 | 用户写缓冲区最终刷写 |
 | `save_global_val` | `core_command/.../command_global_val.py` | 0 | 持久化 Bot 流量统计 |

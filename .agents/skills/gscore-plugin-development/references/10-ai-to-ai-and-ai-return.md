@@ -11,6 +11,8 @@
 
 **`to_ai` 参数**：在 `on_xxx` 装饰器上声明一段描述文字，启动时自动将触发器函数注册为 AI 工具（分类：`"by_trigger"`）。AI 按照这段描述理解"什么时候调用"以及"怎么构建参数"。
 
+**调用路径（2026-11 起）**：插件 `to_ai` 工具**不直接挂在**主会话 `tools[]` 里（线缆层已永冻）。命中召回后模型用 `call_tool(tool_name, arguments_json)` 间接调用——`arguments_json` 是字符串型 JSON 参数体，参数仍按 docstring Args 段解析。权限 / MockBot / `ai_return` 收集等链路完全不变。
+
 **`ai_return(text)`**：在触发器函数或其调用的数据处理函数中调用，向 AI 返回结构化文本摘要：
 - **普通用户触发时**：完全静默，不影响任何逻辑
 - **AI 调用时**：文本被收集，作为工具的返回值传回给 AI
@@ -24,7 +26,7 @@
 - `bot.receive_resp(reply, ...)` → reply 走 `send()` 拦截，返回 `None`（AI 不支持交互式等待）
 - AI 收到工具返回值（含资源 ID）后，决定是否调用 `send_message_by_ai(image_id=...)` 发送图片、`file_ids=[...]` 发送文件
 
-**权限检查**：AI 调用触发器工具时，系统会自动检查 `plugins.pm` 和 `sv.pm` 权限，与用户直接触发一致。低权限用户通过 AI 调用高权限命令会收到 "❌ 权限不足" 错误。配置通过 webconsole 修改后实时生效。
+**权限与多前缀**：系统在**召回阶段（`search_tools` / `find_tools`）与执行阶段**都会实时读取 `plugins.pm` 和 `sv.pm`（控制台修改热生效），普通用户不会误召回高权限管理命令。对 `on_command` / `on_prefix` / `on_fullmatch` 的多关键词元组（如 `("开启", "关闭")`），框架自动暴露 `command: Literal["开启", "关闭", ""] = ""`，支持显式传动作前缀或留空按 `text` 前缀自动切换，非法动作词直接校验报错。
 
 ## 10.2 `to_ai` 的 docstring 写法规范
 
@@ -176,7 +178,31 @@ AI 拿到工具返回值后，会用这段文字来理解执行结果，并决�
 | 错误情况 | 错误原因，例如 `ai_return("错误：未找到角色 xxx")` |
 | 写操作成功 | 不需要额外 `ai_return`，`bot.send` 的文字会被收集 |
 
-## 10.6 哪些触发器不加 `to_ai`
+## 10.6 长耗时触发器：`background=True` 与 `timeout`
+
+触发器桥接默认超时 **60 秒**。如果命令包含多步防风控等待、批量账号轮询或大文件下载（耗时常超 1 分钟），**不要**放任其超时触发工具冻结，也不要只调大同步超时卡住整群 AI——直接在装饰器声明 `background=True` 与合理 `timeout`：
+
+```python
+@sv.on_fullmatch(
+    "开始获取米游币",
+    to_ai="""自动执行每日社区签到/浏览点赞分享。
+    Args:
+        text: 无需参数，留空即可
+    """,
+    covers=["社区签到", "每日米游币任务"],
+    aliases=["原神·米游币"],
+    timeout=600.0,
+    background=True,        # 默认 background_grace=5.0s
+)
+async def send_coin_task(bot: Bot, ev: Event) -> None:
+    ...
+```
+
+- **宽限内快返**：前 `background_grace`（默认 5 秒）同步等待；若未绑定、凭据失效或今日已完成，立即同步把结果返回给 AI。
+- **超限转后台**：超时未完时不取消协程，转后台继续执行并立刻释放主会话锁，完成后自动唤醒主人格简短播报结果（含图片资源 ID 时由主人格发图）。
+- **防误用提示**：`timeout` / `background` / `background_grace` **只对 `to_ai` AI 工具生效**，不影响用户直接发命令；同会话同用户同参数在途会自动去重，不同参数或跨群调用互不干扰。
+
+## 10.7 哪些触发器不加 `to_ai`
 
 | 情况 | 原因 |
 |------|------|

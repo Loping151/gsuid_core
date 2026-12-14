@@ -50,17 +50,67 @@ from gsuid_core.load_template import (
     button_templates,
 )
 from gsuid_core.message_models import Button, ButtonType
-from gsuid_core.message_history import get_history_manager, node_items_to_history
+from gsuid_core.message_history import get_history_manager, register_node_media, node_items_to_history
 from gsuid_core.ai_core.outbound import get_outbound_image_label
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
-from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.command_aside.capture import capture_outbound
+from gsuid_core.utils.plugins_config.models import GsStrConfig, GsBoolConfig
+from gsuid_core.ai_core.command_aside.capture import (
+    note_outbound,
+    current_command_key,
+)
 from gsuid_core.utils.plugins_config.gs_config import (
     bm_config,
     sp_config,
 )
 
 at_sender_pos: str = sp_config.get_config("AtSenderPos").data
+
+_REPLY_SEGMENT_TYPES: frozenset[str] = frozenset({"reply", "reply_id"})
+_DECORATE_META_TYPES: frozenset[str] = frozenset({"group", "image_size"})
+_DECORATABLE_SEGMENT_TYPES: frozenset[str] = frozenset({"text", "image", "at", "reply", "reply_id"})
+
+
+def _sp_bool(key: str) -> bool:
+    item: object = sp_config.get_config(key)
+    return isinstance(item, GsBoolConfig) and item.data
+
+
+def _sp_str(key: str, default: str) -> str:
+    item: object = sp_config.get_config(key)
+    return item.data if isinstance(item, GsStrConfig) else default
+
+
+def _can_decorate_frame(frame: List[Message]) -> bool:
+    body = [seg for seg in frame if seg.type not in _DECORATE_META_TYPES]
+    return bool(body) and all(seg.type in _DECORATABLE_SEGMENT_TYPES for seg in body)
+
+
+def _decorate_reply_frame(
+    frame: List[Message],
+    *,
+    mention_user_id: str,
+    quote_msg_id: str,
+    mention_pos: str,
+) -> None:
+    """原地装饰命令回复帧，不修改调用方传入的 Message 对象。"""
+    if mention_user_id:
+        has_at = any(seg.type == "at" and str(seg.data) == mention_user_id for seg in frame)
+        if not has_at:
+            if mention_pos == "消息最后":
+                frame.append(MessageSegment.at(mention_user_id))
+            else:
+                at_index = 0
+                while at_index < len(frame) and frame[at_index].type in _REPLY_SEGMENT_TYPES:
+                    at_index += 1
+                frame.insert(at_index, MessageSegment.at(mention_user_id))
+                if at_index + 1 < len(frame) and frame[at_index + 1].type == "text":
+                    text_seg = frame[at_index + 1]
+                    if isinstance(text_seg.data, str) and text_seg.data and not text_seg.data[0].isspace():
+                        frame[at_index + 1] = Message("text", "\n" + text_seg.data)
+
+    if quote_msg_id:
+        frame.insert(0, Message("reply", quote_msg_id))
+
 
 button_row_num: int = bm_config.get_config("ButtonRow").data
 ism: List = bm_config.get_config("SendMDPlatform").data
@@ -94,12 +144,6 @@ class RecallCapabilityState(StrEnum):
     PROBING = "probing"
     SUPPORTED = "supported"
     UNSUPPORTED = "unsupported"
-
-
-class BotReceiveMode(StrEnum):
-    IDLE = "idle"
-    SINGLE = "single"
-    MULTI = "multi"
 
 
 def _truncate_for_log(obj: Any, max_str_len: int = 100) -> Any:
@@ -335,12 +379,7 @@ class _Bot:
             _mid = data["id"] if "id" in data else None
             if rec is not None and rec.metadata is not None and _mid is not None:
                 new_id = str(_mid[0]) if isinstance(_mid, list) else str(_mid)
-                rec.metadata["msg_id"] = new_id
-                if "msg_id_list" not in rec.metadata:
-                    rec.metadata["msg_id_list"] = []
-                m_list = rec.metadata["msg_id_list"]
-                if isinstance(m_list, list) and new_id not in m_list:
-                    m_list.append(new_id)
+                get_history_manager().attach_msg_id(rec, new_id)
             if fut is not None and not fut.done():
                 # 消息 ID 统一规范化为 str，多条发送返回的 list 在外层扁平化处理。
                 if _mid is None:
@@ -383,6 +422,8 @@ class _Bot:
         task_event: Optional[asyncio.Event] = None,
         extra_metadata: Optional[Mapping[str, object]] = None,
         wait_recall: bool = False,
+        quote_msg_id: str = "",
+        auto_decorate: bool = False,
     ) -> Optional[List[str]]:
         try:
             # core_command 包初始化会 import SV，SV 再 import Bot。
@@ -409,52 +450,95 @@ class _Bot:
         _record: Optional["MessageRecord"] = None
         _hist_pending: Optional[Tuple[Event, str, Dict[str, Any]]] = None
         try:
-            # 确定 group_id 和 user_id
+            # 确定 group_id 和 user_id；缺 bot_self_id 时从历史活跃会话补齐，避免落幽灵桶
+            _hist_bot_id = bot_id
+            _hist_bot_self_id = bot_self_id
+            if (not _hist_bot_self_id or _hist_bot_self_id == "0") and target_id:
+                _res_bid, _res_self = get_history_manager().resolve_session_identity(
+                    ws_bot_id=self.bot_id,
+                    bot_id=bot_id,
+                    target_type=target_type,
+                    target_id=target_id,
+                )
+                if _res_self:
+                    _hist_bot_id = _res_bid
+                    _hist_bot_self_id = _res_self
+
             if target_type == "direct":
                 _hist_group_id = None
-                _hist_user_id = target_id if target_id else bot_self_id
+                _hist_user_id = target_id if target_id else _hist_bot_self_id
             else:
                 # 群聊场景：优先使用 bot_self_id，回退到 bot_id
                 _hist_group_id = target_id
-                _hist_user_id = bot_self_id or bot_id or self.bot_id
+                _hist_user_id = _hist_bot_self_id or _hist_bot_id or self.bot_id
 
-            # 提取消息内容
+            # 提取消息内容与出站图片句柄（供 WebConsole 回放与 AI read_image 共用）
             content: str = ""
-            metadata: Dict[str, Any] = {}
+            metadata: Dict[str, object] = {}
+            out_images: List[str] = []
+            out_image_ids: List[str] = []
+
+            def _track_outbound_image(raw_img: object) -> bool:
+                from gsuid_core.utils.resource_manager import RM, _IMG_ID_RE
+
+                if isinstance(raw_img, str):
+                    s = raw_img.strip()
+                    if _IMG_ID_RE.match(s) and RM.has(
+                        s, group_id=str(target_id or "") if target_type != "direct" else ""
+                    ):
+                        out_image_ids.append(s)
+                        out_images.append(f"/api/history/resource/{s}")
+                        return True
+                payload: bytes | str | None = None
+                if isinstance(raw_img, (bytes, bytearray)):
+                    payload = bytes(raw_img)
+                elif isinstance(raw_img, str) and raw_img.strip():
+                    payload = raw_img.strip()
+                if payload is None:
+                    return False
+                rid = RM.register(payload)
+                out_image_ids.append(rid)
+                norm = normalize_image_for_history(payload, rid)
+                if norm:
+                    out_images.append(norm)
+                return True
+
+            def _serialize_outbound_node(raw_data: object) -> tuple[List[Dict[str, object]], str]:
+                flat_node = normalize_node_items(raw_data)
+                node_gid = str(target_id or "") if target_type != "direct" else ""
+                node_media = register_node_media(flat_node, group_id=node_gid)
+                return (
+                    node_items_to_history(flat_node, media_ids=node_media),
+                    format_node_preview(flat_node, media_ids=node_media or None),
+                )
 
             if isinstance(message, str):
-                # 检查是否是 base64 图片
-                if message.startswith("base64://"):
+                if message.startswith(("base64://", "link://")):
+                    _track_outbound_image(message)
                     content = get_outbound_image_label() or "[图片]"
                     metadata["type"] = "base64_image"
                 else:
                     content = message
             elif isinstance(message, bytes):
-                content = "[图片/文件]"
+                _track_outbound_image(message)
+                content = get_outbound_image_label() or "[图片]"
                 metadata["type"] = "bytes"
             elif isinstance(message, list):
-                # 处理消息列表
-                text_parts = []
+                text_parts: List[str] = []
                 image_count = 0
-                out_images = []
-                node_items: List[Dict[str, Any]] = []
+                node_items: List[Dict[str, object]] = []
                 for msg in message:
                     if isinstance(msg, Message):
                         if msg.type == "text":
                             text_parts.append(str(msg.data))
                         elif msg.type == "node":
-                            # 合并转发：子项进 metadata 供控制台展开，正文落摘要而不是 [node]
-                            node_items.extend(node_items_to_history(normalize_node_items(msg.data)))
-                            text_parts.append(format_node_preview(normalize_node_items(msg.data)))
+                            hist_items, preview_text = _serialize_outbound_node(msg.data)
+                            node_items.extend(hist_items)
+                            text_parts.append(preview_text)
                         elif msg.type == "image":
                             image_count += 1
-                            if msg.data:
-                                try:
-                                    norm = normalize_image_for_history(msg.data)
-                                    if norm:
-                                        out_images.append(norm)
-                                except Exception:
-                                    pass
+                            if msg.data is not None:
+                                _track_outbound_image(msg.data)
                         elif msg.type == "at":
                             text_parts.append(f"@{msg.data}")
                         elif msg.type == "file":
@@ -462,13 +546,18 @@ class _Bot:
                             text_parts.append(f"[文件 {fname}]" if fname else "[文件]")
                         else:
                             text_parts.append(f"[{msg.type}]")
+                    elif isinstance(msg, (bytes, bytearray)):
+                        image_count += 1
+                        _track_outbound_image(msg)
                     elif isinstance(msg, str):
-                        text_parts.append(msg)
+                        if msg.startswith(("base64://", "link://")):
+                            image_count += 1
+                            _track_outbound_image(msg)
+                        else:
+                            text_parts.append(msg)
                 content = " ".join(text_parts)
                 if node_items:
                     metadata["node"] = node_items
-                if out_images:
-                    metadata["images"] = out_images
                 if image_count > 0:
                     metadata["image_count"] = image_count
                     label = get_outbound_image_label()
@@ -480,19 +569,12 @@ class _Bot:
                 if message.type == "text":
                     content = str(message.data)
                 elif message.type == "node":
-                    # 合并转发：子项进 metadata，正文落摘要
-                    metadata["node"] = node_items_to_history(normalize_node_items(message.data))
-                    content = format_node_preview(normalize_node_items(message.data))
+                    metadata["node"], content = _serialize_outbound_node(message.data)
                 elif message.type == "image":
                     content = get_outbound_image_label() or "[图片]"
                     metadata["type"] = "image"
-                    if message.data:
-                        try:
-                            norm = normalize_image_for_history(message.data)
-                            if norm:
-                                metadata["images"] = [norm]
-                        except Exception:
-                            pass
+                    if message.data is not None:
+                        _track_outbound_image(message.data)
                 elif message.type == "file":
                     fname = message.data.split("|", 1)[0] if isinstance(message.data, str) else ""
                     content = f"[文件 {fname}]" if fname else "[文件]"
@@ -500,15 +582,19 @@ class _Bot:
                 else:
                     content = f"[{message.type}]"
 
+            if out_images:
+                metadata["images"] = out_images
+            if out_image_ids:
+                metadata["image_id_list"] = out_image_ids
+
             # 构造 Event 对象用于记录历史（WS_BOT_ID 即 self.bot_id）
             if content and _hist_user_id:
-                # utils 顶层 import Bot，提到模块顶会和本文件成环。
-                from gsuid_core.ai_core.utils import is_silence_marker
+                from gsuid_core.ai_core.protocol_text import is_silence_marker
 
                 if not is_silence_marker(content):
                     ev = Event(
-                        bot_id=bot_id,
-                        bot_self_id=bot_self_id,
+                        bot_id=_hist_bot_id,
+                        bot_self_id=_hist_bot_self_id,
                         user_type=target_type,
                         group_id=_hist_group_id,
                         user_id=_hist_user_id,
@@ -517,6 +603,9 @@ class _Bot:
                     # 显式 merge：调用方传入的 extra_metadata 覆盖默认推断的 type/image_count
                     if extra_metadata:
                         metadata.update(extra_metadata)
+                    digest = metadata.pop("outbound_visual_digest", None)
+                    if out_image_ids and isinstance(digest, str) and digest.strip():
+                        metadata["visual_digests"] = {rid: digest.strip() for rid in out_image_ids}
                     # history_format -> ai_core.models 顶层 import Bot，不能提到模块顶。
                     from gsuid_core.ai_core.history_format import outbound_history_fields
 
@@ -528,6 +617,11 @@ class _Bot:
                             sender_id=sender,
                         )
                     )
+                    if "speech_channel" in metadata and metadata["speech_channel"] == "command":
+                        if "command_key" not in metadata:
+                            _cmd_key = current_command_key()
+                            if _cmd_key:
+                                metadata["command_key"] = _cmd_key
                     _hist_pending = (ev, content, metadata)
         except Exception as e:
             logger.debug(t("log.bot.record_history_fail", error=e))
@@ -572,6 +666,24 @@ class _Bot:
                     metadata=_hist_meta,
                     segments=segments_from_messages(_message),
                 )
+                if (
+                    "speech_channel" in _hist_meta
+                    and _hist_meta["speech_channel"] == "plugin_broadcast"
+                    and _hist_group_id
+                    and out_image_ids
+                ):
+                    from gsuid_core.ai_core.memory.ingestion.multimodal import enqueue_read_image_digest
+
+                    for idx, iid in enumerate(out_image_ids):
+                        uri = out_images[idx] if idx < len(out_images) else ""
+                        enqueue_read_image_digest(
+                            session_id=_hist_ev.session_id,
+                            group_id=_hist_group_id,
+                            speaker_id=str(bot_self_id or bot_id or "AI"),
+                            bot_self_id=str(bot_self_id or ""),
+                            image_id=iid,
+                            image_url=uri,
+                        )
             except Exception as e:
                 logger.debug(t("log.bot.record_history_fail", error=e))
 
@@ -637,14 +749,42 @@ class _Bot:
         _recall_echos: List[str] = []
         _recall_futs: List[asyncio.Future] = []
 
+        explicit_at = bool(at_sender and sender_id)
+        mention_target = sender_id.strip() if isinstance(sender_id, str) else ""
+        quote_id = quote_msg_id.strip() if auto_decorate and target_type == "group" else ""
+        auto_mention = (
+            auto_decorate
+            and target_type == "group"
+            and not explicit_at
+            and bool(mention_target)
+            and _sp_bool("ReplyWithMention")
+        )
+        auto_quote = (
+            bool(quote_id)
+            and _sp_bool("ReplyWithQuote")
+            and not any(seg.type in _REPLY_SEGMENT_TYPES for frame in message_result for seg in frame)
+        )
+        need_decorate = auto_mention or auto_quote
+        mention_pos = _sp_str("AtSenderPos", at_sender_pos) if (explicit_at or auto_mention) else at_sender_pos
+        decorated = False
+
         try:
             for mr in message_result:
                 logger.trace(t("log.bot.about_to_send"), messages=_truncate_for_log(mr))
-                if at_sender and sender_id:
-                    if at_sender_pos == "消息最后":
+                if explicit_at and sender_id:
+                    if mention_pos == "消息最后":
                         mr.append(MessageSegment.at(sender_id))
                     else:
                         mr.insert(0, MessageSegment.at(sender_id))
+
+                if need_decorate and not decorated and _can_decorate_frame(mr):
+                    _decorate_reply_frame(
+                        mr,
+                        mention_user_id=mention_target if auto_mention else "",
+                        quote_msg_id=quote_id if auto_quote else "",
+                        mention_pos=mention_pos,
+                    )
+                    decorated = True
 
                 if group_id:
                     mr.append(Message("group", group_id))
@@ -683,36 +823,6 @@ class _Bot:
                 local_val = await get_global_val(bot_id, bot_self_id)
 
                 local_val["send"] += 1
-
-                # memory 包的 __init__ 会 import server，server 再 import Bot。
-                from gsuid_core.ai_core.memory.config import memory_config
-
-                enable_ai: bool = ai_config.get_config("enable").data
-                is_enable_memory: bool = ai_config.get_config("enable_memory").data
-                memory_mode: list[str] = memory_config.memory_mode
-                if enable_ai and is_enable_memory and "主动会话" in memory_mode:
-                    # 仅在 AI 人格发言上下文中观察出站回复，避免普通插件命令污染未启用群
-                    from gsuid_core.ai_core.memory import observe
-                    from gsuid_core.ai_core.persona.speaking_ctx import get_speaking_persona
-
-                    speaking_persona = get_speaking_persona()
-                    if speaking_persona:
-                        try:
-                            task = asyncio.create_task(
-                                observe(
-                                    content=message_list_to_str(mr),
-                                    speaker_id=f"__assistant_{bot_id}__",
-                                    group_id=target_id if target_type == "group" else None,
-                                    bot_self_id=bot_self_id,
-                                    observer_blacklist=memory_config.observer_blacklist,
-                                    message_type="group_msg" if target_type == "group" else "private_msg",
-                                    persona_name=speaking_persona,
-                                )
-                            )
-                            self._add_bg_task(task)
-                        except Exception:
-                            pass  # Observer 失败不应影响主流程
-                # ============================================
 
                 logger.info(
                     t(
@@ -945,7 +1055,7 @@ class Bot:
     mutiply_instances: Dict[str, "Bot"] = {}
     mutiply_map: Dict[str, str] = {}
 
-    def __init__(self, bot: _Bot, ev: Event):
+    def __init__(self, bot: _Bot, ev: Event, *, is_command: bool = False):
         self.uid = ev.user_id if ev.user_id else "0"
         if ev.user_type != "direct":
             self.temp_gid = ev.group_id if ev.group_id else "0"
@@ -959,6 +1069,7 @@ class Bot:
         self.ev = ev
         self.bot_id = ev.bot_id
         self.bot_self_id = ev.bot_self_id
+        self._is_command: bool = is_command
         self.resp: List[Event] = []
         self.receive_tag = False
         self.mutiply_tag = False
@@ -967,15 +1078,6 @@ class Bot:
         self.mutiply_event: asyncio.Event = asyncio.Event()
         # 当前用户语言缓存（懒解析，一次事件内复用），见 get_lang()
         self._lang: Optional[str] = None
-
-    @property
-    def receive_mode(self) -> BotReceiveMode:
-        """返回当前交互等待状态：idle / single / multi。"""
-        if self.mutiply_tag:
-            return BotReceiveMode.MULTI
-        if self.receive_tag:
-            return BotReceiveMode.SINGLE
-        return BotReceiveMode.IDLE
 
     @property
     def logger(self) -> GsLogger:
@@ -1242,6 +1344,18 @@ class Bot:
                 self.instances.pop(self.session_id, None)
             return result
 
+    def _should_auto_decorate(self, extra_metadata: Optional[Mapping[str, object]]) -> bool:
+        """仅在命令触发器回复通道启用自动 @ / 引用，排除主动播报与非命令通道。"""
+        if not self._is_command:
+            return False
+        if extra_metadata is None:
+            return True
+        if "proactive" in extra_metadata and extra_metadata["proactive"] is True:
+            return False
+        if "speech_channel" in extra_metadata and extra_metadata["speech_channel"] != "command":
+            return False
+        return True
+
     async def send(
         self,
         message: Union[Message, List[Message], str, bytes, List[str]],
@@ -1249,7 +1363,8 @@ class Bot:
         extra_metadata: Optional[Mapping[str, object]] = None,
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
-        await capture_outbound(message)
+        note_outbound(message)
+        auto_decorate = self._should_auto_decorate(extra_metadata)
         return await self.bot.target_send(
             message,
             self.ev.user_type,
@@ -1264,6 +1379,8 @@ class Bot:
             self.ev.task_event,
             extra_metadata=extra_metadata,
             wait_recall=wait_recall,
+            quote_msg_id=self.ev.msg_id if auto_decorate else "",
+            auto_decorate=auto_decorate,
         )
 
     async def ban(
@@ -1338,7 +1455,7 @@ class Bot:
         send_source_group: Optional[str] = None,
         wait_recall: bool = False,
     ) -> Optional[List[str]]:
-        await capture_outbound(message)
+        note_outbound(message)
         return await self.bot.target_send(
             message,
             target_type,

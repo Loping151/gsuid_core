@@ -17,48 +17,41 @@ pydantic-ai 升级: ModelProfile 在 2.0 起改 `TypedDict`, ``from_profile`` �
 改为 ``(default_profile) -> Profile``(框架把已解析的默认 profile 喂过来)。
 """
 
+from __future__ import annotations
+
+import ssl
 import json
+import math
+import asyncio
 import hashlib
-from typing import TYPE_CHECKING, Union, Literal, final
-from functools import lru_cache
-from collections.abc import Callable, AsyncIterator
+from typing import TYPE_CHECKING, Union, Literal, Protocol
+from dataclasses import field, dataclass
+from collections.abc import Callable
 from typing_extensions import override
 
-import httpx
 import httpx2
-from openai import AsyncOpenAI
-from openai.types.chat import ChatCompletionChunk
-from pydantic_ai.usage import RequestUsage
+import httpcore2
 from pydantic_ai.profiles import ModelProfile, merge_profile
 from pydantic_ai.settings import ModelSettings, ThinkingLevel
-from pydantic_ai.models.openai import (
-    OpenAIChatModel,
-    OpenAIResponsesModel,
-    OpenAIStreamedResponse,
-    OpenAIChatModelSettings,
-)
-from pydantic_ai.models.anthropic import AnthropicModel
-from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.anthropic import AnthropicProvider
+from pydantic_ai.profiles.openai import OpenAIModelProfile
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.utils.path_safety import is_safe_filename
 from gsuid_core.ai_core.request_effort import capture_model_request_effort
 from gsuid_core.utils.plugins_config.gs_config import StringConfig
-from gsuid_core.ai_core.multimodal.openai_files import (
-    OpenAIVideoInputFormat,
-    OpenAIChatModelWithVideo,
-    parse_video_part_extra,
-)
 
 from .ai_config import ai_config
-from .gemini_config import get_gemini_config, get_gemini_config_dict
-from .openai_config import get_openai_config, get_openai_config_dict
-from .anthropic_wire import RecoveringAnthropicModel, anthropic_profile_for_model
-from .anthropic_config import get_anthropic_config, get_anthropic_config_dict
+from .task_kinds import TaskLevel, parent_task_kind
+from .provider_config_manager import ProviderType, is_provider_type, provider_manager
 
 if TYPE_CHECKING:
+    import httpx
     from pydantic_ai.models.google import GoogleModel
+    from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel, OpenAIChatModelSettings
+    from pydantic_ai.models.anthropic import AnthropicModel
+
+    from gsuid_core.ai_core.multimodal.openai_files import OpenAIVideoInputFormat
 
 # 配置名称分隔符
 PROVIDER_CONFIG_SEPARATOR = "++"
@@ -66,46 +59,186 @@ PROVIDER_CONFIG_SEPARATOR = "++"
 # 受支持的 provider 类型（webconsole API 与配置解析共用一份定义）
 SUPPORTED_PROVIDERS: tuple[str, ...] = ("openai", "anthropic", "gemini")
 
-# 任一 provider 构建出的模型对象（gemini 为延迟导入，注解用前向引用）
+# 任一 provider 构建出的模型对象（各 provider 均延迟导入，注解用前向引用）
 AnyModel = Union["OpenAIChatModel", "OpenAIResponsesModel", "AnthropicModel", "GoogleModel"]
 
 # OpenAI 请求方式：chat_completions 走 /v1/chat/completions，responses 走 /v1/responses。
 RequestMethod = Literal["chat_completions", "responses"]
 
 # OpenAI 模型对象（两种端点对 gs_agent 接口完全一致，仅底层请求路径不同）。
-OpenAIModel = Union[OpenAIChatModel, OpenAIResponsesModel]
-
-# §23 请求墙钟：SDK 默认 read=600s×内建重试 ≈ 最长 30 分钟静默停滞（生产实录 15.5 分钟）。
-# read 是流式段间超时，不限制正常长输出；瞬时故障重试统一由 _execute_run 负责。
-MODEL_REQUEST_TIMEOUT = httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0)
+OpenAIModel = Union["OpenAIChatModel", "OpenAIResponsesModel"]
 
 # openai 3.x / anthropic 1.x 的 HTTP 栈换成了 httpx2，与 httpx 不是同一套类、不可互传；
-# 只有 google-genai 仍吃 httpx，故按库分两套池（同 §23 墙钟）。
+# 只有 google-genai 仍吃 httpx（在 _shared_model_http_client 内懒导入），同 §23 墙钟。
 MODEL_REQUEST_TIMEOUT_HTTPX2 = httpx2.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0)
+_MODEL_HTTPX2_LIMITS = httpx2.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=5.0)
 
 
-@lru_cache(maxsize=None)
-def _shared_model_http_client(provider: str) -> httpx.AsyncClient:
-    """进程级共享 HTTP 客户端（按 provider 一池，进程生命周期不关闭）。
+class _SafeProxyConnection(httpcore2.AsyncConnectionInterface):
+    """代理连接在握手完成前失败或取消时关闭底层连接，修复 httpcore2 隧道槽永久泄漏。"""
 
-    每次建模型都 new 私有客户端会累积不被关闭的连接池、且丢失跨请求连接复用
-    （评审修复 F8）；provider 工厂统一从这里取池、统一吃 §23 墙钟超时。
-    """
-    # 钩子从发出的 JSON 读思考档位，不读本地 model_effort。
-    return httpx.AsyncClient(
-        timeout=MODEL_REQUEST_TIMEOUT,
-        event_hooks={"request": [capture_model_request_effort]},
-    )
+    def __init__(self, inner: httpcore2.AsyncConnectionInterface) -> None:
+        self._inner = inner
+        self._established = False
+
+    @override
+    async def handle_async_request(self, request: httpcore2.Request) -> httpcore2.Response:
+        try:
+            resp = await self._inner.handle_async_request(request)
+            self._established = True
+            return resp
+        except BaseException:
+            if not self._established:
+                await asyncio.shield(self._inner.aclose())
+            raise
+
+    @override
+    def can_handle_request(self, origin: httpcore2.Origin) -> bool:
+        return self._inner.can_handle_request(origin)
+
+    @override
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+    @override
+    def is_available(self) -> bool:
+        return self._inner.is_available()
+
+    @override
+    def has_expired(self) -> bool:
+        return self._inner.has_expired()
+
+    @override
+    def is_idle(self) -> bool:
+        return self._inner.is_idle()
+
+    @override
+    def is_closed(self) -> bool:
+        return self._inner.is_closed()
+
+    @override
+    def is_connected(self) -> bool:
+        return self._inner.is_connected()
+
+    @override
+    def can_multiplex(self) -> bool:
+        return self._inner.can_multiplex()
+
+    @override
+    def info(self) -> str:
+        return self._inner.info()
 
 
-@lru_cache(maxsize=None)
-def _shared_model_httpx2_client(provider: str) -> httpx2.AsyncClient:
-    """已迁到 httpx2 的 SDK（openai 3.x / anthropic 1.x）用的共享池，语义同上。"""
-    # 钩子从发出的 JSON 读思考档位，不读本地 model_effort。
-    return httpx2.AsyncClient(
-        timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
-        event_hooks={"request": [capture_model_request_effort]},
-    )
+class _SafeAsyncHTTPProxy(httpcore2.AsyncHTTPProxy):
+    @override
+    def create_connection(self, origin: httpcore2.Origin) -> httpcore2.AsyncConnectionInterface:
+        return _SafeProxyConnection(super().create_connection(origin))
+
+
+class _SafeProxyAsyncClient(httpx2.AsyncClient):
+    """httpx2.AsyncClient 变体：HTTP/HTTPS 代理传输改用 _SafeAsyncHTTPProxy 防隧道泄漏。"""
+
+    @override
+    def _init_proxy_transport(
+        self,
+        proxy: httpx2.Proxy,
+        verify: ssl.SSLContext | str | bool = True,
+        cert: str | tuple[str, str] | tuple[str, str, str] | None = None,
+        trust_env: bool = True,
+        http1: bool = True,
+        http2: bool = False,
+        limits: httpx2.Limits = _MODEL_HTTPX2_LIMITS,
+    ) -> httpx2.AsyncBaseTransport:
+        transport = super()._init_proxy_transport(
+            proxy,
+            verify=verify,
+            cert=cert,
+            trust_env=trust_env,
+            http1=http1,
+            http2=http2,
+            limits=limits,
+        )
+        if isinstance(transport, httpx2.AsyncHTTPTransport) and proxy.url.scheme in ("http", "https"):
+            # 若 httpx2 升级改名 _pool，此处显式断言失败而非静默回退到漏槽实现。
+            assert isinstance(transport._pool, httpcore2.AsyncHTTPProxy)
+            ssl_context = httpx2.create_ssl_context(verify=verify, cert=cert, trust_env=trust_env)
+            transport._pool = _SafeAsyncHTTPProxy(
+                proxy_url=httpcore2.URL(
+                    scheme=proxy.url.raw_scheme,
+                    host=proxy.url.raw_host,
+                    port=proxy.url.port,
+                    target=proxy.url.raw_path,
+                ),
+                proxy_auth=proxy.raw_auth,
+                proxy_headers=proxy.headers.raw,
+                proxy_ssl_context=proxy.ssl_context,
+                ssl_context=ssl_context,
+                max_connections=limits.max_connections,
+                max_keepalive_connections=limits.max_keepalive_connections,
+                keepalive_expiry=limits.keepalive_expiry,
+                http1=http1,
+                http2=http2,
+            )
+        return transport
+
+
+_MODEL_HTTP_CLIENTS: dict[tuple[str, str], httpx.AsyncClient] = {}
+_MODEL_HTTPX2_CLIENTS: dict[tuple[str, str], httpx2.AsyncClient] = {}
+_MODEL_CLIENT_GENERATIONS: dict[tuple[str, str], int] = {}
+
+
+def _shared_model_http_client(provider: str, config_name: str = "") -> httpx.AsyncClient:
+    """进程级共享 httpx 客户端（仅 google-genai 需要，懒导入 httpx 避免非 Gemini 场景常驻）。"""
+    import httpx
+
+    key = (provider, config_name)
+    client = _MODEL_HTTP_CLIENTS[key] if key in _MODEL_HTTP_CLIENTS else None
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=15.0, read=180.0, write=60.0, pool=30.0),
+            event_hooks={"request": [capture_model_request_effort]},
+        )
+        _MODEL_HTTP_CLIENTS[key] = client
+    return client
+
+
+def _shared_model_httpx2_client(provider: str, config_name: str = "") -> httpx2.AsyncClient:
+    """已迁到 httpx2 的 SDK（openai 3.x / anthropic 1.x）共享池（按配置名分池隔离）。"""
+    key = (provider, config_name)
+    client = _MODEL_HTTPX2_CLIENTS[key] if key in _MODEL_HTTPX2_CLIENTS else None
+    if client is None or client.is_closed:
+        # 钩子从发出的 JSON 读思考档位，不读本地 model_effort。
+        client = _SafeProxyAsyncClient(
+            timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
+            limits=_MODEL_HTTPX2_LIMITS,
+            event_hooks={"request": [capture_model_request_effort]},
+        )
+        _MODEL_HTTPX2_CLIENTS[key] = client
+    return client
+
+
+def reset_shared_model_http_client(provider: str, config_name: str = "") -> bool:
+    """连接池耗尽时轮换对应 (provider, config_name) 共享池并递增代际触发会话重绑。"""
+    key = (provider, config_name)
+    reset = False
+    # 仅移出缓存不主动 aclose：可能有健康在途流仍引用旧池，待流结束由 GC 回收。
+    if key in _MODEL_HTTPX2_CLIENTS:
+        _MODEL_HTTPX2_CLIENTS.pop(key)
+        reset = True
+    if key in _MODEL_HTTP_CLIENTS:
+        _MODEL_HTTP_CLIENTS.pop(key)
+        reset = True
+    if reset:
+        _MODEL_CLIENT_GENERATIONS[key] = (_MODEL_CLIENT_GENERATIONS[key] if key in _MODEL_CLIENT_GENERATIONS else 0) + 1
+    return reset
+
+
+def reset_shared_model_http_client_by_full_name(full_name: str) -> bool:
+    """按 'provider++config_name' 重建对应配置的共享连接池。"""
+    if not full_name:
+        return False
+    provider, config_name = parse_provider_config_name(full_name)
+    return reset_shared_model_http_client(provider, config_name)
 
 
 def parse_provider_config_name(full_name: str) -> tuple[str, str]:
@@ -171,6 +304,7 @@ THINKING_LEVEL_MAP: dict[str, ThinkingLevel] = {
     "medium": "medium",
     "high": "high",
     "xhigh": "xhigh",
+    "max": "max",
 }
 
 # 已保存的「自动」/ auto 仍省略 thinking，避免落到未知值后被当成 enable。
@@ -190,15 +324,31 @@ def to_thinking_level(value: str) -> ThinkingLevel | None:
     return THINKING_LEVEL_MAP[value]
 
 
-# 统一 ThinkingLevel 没有 max。OpenAI 协议用 openai_reasoning_effort 原样带上。
-OpenAIConfiguredEffort = ThinkingLevel | Literal["max"]
+OpenAIConfiguredEffort = ThinkingLevel
 
 
 def to_openai_effort(value: str) -> OpenAIConfiguredEffort | None:
-    """OpenAI 兼容配置的档位。max 不进统一 thinking。"""
-    if value == "max":
-        return "max"
+    """OpenAI 兼容配置的思考档位。"""
     return to_thinking_level(value)
+
+
+def _profile_thinks_by_default(profile: ModelProfile | None) -> bool:
+    return bool(
+        profile is not None and "thinking_enabled_by_default" in profile and profile["thinking_enabled_by_default"]
+    )
+
+
+def _resolve_fast_effort(
+    configured: ThinkingLevel | None,
+    *,
+    thinking_enabled_by_default: bool = False,
+) -> ThinkingLevel | None:
+    """快任务思考强度钳位：adaptive 仅对默认思考模型压到 low；显式 disable/minimal 保留，其余压到 low。"""
+    if configured is None:
+        return "low" if thinking_enabled_by_default else None
+    if configured is False or configured == "minimal":
+        return configured
+    return "low"
 
 
 def _with_thinking(settings: ModelSettings, model_effort: ThinkingLevel | None) -> ModelSettings:
@@ -212,10 +362,6 @@ def _with_openai_effort(
     settings: OpenAIChatModelSettings,
     model_effort: OpenAIConfiguredEffort | None,
 ) -> OpenAIChatModelSettings:
-    # prepare_request 只剥统一 thinking。max 留在协议字段里。
-    if model_effort == "max":
-        settings["openai_reasoning_effort"] = "max"
-        return settings
     if model_effort is not None:
         settings["thinking"] = model_effort
     return settings
@@ -230,9 +376,33 @@ def user_thinking_profile(
         # adaptive 不传。画像已承认思考时不动，保留「不能关闭」的结论。
         if model_effort is None:
             return default
-        if default.get("supports_thinking", False) or default.get("thinking_always_enabled", False):
+        if ("supports_thinking" in default and bool(default["supports_thinking"])) or (
+            "thinking_always_enabled" in default and bool(default["thinking_always_enabled"])
+        ):
             return default
         return merge_profile(default, ModelProfile(supports_thinking=True))
+
+    return _overlay
+
+
+def openai_user_thinking_profile(
+    model_effort: OpenAIConfiguredEffort | None,
+) -> Callable[[ModelProfile], ModelProfile]:
+    """OpenAI 兼容配置声明过思考档位时开启 supports_thinking 与 max 映射，供 fast/thinking=False 生效。"""
+
+    def _overlay(default: ModelProfile) -> ModelProfile:
+        if model_effort is None:
+            return default
+        has_thinking = ("supports_thinking" in default and bool(default["supports_thinking"])) or (
+            "thinking_always_enabled" in default and bool(default["thinking_always_enabled"])
+        )
+        patch = OpenAIModelProfile(
+            openai_chat_supports_max_reasoning_effort=True,
+            openai_responses_supports_max_reasoning_effort=True,
+        )
+        if not has_thinking:
+            patch["supports_thinking"] = True
+        return merge_profile(default, patch)
 
     return _overlay
 
@@ -246,143 +416,33 @@ def to_request_method(value: str) -> RequestMethod:
     return "chat_completions"
 
 
-# 每 chunk 携带「累计」usage 的已知网关（vLLM/SGLang 系）：pydantic_ai 默认
-# 逐 chunk 累加会令 token 统计膨胀约 chunk 数倍，必须改为「取最后一个值」。
+# 每 chunk 携带「累计」usage 的已知网关（vLLM/SGLang 系）：避免在此导入 openai_wire。
 _CUMULATIVE_USAGE_URL_KEYWORDS = ("siliconflow",)
-
-# 运行时探测到累计语义的 base_url（进程内记忆），后续 auto 建模直接继承。
-_detected_cumulative_urls: set[str] = set()
 
 
 def _resolve_continuous_usage(base_url: str, mode: str) -> bool:
-    """根据配置与 base_url 判定流式 usage 是否为累计语义（cumulative）。
-
-    True → 传给 pydantic_ai 的 openai_continuous_usage_stats，使其对每个
-    chunk 的 usage 取「替换」而非「累加」，避免 token 统计成倍膨胀。
-    """
+    """根据配置与 base_url 判定流式 usage 是否为累计语义（cumulative）。"""
     if mode == "cumulative":
         return True
     if mode == "incremental":
         return False
     if mode != "auto":
         logger.warning(t("log.ai.gscore_usage_stats_mode_config", mode=repr(mode)))
-    if base_url in _detected_cumulative_urls:
-        return True
+    import sys
+
+    wire_mod = sys.modules.get("gsuid_core.ai_core.configs.openai_wire")
+    if wire_mod is not None:
+        from .openai_wire import DETECTED_CUMULATIVE_URLS
+
+        if base_url in DETECTED_CUMULATIVE_URLS:
+            return True
     return any(kw in base_url for kw in _CUMULATIVE_USAGE_URL_KEYWORDS)
-
-
-class _AutoUsageStreamedResponse(OpenAIStreamedResponse):
-    """流式 usage 语义在线探测（auto 模式专用）。
-
-    标准 OpenAI 语义下整条流只有最后一个 chunk 携带 usage；vLLM 系累计语义
-    则每个 chunk 都携带「运行总量」（prompt_tokens 恒定、completion_tokens
-    单调不减）。探测分两层：
-
-    1. 即时翻转：观测到第 2 个带 usage 的 chunk 且符合累计特征时，原地翻转
-       openai_continuous_usage_stats。pydantic_ai 的 _get_event_iterator 在流
-       循环内逐 chunk 读取该设置，翻转后改为「替换」语义，后续累计值会覆盖
-       之前误加的和。
-    2. 终局对账：全程持续校验每个 usage chunk 的累计特征（prompt 恒定 +
-       completion 单调不减），并同时维护一份「增量语义影子和」。流结束时：
-       证据链完整 → usage 直接定格为最后一个 chunk 的精确累计值；中途翻转
-       后证据链断裂（罕见的非标准语义）→ 用影子和整体回退到增量解释，
-       误判也不丢数。
-
-    _validate_response 是 pydantic_ai 文档标明供子类覆写的 chunk 校验钩子
-    （官方 openrouter 模型同样以 async generator 形式覆写）。
-    """
-
-    def _enable_replace_semantics(self) -> None:
-        # 拷贝后再改: merge 出的 settings 可能被别处持有,
-        # 避免把本次判定结果泄漏到其他请求对象上
-        updated = (
-            OpenAIChatModelSettings(**self._model_settings)
-            if self._model_settings is not None
-            else OpenAIChatModelSettings()
-        )
-        updated["openai_continuous_usage_stats"] = True
-        self._model_settings: OpenAIChatModelSettings | None = updated
-
-    @override
-    async def _validate_response(self) -> AsyncIterator[ChatCompletionChunk]:
-        usage_seen = 0
-        first_prompt_tokens = 0
-        prev_completion_tokens = -1
-        monotone = True  # 累计特征是否始终成立
-        last_usage_chunk: ChatCompletionChunk | None = None
-        shadow_sum = RequestUsage()  # 按增量语义累加的影子和, 供误判回退
-
-        # 白名单/已探测网关直接预置「替换」语义。只改响应对象、不影响请求体
-        # （请求此刻已发出）, 探测校验仍全程进行, 预置错了也会被终局对账纠正
-        flipped = self._provider_url in _detected_cumulative_urls or any(
-            kw in self._provider_url for kw in _CUMULATIVE_USAGE_URL_KEYWORDS
-        )
-        if flipped:
-            self._enable_replace_semantics()
-
-        async for chunk in self._response:
-            if chunk.usage is not None:
-                usage_seen += 1
-                last_usage_chunk = chunk
-                shadow_sum += self._map_usage(chunk)
-                prompt_tokens = chunk.usage.prompt_tokens or 0
-                completion_tokens = chunk.usage.completion_tokens or 0
-                if usage_seen == 1:
-                    first_prompt_tokens = prompt_tokens
-                else:
-                    monotone = monotone and (
-                        first_prompt_tokens > 0
-                        and prompt_tokens == first_prompt_tokens
-                        and completion_tokens >= prev_completion_tokens
-                    )
-                    if monotone and not flipped:
-                        flipped = True
-                        self._enable_replace_semantics()
-                prev_completion_tokens = completion_tokens
-            yield chunk
-
-        # 终局对账（流被中途取消时不执行, 维持 pydantic_ai 的 best-effort 语义）
-        if not flipped or last_usage_chunk is None:
-            return
-        if monotone:
-            # 证据链完整: 定格为最后一个累计值, 翻转前误加的部分一并修正
-            self._usage: RequestUsage = self._map_usage(last_usage_chunk)
-            # 仅 1 个 usage chunk 无法证明累计语义(预置命中的标准网关即如此), 不入registry
-            if usage_seen >= 2 and self._provider_url not in _detected_cumulative_urls:
-                _detected_cumulative_urls.add(self._provider_url)
-                logger.warning(
-                    t(
-                        "log.ai.gscore_provider_url_usage_seen",
-                        provider_url=self._provider_url,
-                        usage_seen=usage_seen,
-                    )
-                )
-        else:
-            # 翻转后证据链断裂(非累计语义): 用影子和回退增量解释, 误判不丢数
-            self._usage = shadow_sum
-            logger.warning(
-                t(
-                    "log.ai.gscore_provider_url_usage_chunk",
-                    provider_url=self._provider_url,
-                    usage_seen=usage_seen,
-                )
-            )
-
-
-@final
-class AutoUsageOpenAIChatModel(OpenAIChatModelWithVideo):
-    """auto 模式下使用的 ChatModel：流式响应走 usage 语义在线探测。"""
-
-    @property
-    @override
-    def _streamed_response_cls(self) -> type[OpenAIStreamedResponse]:
-        return _AutoUsageStreamedResponse
 
 
 def get_openai_config_by_name(
     config_name: str,
 ) -> tuple[str, str, str, OpenAIConfiguredEffort | None, RequestMethod, bool, str]:
-    oconfig = get_openai_config(config_name)
+    oconfig = provider_manager("openai").get_config(config_name)
     base_url, api_key, model_name, model_effort, request_method = (
         oconfig.get_config("base_url").data,
         oconfig.get_config("api_key").data[0],
@@ -407,7 +467,7 @@ def get_openai_config_by_name(
 
 
 def get_anthropic_config_by_name(config_name: str) -> tuple[str, str, str, ThinkingLevel | None]:
-    aconfig = get_anthropic_config(config_name)
+    aconfig = provider_manager("anthropic").get_config(config_name)
     base_url, api_key, model_name, model_effort = (
         aconfig.get_config("base_url").data,
         aconfig.get_config("api_key").data[0],
@@ -432,31 +492,49 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
     responses → OpenAIResponsesModel(/v1/responses)。两者均接受同一 OpenAIProvider，
     且对 gs_agent 暴露相同接口（client/model_name/system/profile/request_stream）。
 
-    ``fast=True`` 时不注入思考档位：隔离用户在配置文件里为聊天设置的 max/high，
-    供前置路由与后台分诊使用。
+    ``fast=True`` 时对思考模型将强度钳位到 ``low``（保留 disable/minimal），
+    且不强行覆写非思考模型的 ``supports_thinking``，供前置路由与后台分诊使用。
 
     Args:
         config_name: 配置文件名（不含扩展名）
     """
-    base_url, api_key, model_name, model_effort, request_method, continuous_usage, usage_stats_mode = (
+    from openai import AsyncOpenAI
+    from pydantic_ai.models.openai import OpenAIChatModelSettings
+    from pydantic_ai.profiles.openai import openai_model_profile
+    from pydantic_ai.providers.openai import OpenAIProvider
+
+    from gsuid_core.ai_core.multimodal.openai_files import parse_video_part_extra
+
+    from .openai_wire import (
+        AutoUsageOpenAIChatModel,
+        RecoveringOpenAIChatModel,
+        RecoveringOpenAIResponsesModel,
+        openai_profile_for_model,
+    )
+
+    base_url, api_key, model_name, configured_effort, request_method, continuous_usage, usage_stats_mode = (
         get_openai_config_by_name(config_name)
     )
-    if fast:
-        model_effort = None
-        usage_stats_mode = "incremental"
+    settings_effort: OpenAIConfiguredEffort | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(openai_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
-    # §23 墙钟 + 共享连接池（见 MODEL_REQUEST_TIMEOUT_HTTPX2 / _shared_model_httpx2_client）；
-    # timeout 显式传 SDK 保证逐请求生效，max_retries=1 收紧 SDK 内建重试。
+    # §23 墙钟 + 按配置分池；max_retries=0 禁 SDK 内建重试，避免与 _execute_run 叠乘。
     _client = AsyncOpenAI(
         api_key=api_key,
         base_url=base_url,
         timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
-        max_retries=1,
-        http_client=_shared_model_httpx2_client("openai"),
+        max_retries=0,
+        http_client=_shared_model_httpx2_client("openai", config_name),
     )
     provider = OpenAIProvider(openai_client=_client)
 
-    oconfig = get_openai_config(config_name)
+    oconfig = provider_manager("openai").get_config(config_name)
     send_back_thinking = str(oconfig.get_config("send_back_thinking").data)
     video_input_format_val = str(oconfig.get_config("video_input_format").data)
     video_input_format: OpenAIVideoInputFormat = "video_url" if video_input_format_val == "video_url" else "file"
@@ -467,30 +545,31 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
     video_inline_max_mb_raw = oconfig.get_config("video_inline_max_mb").data
     video_inline_max_mb = int(video_inline_max_mb_raw) if isinstance(video_inline_max_mb_raw, int) else 12
     video_url_passthrough = str(oconfig.get_config("video_url_passthrough").data)
-    # max 不写统一 thinking，画像不用为它改 supports_thinking。
-    keep_effort = user_thinking_profile(None if model_effort == "max" else model_effort)
+    learned = openai_profile_for_model(base_url, model_name)
+    keep_effort = openai_user_thinking_profile(configured_effort)
+
+    def _responses_profile(default: ModelProfile) -> ModelProfile:
+        return learned(keep_effort(default))
 
     def _chat_profile(default: ModelProfile) -> ModelProfile:
-        profile = keep_effort(default)
+        profile = learned(keep_effort(default))
         if send_back_thinking != "off":
             return profile
-        from pydantic_ai.profiles.openai import OpenAIModelProfile
-
         return merge_profile(profile, OpenAIModelProfile(openai_chat_send_back_thinking_parts=False))
 
     if request_method == "responses":
         # 视频走 /v1/files UploadedFile，不覆写 pydantic_ai 父类静态 mapper
-        return OpenAIResponsesModel(
+        return RecoveringOpenAIResponsesModel(
             model_name=model_name,
             provider=provider,
-            profile=keep_effort,
-            settings=_with_openai_effort(OpenAIChatModelSettings(), model_effort),
+            profile=_responses_profile,
+            settings=_with_openai_effort(OpenAIChatModelSettings(), settings_effort),
         )
 
     # cumulative 语义网关须取「最后累计值」而非逐 chunk 累加, 否则统计膨胀数十倍;
     # auto 模式用探测子类兜底白名单外的网关（见 _AutoUsageStreamedResponse）
     model_cls = (
-        OpenAIChatModelWithVideo if usage_stats_mode in ("incremental", "cumulative") else AutoUsageOpenAIChatModel
+        RecoveringOpenAIChatModel if usage_stats_mode in ("incremental", "cumulative") else AutoUsageOpenAIChatModel
     )
     return model_cls(
         model_name=model_name,
@@ -502,7 +581,7 @@ def get_openai_model_by_name(config_name: str, *, fast: bool = False) -> OpenAIM
             OpenAIChatModelSettings(
                 openai_continuous_usage_stats=usage_stats_mode == "cumulative",
             ),
-            model_effort,
+            settings_effort,
         ),
         video_input_format=video_input_format,
         video_fps=video_fps,
@@ -519,19 +598,29 @@ def make_anthropic_model(
     api_key: str,
     base_url: str,
     http_client: httpx2.AsyncClient,
+    profile_effort: ThinkingLevel | None = None,
+    use_explicit_profile_effort: bool = False,
 ) -> AnthropicModel:
     """构造 Anthropic 模型。思考形状用本进程从 400 正文里学到的事实。"""
     from anthropic import AsyncAnthropic
+    from pydantic_ai.providers.anthropic import AnthropicProvider
+
+    from .anthropic_wire import RecoveringAnthropicModel, anthropic_profile_for_model
 
     client = AsyncAnthropic(
         api_key=api_key,
         base_url=base_url,
         timeout=MODEL_REQUEST_TIMEOUT_HTTPX2,
-        max_retries=1,
+        max_retries=0,
         http_client=http_client,
     )
     learned = anthropic_profile_for_model(model_name)
-    keep_effort = user_thinking_profile(model_effort)
+    eff_for_profile = (
+        profile_effort
+        if use_explicit_profile_effort
+        else (profile_effort if profile_effort is not None else model_effort)
+    )
+    keep_effort = user_thinking_profile(eff_for_profile)
 
     def _profile(default: ModelProfile) -> ModelProfile:
         return keep_effort(learned(default))
@@ -549,9 +638,17 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
     Args:
         config_name: 配置文件名（不含扩展名）
     """
-    base_url, api_key, model_name, model_effort = get_anthropic_config_by_name(config_name)
-    if fast:
-        model_effort = None
+    from pydantic_ai.profiles.anthropic import anthropic_model_profile
+
+    base_url, api_key, model_name, configured_effort = get_anthropic_config_by_name(config_name)
+    settings_effort: ThinkingLevel | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(anthropic_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
     logger.info(
         t(
@@ -565,10 +662,12 @@ def get_anthropic_chat_model_by_name(config_name: str, *, fast: bool = False) ->
     # §23 墙钟 + 共享连接池：与 openai 工厂同一套超时/重试策略（评审修复 F8/E13）
     return make_anthropic_model(
         model_name,
-        model_effort,
+        settings_effort,
         api_key=api_key,
         base_url=base_url,
-        http_client=_shared_model_httpx2_client("anthropic"),
+        http_client=_shared_model_httpx2_client("anthropic", config_name),
+        profile_effort=configured_effort,
+        use_explicit_profile_effort=True,
     )
 
 
@@ -585,7 +684,7 @@ def normalize_gemini_base_url(base_url: str) -> str:
 
 
 def get_gemini_config_by_name(config_name: str) -> tuple[str, str, str, ThinkingLevel | None]:
-    gconfig = get_gemini_config(config_name)
+    gconfig = provider_manager("gemini").get_config(config_name)
     api_keys = gconfig.get_config("api_key").data
     if not api_keys or not str(api_keys[0]).strip():
         raise ValueError(t("log.ai.gscore_gemini_config_name_api", config_name=config_name))
@@ -629,14 +728,22 @@ def get_gemini_model_by_name(config_name: str, *, fast: bool = False) -> "Google
             )
         ) from e
 
-    base_url, api_key, model_name, model_effort = get_gemini_config_by_name(config_name)
-    if fast:
-        model_effort = None
+    from pydantic_ai.profiles.google import google_model_profile
+
+    base_url, api_key, model_name, configured_effort = get_gemini_config_by_name(config_name)
+    settings_effort: ThinkingLevel | None = (
+        _resolve_fast_effort(
+            configured_effort,
+            thinking_enabled_by_default=_profile_thinks_by_default(google_model_profile(model_name)),
+        )
+        if fast
+        else configured_effort
+    )
 
     # 官方地址走 SDK 内建默认;仅中转地址才显式传 base_url。
     # http_client 走共享池并携带 §23 墙钟超时（genai 内部转发给 httpx，评审修复 E13）
     normalized = normalize_gemini_base_url(base_url)
-    _http_client = _shared_model_http_client("gemini")
+    _http_client = _shared_model_http_client("gemini", config_name)
     provider = (
         GoogleProvider(api_key=api_key, base_url=normalized, http_client=_http_client)
         if normalized
@@ -645,8 +752,8 @@ def get_gemini_model_by_name(config_name: str, *, fast: bool = False) -> "Google
     return GoogleModel(
         model_name=model_name,
         provider=provider,
-        profile=user_thinking_profile(model_effort),
-        settings=_with_thinking(ModelSettings(), model_effort),
+        profile=user_thinking_profile(configured_effort),
+        settings=_with_thinking(ModelSettings(), settings_effort),
     )
 
 
@@ -660,18 +767,335 @@ def get_low_level_config_name() -> str:
     return ai_config.get_config("low_level_provider_config_name").data
 
 
-def get_config_name_for_task(task_level: Literal["high", "low"]) -> str:
-    """获取指定任务级别当前激活的配置全名（provider++name 格式）"""
+# 任务覆盖里「改用某档位」的记号；其余非空值视为 provider++name 配置全名
+TASK_ROUTE_LEVEL_REFS: dict[str, TaskLevel] = {"@high": "high", "@low": "low"}
+TaskRouteSource = Literal["default", "level", "config"]
+
+
+@dataclass(frozen=True)
+class TaskModelOverride:
+    primary: str
+    secondary: str
+
+
+@dataclass(frozen=True)
+class TaskModelRoute:
+    """某任务实际生效的主/备配置。source=default 表示未覆盖，走调用方档位。"""
+
+    primary: str
+    secondary: str
+    source: TaskRouteSource
+    level: TaskLevel | None
+    inherited_from: str | None = None
+
+
+def get_level_primary(task_level: TaskLevel) -> str:
+    """读取指定任务档位当前激活的主配置全名。"""
     return get_high_level_config_name() if task_level == "high" else get_low_level_config_name()
 
 
-def get_2nd_config_name_for_task(task_level: Literal["high", "low"]) -> str:
-    """获取指定任务级别的备用（兜底）配置全名（provider++name 格式），未配置返回空串"""
-    key = f"{task_level}_level_2nd_provider_config_name"
-    try:
-        return ai_config.get_config(key).data
-    except Exception:
+def get_level_secondary(task_level: TaskLevel) -> str:
+    """读取指定任务档位当前配置的备用配置全名。"""
+    raw: object = ai_config.get_config(f"{task_level}_level_2nd_provider_config_name").data
+    return raw if isinstance(raw, str) else ""
+
+
+_level_primary = get_level_primary
+_level_secondary = get_level_secondary
+
+
+def normalize_provider_config_name(full_name: str) -> str:
+    """规范化为 ``provider++config_name``；未知 provider 或空名时返回空串。"""
+    if not full_name:
         return ""
+    if PROVIDER_CONFIG_SEPARATOR in full_name:
+        provider = full_name.split(PROVIDER_CONFIG_SEPARATOR, 1)[0]
+        if provider not in SUPPORTED_PROVIDERS:
+            return ""
+    provider, config_name = parse_provider_config_name(full_name)
+    if not config_name:
+        return ""
+    return format_provider_config_name(provider, config_name)
+
+
+def provider_config_exists(full_name: str) -> bool:
+    """配置全名能否落到磁盘上真实存在的配置文件（未知 provider 或非法名视为不存在）。"""
+    if not full_name or full_name in TASK_ROUTE_LEVEL_REFS:
+        return False
+    if PROVIDER_CONFIG_SEPARATOR in full_name:
+        provider = full_name.split(PROVIDER_CONFIG_SEPARATOR, 1)[0]
+        if provider not in SUPPORTED_PROVIDERS:
+            return False
+    provider, config_name = parse_provider_config_name(full_name)
+    if not config_name or not is_safe_filename(config_name):
+        return False
+    return provider_manager(provider).exists(config_name)
+
+
+def get_task_model_overrides() -> dict[str, TaskModelOverride]:
+    """读取全部任务覆盖；结构不合法的条目直接忽略（该字段允许用户手改 JSON）。"""
+    raw: object = ai_config.get_config("task_model_overrides").data
+    out: dict[str, TaskModelOverride] = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, entry in raw.items():
+        if not isinstance(key, str) or not isinstance(entry, list) or not entry:
+            continue
+        primary = entry[0] if isinstance(entry[0], str) else ""
+        secondary = entry[1] if len(entry) > 1 and isinstance(entry[1], str) else ""
+        if primary.strip():
+            out[key] = TaskModelOverride(primary.strip(), secondary.strip())
+    return out
+
+
+def save_task_model_overrides(overrides: dict[str, TaskModelOverride]) -> bool:
+    """整表写回；仅「改档位」的条目不保存备用配置（备用随档位走）。"""
+    data: dict[str, list[str]] = {}
+    for key, ov in overrides.items():
+        secondary = "" if ov.primary in TASK_ROUTE_LEVEL_REFS else ov.secondary
+        data[key] = [ov.primary, secondary]
+    return ai_config.set_config("task_model_overrides", data)
+
+
+TaskGraphNodeRole = Literal["high", "low", "custom"]
+
+
+@dataclass(frozen=True)
+class TaskGraphPos:
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
+class TaskGraphHubNode:
+    id: str
+    primary: str
+    secondary: str
+    role: TaskGraphNodeRole = "custom"
+    pos: TaskGraphPos | None = None
+
+
+@dataclass(frozen=True)
+class TaskModelGraph:
+    nodes: tuple[TaskGraphHubNode, ...]
+    edges: dict[str, str] = field(default_factory=dict)
+    split_subagents: tuple[str, ...] = ()
+    task_positions: dict[str, TaskGraphPos] = field(default_factory=dict)
+
+
+def _parse_graph_pos(raw: object) -> TaskGraphPos | None:
+    if not isinstance(raw, dict) or "x" not in raw or "y" not in raw:
+        return None
+    rx = raw["x"]
+    ry = raw["y"]
+    if (
+        isinstance(rx, (int, float))
+        and not isinstance(rx, bool)
+        and isinstance(ry, (int, float))
+        and not isinstance(ry, bool)
+    ):
+        fx = float(rx)
+        fy = float(ry)
+        if math.isfinite(fx) and math.isfinite(fy):
+            return TaskGraphPos(fx, fy)
+    return None
+
+
+def _parse_graph_role(raw: object) -> TaskGraphNodeRole:
+    if raw == "high":
+        return "high"
+    if raw == "low":
+        return "low"
+    return "custom"
+
+
+def get_task_model_graph() -> TaskModelGraph | None:
+    """读取已持久化的节点图谱；为空或结构非法时返回 None（由 API 层按高低档合成默认双核）。"""
+    raw: object = ai_config.get_config("task_model_graph").data
+    if not isinstance(raw, dict) or "nodes" not in raw:
+        return None
+    raw_nodes = raw["nodes"]
+    if not isinstance(raw_nodes, list) or not raw_nodes:
+        return None
+
+    nodes: list[TaskGraphHubNode] = []
+    seen_ids: set[str] = set()
+    for item in raw_nodes:
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        raw_id = item["id"]
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        nid = raw_id.strip()
+        if nid in seen_ids:
+            continue
+        seen_ids.add(nid)
+        raw_p = item["primary"] if "primary" in item else ""
+        raw_s = item["secondary"] if "secondary" in item else ""
+        primary = normalize_provider_config_name(raw_p.strip()) if isinstance(raw_p, str) and raw_p.strip() else ""
+        secondary = (
+            normalize_provider_config_name(raw_s.strip())
+            if primary and isinstance(raw_s, str) and raw_s.strip()
+            else ""
+        )
+        if secondary == primary:
+            secondary = ""
+        role = _parse_graph_role(item["role"] if "role" in item else "custom")
+        pos = _parse_graph_pos(item["pos"]) if "pos" in item else None
+        nodes.append(TaskGraphHubNode(id=nid, primary=primary, secondary=secondary, role=role, pos=pos))
+
+    if not nodes:
+        return None
+
+    edges: dict[str, str] = {}
+    if "edges" in raw and isinstance(raw["edges"], dict):
+        for k, v in raw["edges"].items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip() in seen_ids:
+                edges[k.strip()] = v.strip()
+
+    split_subagents: list[str] = []
+    if "split_subagents" in raw and isinstance(raw["split_subagents"], list):
+        for s in raw["split_subagents"]:
+            if isinstance(s, str) and s.strip() and s.strip() not in split_subagents:
+                split_subagents.append(s.strip())
+
+    task_positions: dict[str, TaskGraphPos] = {}
+    if "task_positions" in raw and isinstance(raw["task_positions"], dict):
+        for tk, pv in raw["task_positions"].items():
+            if isinstance(tk, str) and tk.strip():
+                parsed_pos = _parse_graph_pos(pv)
+                if parsed_pos is not None:
+                    task_positions[tk.strip()] = parsed_pos
+
+    return TaskModelGraph(
+        nodes=tuple(nodes),
+        edges=edges,
+        split_subagents=tuple(split_subagents),
+        task_positions=task_positions,
+    )
+
+
+def save_task_model_graph(graph: TaskModelGraph | None) -> bool:
+    """写回或清空（None -> {}）任务节点图谱状态。"""
+    if graph is None:
+        return ai_config.set_config("task_model_graph", {})
+    nodes_out: list[dict[str, object]] = []
+    for n in graph.nodes:
+        node_dict: dict[str, object] = {
+            "id": n.id,
+            "primary": n.primary,
+            "secondary": n.secondary,
+            "role": n.role,
+        }
+        if n.pos is not None:
+            node_dict["pos"] = {"x": n.pos.x, "y": n.pos.y}
+        nodes_out.append(node_dict)
+    task_pos_out: dict[str, dict[str, float]] = {tk: {"x": p.x, "y": p.y} for tk, p in graph.task_positions.items()}
+    payload: dict[str, object] = {
+        "nodes": nodes_out,
+        "edges": dict(graph.edges),
+        "split_subagents": list(graph.split_subagents),
+        "task_positions": task_pos_out,
+    }
+    return ai_config.set_config("task_model_graph", payload)
+
+
+def sync_saved_graph_slot(task_level: TaskLevel, primary_full_name: str) -> None:
+    """旧版槽位接口更新高低档主配置时，就地同步已存图谱对应锚点，避免下次保存回滚。"""
+    saved = get_task_model_graph()
+    if saved is None:
+        return
+    norm_p = normalize_provider_config_name(primary_full_name.strip()) if primary_full_name.strip() else ""
+    anchor_key = "chat" if task_level == "high" else "turn_router"
+    node_ids = {n.id for n in saved.nodes}
+    target_id = saved.edges[anchor_key] if anchor_key in saved.edges and saved.edges[anchor_key] in node_ids else ""
+    if not target_id:
+        target_id = next((n.id for n in saved.nodes if n.role == task_level), saved.nodes[0].id)
+    updated_nodes = tuple(
+        TaskGraphHubNode(
+            id=n.id,
+            primary=norm_p,
+            secondary="" if not norm_p or n.secondary == norm_p else n.secondary,
+            role=n.role,
+            pos=n.pos,
+        )
+        if n.id == target_id
+        else n
+        for n in saved.nodes
+    )
+    save_task_model_graph(
+        TaskModelGraph(
+            nodes=updated_nodes,
+            edges=dict(saved.edges),
+            split_subagents=saved.split_subagents,
+            task_positions=dict(saved.task_positions),
+        )
+    )
+
+
+def list_active_provider_config_refs(full_name: str) -> list[str]:
+    """列出当前引用了指定 provider++config_name 的槽位、图谱星核与任务覆盖。"""
+    target = normalize_provider_config_name(full_name)
+    if not target:
+        return []
+    refs: list[str] = []
+    slot_keys = (
+        ("high_level_provider_config_name", "高级任务默认配置"),
+        ("low_level_provider_config_name", "低级任务默认配置"),
+        ("high_level_2nd_provider_config_name", "高级任务备用配置"),
+        ("low_level_2nd_provider_config_name", "低级任务备用配置"),
+    )
+    for cfg_key, label in slot_keys:
+        val: object = ai_config.get_config(cfg_key).data
+        if isinstance(val, str) and normalize_provider_config_name(val) == target:
+            refs.append(label)
+    for tk, ov in get_task_model_overrides().items():
+        if ov.primary not in TASK_ROUTE_LEVEL_REFS and normalize_provider_config_name(ov.primary) == target:
+            refs.append(tk)
+        elif ov.secondary and normalize_provider_config_name(ov.secondary) == target:
+            refs.append(f"{tk}(备用)")
+    graph = get_task_model_graph()
+    if graph is not None:
+        for node in graph.nodes:
+            if node.primary == target or node.secondary == target:
+                tag = f"图谱节点:{node.id}"
+                if tag not in refs:
+                    refs.append(tag)
+    return refs
+
+
+def resolve_task_route(task_level: TaskLevel, task_kind: str | None = None) -> TaskModelRoute:
+    """解析任务实际使用的主/备配置（支持 ``parent:scope`` 层级回退）。
+
+    覆盖指向的配置文件已被删除时依次回退父级覆盖、调用方档位，避免单点失效。
+    """
+    if task_kind:
+        overrides = get_task_model_overrides()
+        candidates: list[tuple[str, str | None]] = [(task_kind, None)]
+        parent = parent_task_kind(task_kind)
+        if parent is not None:
+            candidates.append((parent, parent))
+        for candidate, inherited_from in candidates:
+            if candidate not in overrides:
+                continue
+            ov = overrides[candidate]
+            if ov.primary in TASK_ROUTE_LEVEL_REFS:
+                lvl = TASK_ROUTE_LEVEL_REFS[ov.primary]
+                return TaskModelRoute(_level_primary(lvl), _level_secondary(lvl), "level", lvl, inherited_from)
+            if provider_config_exists(ov.primary):
+                secondary = ov.secondary if provider_config_exists(ov.secondary) else ""
+                return TaskModelRoute(ov.primary, secondary, "config", None, inherited_from)
+    return TaskModelRoute(_level_primary(task_level), _level_secondary(task_level), "default", task_level, None)
+
+
+def get_config_name_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:
+    """获取任务当前激活的配置全名（provider++name 格式），已计入按任务覆盖"""
+    return resolve_task_route(task_level, task_kind).primary
+
+
+def get_2nd_config_name_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:
+    """获取任务的备用（兜底）配置全名（provider++name 格式），未配置返回空串"""
+    return resolve_task_route(task_level, task_kind).secondary
 
 
 def get_max_concurrency_for_config(full_name: str) -> int:
@@ -687,43 +1111,30 @@ def get_max_concurrency_for_config(full_name: str) -> int:
 
 def _get_provider_string_config(provider: str, config_name: str) -> StringConfig:
     """按 provider 取对应配置文件的 StringConfig（三 provider 唯一分派点）"""
-    if provider == "openai":
-        return get_openai_config(config_name)
-    if provider == "anthropic":
-        return get_anthropic_config(config_name)
-    return get_gemini_config(config_name)
+    return provider_manager(provider).get_config(config_name)
 
 
-def get_model_by_full_name(full_name: str) -> AnyModel:
+class _ModelBuilder(Protocol):
+    def __call__(self, config_name: str, *, fast: bool = False) -> AnyModel: ...
+
+
+_MODEL_BUILDERS: dict[ProviderType, _ModelBuilder] = {
+    "openai": get_openai_model_by_name,
+    "anthropic": get_anthropic_chat_model_by_name,
+    "gemini": get_gemini_model_by_name,
+}
+
+
+def _build_model_by_full_name(full_name: str, *, fast: bool) -> AnyModel:
+    provider, config_name = parse_provider_config_name(full_name)
+    if not is_provider_type(provider):
+        raise ValueError(t("不支持的 provider 类型: {provider}", provider=provider))
+    return _MODEL_BUILDERS[provider](config_name, fast=fast)
+
+
+def get_model_by_full_name(full_name: str, *, fast: bool = False) -> AnyModel:
     """按 provider++name 全名直接构建模型（供 provider 路由按需构建主/备模型）"""
-    provider, config_name = parse_provider_config_name(full_name)
-    if provider == "openai":
-        return get_openai_model_by_name(config_name)
-    if provider == "anthropic":
-        return get_anthropic_chat_model_by_name(config_name)
-    return get_gemini_model_by_name(config_name)
-
-
-def get_fast_model_by_full_name(full_name: str) -> AnyModel:
-    """按全名构建**无思考**快模型：不注入 reasoning effort / thinking 档位。
-
-    前置路由、后台分诊与两阶段摄入统一走这条通道，避免用户为聊天配置的
-    ``model_effort="max"`` 让每次轻量调用吐出数千推理 Token。
-    """
-    provider, config_name = parse_provider_config_name(full_name)
-    if provider == "openai":
-        return get_openai_model_by_name(config_name, fast=True)
-    if provider == "anthropic":
-        return get_anthropic_chat_model_by_name(config_name, fast=True)
-    return get_gemini_model_by_name(config_name, fast=True)
-
-
-def get_fast_model_for_task(task_level: Literal["high", "low"] = "low") -> AnyModel:
-    """按任务级别取无思考快模型（默认 low）。未配置时抛 ValueError。"""
-    full_name = get_config_name_for_task(task_level)
-    if not full_name:
-        raise ValueError(t("log.ai.gscore_ai_config_model_file"))
-    return get_fast_model_by_full_name(full_name)
+    return _build_model_by_full_name(full_name, fast=fast)
 
 
 def get_model_config_by_full_name(full_name: str) -> StringConfig:
@@ -732,8 +1143,8 @@ def get_model_config_by_full_name(full_name: str) -> StringConfig:
     return _get_provider_string_config(provider, config_name)
 
 
-def get_model_config_for_task(task_level: Literal["high", "low"]) -> StringConfig:
-    full_name = get_config_name_for_task(task_level)
+def get_model_config_for_task(task_level: TaskLevel, task_kind: str | None = None) -> StringConfig:
+    full_name = get_config_name_for_task(task_level, task_kind)
     if not full_name:
         raise ValueError(t("log.ai.gscore_ai_config_model_file"))
 
@@ -741,12 +1152,12 @@ def get_model_config_for_task(task_level: Literal["high", "low"]) -> StringConfi
     return _get_provider_string_config(provider, config_name)
 
 
-def get_provider_for_task(task_level: Literal["high", "low"]) -> str:
+def get_provider_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:
     """获取指定任务级别当前激活配置的 provider 类型（"openai"/"anthropic"/"gemini"）。
 
     未设置配置时返回空串——调用方（如多模态分支）应视为"非 gemini"处理。
     """
-    full_name = get_config_name_for_task(task_level)
+    full_name = get_config_name_for_task(task_level, task_kind)
     if not full_name:
         return ""
     provider, _ = parse_provider_config_name(full_name)
@@ -754,45 +1165,47 @@ def get_provider_for_task(task_level: Literal["high", "low"]) -> str:
 
 
 def get_model_for_task(
-    task_level: Literal["high", "low"],
+    task_level: TaskLevel,
+    task_kind: str | None = None,
 ) -> AnyModel:
     """根据任务级别获取对应的模型
 
     Args:
         task_level: 任务级别，"high"表示高级任务，"low"表示低级任务
+        task_kind: 任务类型 ID（见 task_kinds），用于套用按任务覆盖
 
     Returns:
         对应的ChatModel实例
     """
-    full_name = get_config_name_for_task(task_level)
+    full_name = get_config_name_for_task(task_level, task_kind)
 
     if not full_name:
         raise ValueError(t("log.ai.gscore_ai_config_model_file"))
 
-    return get_model_by_full_name(full_name)
+    from .task_kinds import is_fast_task_kind
+
+    return get_model_by_full_name(full_name, fast=is_fast_task_kind(task_kind))
 
 
-def get_model_fingerprint_for_task(task_level: Literal["high", "low"]) -> str:
+def get_model_fingerprint_for_task(task_level: TaskLevel, task_kind: str | None = None) -> str:
     """激活配置的内容指纹（含 request_method）。
 
     全名相同但配置文件内字段被原地改动（如把 request_method 从 chat_completions 改为
     responses、或改 base_url/model_name）时指纹随之变化，供存活会话据此热替换模型。
     无配置时返回空串；取不到配置字典时退回全名，至少保住"切到别的配置文件"这条路径。
     """
-    full_name = get_config_name_for_task(task_level)
+    full_name = get_config_name_for_task(task_level, task_kind)
     if not full_name:
         return ""
 
     provider, config_name = parse_provider_config_name(full_name)
-    if provider == "openai":
-        config_dict = get_openai_config_dict(config_name)
-    elif provider == "anthropic":
-        config_dict = get_anthropic_config_dict(config_name)
-    else:
-        config_dict = get_gemini_config_dict(config_name)
+    config_dict = provider_manager(provider).get_config_dict(config_name)
 
-    if not isinstance(config_dict, dict):
-        return full_name
+    key = (provider, config_name)
+    gen = _MODEL_CLIENT_GENERATIONS[key] if key in _MODEL_CLIENT_GENERATIONS else 0
+    if not config_dict:
+        return f"{full_name}:gen={gen}" if gen else full_name
 
     payload = json.dumps(config_dict, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"{digest}:gen={gen}" if gen else digest

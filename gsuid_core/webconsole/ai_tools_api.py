@@ -14,7 +14,6 @@ from gsuid_core.ai_core.register import get_all_tools, find_tool_base, get_regis
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth
 from gsuid_core.webconsole._local_test_gate import require_auth_or_local_test
-from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import get_capability_gaps
 
 from ._api_tags import AI_TOOLS
 
@@ -304,6 +303,7 @@ class AssemblePreviewRequest(BaseModel):
     """工具装配预览请求（工具选择评测用）。"""
 
     query: str = ""
+    persona_name: Optional[str] = None
 
 
 @app.post(
@@ -315,51 +315,39 @@ async def assemble_tools_preview(
     body: AssemblePreviewRequest,
     _auth: Any = Depends(require_auth_or_local_test),
 ) -> Dict[str, Any]:
-    """跑真实的附加池装配链路（向量召回 → 能力族展开），返回本轮会给模型的工具。
+    """跑与生产主会话同一套装配函数，返回首轮 Chat 的工具视图。
 
-    供控制台诊断与 `eval/tool_selection` 量化 Pool Recall。
-    鉴权：webconsole Bearer **或** local-test 模式。
+    ``core`` 是永冻 tools[]；``seeds`` 是检索候选；``pool`` 是本轮 user 侧提示给模型、
+    经 ``call_tool`` 调用的工具（至多 ``max_extra`` 个）。供控制台诊断与
+    ``eval/tool_selection`` 量化召回。鉴权：webconsole Bearer **或** local-test 模式。
     """
-    from gsuid_core.ai_core.rag.tools import (
-        get_main_agent_tools,
-        expand_tools_to_families,
-        search_tools_with_entity_routing,
-    )
-    from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.agent_run.tools import preview_main_turn_assembly
 
-    recall: int = ai_config.get_config("tool_search_recall").data
-    max_extra: int = ai_config.get_config("tool_extra_pool_max").data
+    preview = await preview_main_turn_assembly(body.query, body.persona_name)
 
-    core_tools = await get_main_agent_tools()
-    core_names = {t.name for t in core_tools}
-
-    # 必须与 gs_agent 走同一条装配路径（含 L0 实体路由），否则评测测的不是生产行为。
-    # 单轮预览没有历史，route_text 与 query 同为本条消息。
-    seeds = await search_tools_with_entity_routing(
-        query=body.query,
-        route_text=body.query,
-        limit=recall,
-        exclude_names=core_names,
-    )
-    pool = expand_tools_to_families(seeds, exclude_names=core_names, max_tools=max_extra)
-
-    def _plugin_of(name: str) -> str:
+    # 条目自描述：前端 tooltip 直接读这里的描述，不再回查分页的工具列表
+    def _entry_of(name: str) -> Dict[str, str]:
         tb = find_tool_base(name)
         if tb is None:
-            return "unknown"
-        return tb.plugin
+            return {"name": name, "plugin": "unknown", "description": "", "category": ""}
+        return {
+            "name": name,
+            "plugin": tb.plugin,
+            "description": tb.description,
+            "category": tb.category,
+        }
 
     return {
         "status": 0,
         "msg": "ok",
         "data": {
             "query": body.query,
-            "core": [{"name": t.name, "plugin": _plugin_of(t.name)} for t in core_tools],
-            "seeds": [{"name": t.name, "plugin": _plugin_of(t.name)} for t in seeds],
-            "pool": [{"name": t.name, "plugin": _plugin_of(t.name)} for t in pool],
-            "core_pool_size": len(core_names),
-            "recall": recall,
-            "max_extra": max_extra,
+            "core": [_entry_of(t.name) for t in preview.core],
+            "seeds": [_entry_of(t.name) for t in preview.seeds],
+            "pool": [_entry_of(name) for name in preview.hinted],
+            "core_pool_size": len(preview.core),
+            "recall": preview.recall_limit,
+            "max_extra": preview.hint_cap,
         },
     }
 
@@ -453,6 +441,8 @@ async def api_capability_gaps(
     limit: int = 20,
     _: Dict[str, Any] = Depends(require_auth),
 ) -> Dict[str, Any]:
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import get_capability_gaps
+
     gaps = get_capability_gaps(limit=max(1, min(limit, 100)))
     return {
         "status": 0,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Union, Literal, Sequence
+from contextvars import Token
 from dataclasses import field, dataclass
 
 from pydantic_ai.usage import UsageLimits
@@ -10,9 +11,10 @@ from pydantic_ai.messages import UserContent
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
-from gsuid_core.ai_core import output_firewall
+from gsuid_core.ai_core import wall_clock
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.rag.tools import ToolList
+from gsuid_core.ai_core.control.outbound_detectors import FirewallHit
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.agent_node.tool_scope import ToolScope
@@ -43,7 +45,6 @@ class RunOnceState:
     suppress_intermediate_text: bool
     fake_done_retry: bool
     turn_graph: Any | None
-    cheap_gate: Any | None
     is_framework_injection: bool
     #: 纠正轮的 reason_code。只进会话日志，不写进给模型的信封。
     injection_reason: str = ""
@@ -62,7 +63,7 @@ class RunOnceState:
     #: 材料：`self.history` 此刻还没 extend 本轮，工具名也证明不了有事实。
     run_tool_outputs: list[str] = field(default_factory=list)
     effectual_mutate: bool = False
-    ooc_blocked: list[tuple[str, output_firewall.FirewallHit]] = field(default_factory=list)
+    ooc_blocked: list[tuple[str, FirewallHit]] = field(default_factory=list)
     ab_pending_nudges: list[str] = field(default_factory=list)
     ab_abort: bool = False
     fab_blocked: list[str] = field(default_factory=list)
@@ -73,7 +74,14 @@ class RunOnceState:
     same_tool_streak: int = 0
     same_tool_name: str = ""
     thrash_fused: bool = False
+    tool_fail_streaks: dict[str, int] = field(default_factory=dict)
+    total_tool_failures: int = 0
+    succeeded_tools: set[str] = field(default_factory=set)
+    failed_tools: set[str] = field(default_factory=set)
+    fail_fuse_nudged: bool = False
     thinking_segments: list[str] = field(default_factory=list)
+    #: 本 ModelRequest 实际发出的思考档位，用于检测「要求思考但缺失 ThinkingPart」
+    last_request_thinking_effort: str = ""
     #: 本 ModelRequest 已从流式 event 推过 thinking_delta，CallTools 勿再整段重放
     thinking_streamed: bool = False
     #: 本 ModelRequest 流式已见函数 ToolCall；中间 OS 不再入出站流
@@ -82,7 +90,7 @@ class RunOnceState:
     # 工具返回以 APPROVAL_HALT_MARK 开头：不再向模型要下一轮。
     approval_halted: bool = False
     cancel_ev: Any | None = None
-    # 出站话术：free / silence_only / status_ok / framework_nudge / framework_deliver
+    # 出站话术：free / status_ok / framework_nudge / framework_deliver
     speech_policy: str = "free"
     status_inquiry: bool = False
     pending_async_delivery: bool = False
@@ -92,9 +100,6 @@ class RunOnceState:
     silence_reason: str = ""
     # 本 run 已写入会话日志的拦截（原因, 原文），避免闸与收尾各记一次。
     output_block_seen: set[tuple[str, str]] = field(default_factory=set)
-    # 排版失配：台词呈长结构被拦。**纯呈现问题**，不得据此强制工具或销毁内容
-    # （用户可能就是要长文本）。与 saw_structured_return 正交，见 INV-1/INV-3。
-    presentation_mismatch: bool = False
     # 被排版闸暂扣、从未出站的台词原文。纠正被申辩或未产出替代品时须真发出去，
     # 否则 by_bot 路径 return "" 会让整轮零输出（INV-4）。
     presentation_withheld: list[str] = field(default_factory=list)
@@ -102,27 +107,10 @@ class RunOnceState:
     presentation_withheld_reasons: list[str] = field(default_factory=list)
     # 本轮已暴露给模型的工具名（装配池 ∪ find_tools），供台词标识符泄漏检测。
     exposed_tool_names: list[str] = field(default_factory=list)
-    # 本轮见过「无时点聚合」工具返回（气候/月均/历史均值）→ 台词禁冒充实时读数
-    saw_timeless_aggregate: bool = False
-    # 时效账本（方案七）：web 滞后 / as_of 新鲜 / 其它成功非 web 返回。
-    # 仅「有 web 且无 as_of 且无非 web 数据」才注入 WEB_ONLY_STALENESS_CAVEAT。
-    saw_web_source: bool = False
-    saw_fresh_data: bool = False
-    saw_non_web_data: bool = False
-    # 本轮已发过一句等待安慰（出图前）
-    wait_comfort_sent: bool = False
-    # 委派已派出，开场句却没说出去（没写或被闸拦）：回执后允许人格补一句
-    opening_missed: bool = False
-    # 有活跃任务且本轮真人句很短：瘦检索/语境池，保住委派查询工具。
+    # 有活跃任务且本轮真人句很短：瘦检索、跳过群画像标签，保住委派查询工具。
     in_flight_short: bool = False
-    # 点名且本轮检索装上了查询工具：零工具事实回答要拦。
-    entity_routed: bool = False
-    # 出图委派已收到异步 ack / 完成回执；失败回执在未 ack 时回滚抢先静默。
-    render_ack_seen: bool = False
     # 主通道已成功发送的台词段数（单轮出站配额兜底，见 4.10）
     main_channel_sends: int = 0
-    # 本 run 已见过几个「含函数 ToolCall」的 ModelResponse（出站槽计数）
-    tool_bearing_responses: int = 0
     # 本 run 因出站槽丢掉、须从 new_messages 剥掉的 TextPart 正文
     unsent_texts: list[str] = field(default_factory=list)
     web_search_delegate_nudged: bool = False
@@ -133,6 +121,11 @@ class RunOnceState:
     # 时钟 / 限额
     limits: UsageLimits | None = None
     start_time: float = 0.0
+    wall_acc: wall_clock.Clock | None = None
+    wall_token: Token[wall_clock.Clock | None] | None = None
+    wall_nudge_request: int = 0
+    wall_timed_out: bool = False
+    token_budget_exceeded: bool = False
     turn_id: str = ""
     # 用户回合：root 主人格生成并写入 contextvar；嵌套 run 继承。
     user_turn_id: str = ""
@@ -155,17 +148,18 @@ class RunOnceState:
     addr_gated: bool = False
     followup_detected: bool = False
     tg: Any | None = None
-    cheap: Any | None = None
     has_media: bool = False
     group_slim: bool = False
 
     # 工具
     expose_dynamic: bool = False
+    #: 本轮挂上永冻核心（ToolsPhase._frozen_core_active 唯一判定）：tools[] 不改，长尾经 call_tool
+    frozen_core: bool = False
     tool_names: list[str] = field(default_factory=list)
-    #: 渐进暴露下只提示不挂载的本轮种子（find_tools 可按名装回）
+    #: 只在 user 侧提示、不进 tools[] 的本轮种子（经 call_tool 调用）
     hinted_seed_names: list[str] = field(default_factory=list)
-    #: 本 run 已记入 tools_change 的 find_tools 挂载名
-    find_tools_logged: set[str] = field(default_factory=set)
+    #: tool_call_id → 生效工具名（call_tool 展开内层工具名，供下游闸门/证据/手账一致消费）
+    effective_tool_names: dict[str, str] = field(default_factory=dict)
 
     # 流式统计 / 模型
     req_start: float = 0.0
@@ -176,6 +170,7 @@ class RunOnceState:
     # 已开始的模型请求次数。超轮数拿不到 result.usage，用量按请求累加。
     model_requests: int = 0
     iter_nudged: bool = False
+    usage_requests: int = 0
     usage_input_tokens: int = 0
     usage_output_tokens: int = 0
     usage_cache_read_tokens: int = 0

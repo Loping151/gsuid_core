@@ -49,31 +49,37 @@ gsuid_core/
 gsuid_core/ai_core/
 ├── __init__.py          # 核心初始化
 ├── startup.py           # 唯一 AI 启动钩子 init_ai_core（按 _INIT_STEPS 串行初始化各子系统）
-├── handle_ai.py         # AI 聊天入口：handle_ai_chat + 共用 run_passive_interactive_chat
+├── handle_ai.py         # AI 入口：handle_inbox_turn（收件箱轮）+ run_interactive_turn/run_passive_interactive_chat
 ├── http_agent/          # HTTP 流式 Agent API（默认关；不进 handle_event）
 ├── ai_router.py         # Session 路由（get_ai_session / Persona 热重载检测）
 ├── session_registry.py  # AISessionRegistry：GsCoreAIAgent 对象注册表 + 空闲清理
 ├── gs_agent.py          # GsCoreAIAgent：工具装配、Agent.iter 环、输出闸接线、收尾重写
 ├── output_gate.py       # pre_send_gate：发送前统一编排（尖括号 → OOC）；GateBag 状态
 ├── angle_bracket_guard.py  # 非法 <> 检测/文案/sanitize（<br> 非法；协议仅 SILENCE/meme/report）
-├── output_firewall.py   # 出戏词库 + check_ooc / never-release（策略实现，编排见 output_gate）
-├── register.py          # @ai_tools 装饰器 + _TOOL_REGISTRY 工具注册表 + visible_when + ai_alias/ai_entity
+├── register.py          # @ai_tools 装饰器 + execute_guarded_tool 脊柱 + _TOOL_REGISTRY + ai_alias/ai_entity
+├── background_tools.py  # 长耗时工具后台宽限执行器（短宽限同步 → 转后台 → 完成回灌 / 去重 / 热重载与关机取消）
+├── async_delivery.py    # 异步回灌公共内核（干净 Event 构造 / live Bot&Session 解析 / 降级清洗 / 续聊窗），kanban 与 background_tools 共用
 ├── entity_index.py      # 实体身份索引 surface(正式名/别名)→插件，供 L0 实体路由确定性定插件（见 [§7.3b](./07-tool-registry-and-agent.md)）
 ├── models.py            # ToolContext / ToolBase / 数据模型（含 dynamic_tool_names）
-├── dynamic_toolset.py   # RetrievableToolset：pydantic-ai 运行时动态工具集（find_tools 闭环）
 ├── trigger_bridge.py    # 触发器→AI 工具桥接（MockBot / ai_return / send_message_by_ai）
 ├── followup_window.py   # 免唤醒续聊软触发窗口（进程内存 + TTL 惰性清理）
-├── utils.py             # extract_json_from_text / send_chat_result（呈现层）/ SILENCE_MARKERS …
+├── utils.py             # extract_json_from_text / _is_master_user（契约导出）
+├── protocol_text.py     # 沉默标记与协议剥离（叶子层）
+├── thinking.py          # 思考标签流式拆分与内嵌思考去重（叶子层）
+├── agent_errors.py      # Agent 错误分类、脱敏与主人 DM 告警
+├── history_compact.py   # 会话历史压缩、工具返回瘦身与入史清理
+├── delivery.py          # send_chat_result 出站拆条、@ 与表情包发送协调
+├── delivery_present.py  # 泄漏句柄补发、结构块分离与 Markdown/render_agent 出图
 ├── self_cognition.py    # 自我认知 self_model 演化层（自述块随 session 进稳定前缀；关系行每轮注入，见 §06）
 ├── interaction_scaffold.py  # 交互脚手架 C-1 到 C-3：省略跟进/漂移预算/寻址前置门 + extract_message_body（见 §12.22d）
 ├── context_assembly.py  # 上下文装配共享层：session system prompt + 每轮动态注入的唯一定义（生产/评测端点同源，见 §06/§11）
-├── control/             # 控制面 Directive；当轮 user 侧句子只在 lines.py（AGENTS.md §1.11 / §6.7.3）
+├── control/             # 控制面 Directive、policy_ring、outbound_detectors；当轮 user 侧句子只在 lines.py（AGENTS.md §1.11 / §6.7.3）
 ├── configs/             # ai_config 全局配置 + 配置数据模型
 ├── buildin_tools/       # 内建 AI 工具（见 §07）
 ├── skills/              # 运行时 Skill 系统（list_skills / run_skill_script + install_skill 统一安装/热重载）
 ├── classifier/          # 意图分类器（闲聊/工具/问答）
 ├── persona/             # Persona 角色系统（config/processor/prompts/mood/group_context）
-├── heartbeat/           # 定时巡检（inspector + decision + dispatcher 主动消息网关）
+├── heartbeat/           # 定时巡检（inspector + decision）与 proactive/dispatcher 主动消息网关
 ├── scheduled_task/      # 定时任务（models/executor/scheduler/startup）
 ├── planning/            # Kanban 长任务编排层（任务树三表 + 执行器 + Artifact Hub）
 ├── capability_agents/   # 能力代理层（无人格专职执行体 + 画像注册表）
@@ -108,7 +114,8 @@ core.py::websocket_endpoint  ──►  _Bot._process()  ──►  handler.py::
        └───────────────┬───────────────────────────────────────┘
               有命令匹配 │                 │ 无命令匹配（或权限不足）
                         ▼                 ▼
-            执行 trigger.func(Bot)   handle_ai.py::handle_ai_chat(Bot, Event)
+            执行 trigger.func(Bot)   handler 判定 wake → InboxScheduler.submit
+            （插件命令）              → 落定后 handle_ai.py::handle_inbox_turn(turn)
             （插件命令）                  │ 并发信号量 + 双层长度防护
                                           │ 意图分类 + get_ai_session + 记忆检索
                                           ▼

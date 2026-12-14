@@ -14,8 +14,9 @@
 ```
 heartbeat/
 ├── inspector.py     # HeartbeatInspector 巡检器
-├── decision.py      # LLM 决策（含 run_reactive_gate 续聊沉默门复用）
-└── dispatcher.py    # 主动消息统一网关（防撞车 + 任务结果合并进 Heartbeat 语境）
+└── decision.py      # LLM 决策（巡检唤醒判断；软路由由 inbox TurnRouter 承担）
+
+（主动消息统一网关在 `proactive/dispatcher.py`：防撞车 + 任务结果合并进 Heartbeat 语境）
 ```
 
 ```python
@@ -44,10 +45,9 @@ class HeartbeatInspector:
       通过 → _inspect_session_with_semaphore（Semaphore(5) 控并发）
         └── run_heartbeat 两阶段：
               阶段一 决策（DECISION_PROMPT）→ {should_speak, mood, context_hook}
-                    └─ 话头门：空 hook，或 hook 对不上近窗人类原句/C8 合并语境
-                       （`heartbeat_hook_require_human_span`）→ 降级沉默
+                    └─ 话头门：空 hook，或 hook 对不上近窗人类原句/C8 合并语境 → 降级沉默
                        合并语境 peek，开口成功后才 consume
-              阶段二 生成发言；与近窗主动正文过相似（`heartbeat_repeat_window`）→ 丢弃
+              阶段二 生成发言；与近窗主动正文过相似（`_HEARTBEAT_REPEAT_WINDOW=8`）→ 丢弃
             → _send_proactive_message（metadata={"proactive": True}）
 ```
 
@@ -114,7 +114,10 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 
 `execute_scheduled_task(task_id)`：读 DB → 建 Event → `get_ai_session(ev)` 加载 persona →
 `session.run()` 执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
-重注册）→ 记 `record_trigger("scheduled")` → 推送结果。
+重注册）→ 记 `record_trigger("scheduled")` → 推送结果（出站正文不附带内部 `task_id` 尾注，
+`task_id` 留存在 `extra_metadata`（`source_label` / `trigger_reason`）与主会话同步历史；
+群内 `once` 任务若正文中没有可解析的 `<@数字ID>`，前置称呼闸门与推送均自动以
+`at_user_id=task.user_id` 兜底防昵称提及失灵）。
 
 `reload_pending_tasks()`（启动时）：查所有 `pending`，未过期的重注册；**已过期的不再立即执行**
 （2026-07-12 起，防启动惊群 B1）——排进「错峰 + 抖动」补偿窗口：`_OVERDUE_BASE_DELAY`(20s)
@@ -125,6 +128,8 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 状态机：`pending ⇄ paused`，`→ cancelled/executed`。
 
 > 执行器开头同样要查 AI 总开关（D-21）。
+>
+> **ContextVar 隔离**：`gsuid_core/aps.py` 的 `_GsScheduler` 在 `wakeup()`、`_start_timer()` 与 `_GsAsyncIOExecutor._do_submit_job()` 均以空 `contextvars.Context()` 调度，避免前台 `InboxTurn` 通过 `scheduler.add_job()` 泄漏进定时链；Kanban `execute_ready_tasks`、能力代理 `run_capability_agent` 与 `emit_proactive_message` 入口亦通过 `detached_turn_scope()` 隔离（详见 [§12.26](./12-developer-pitfalls.md)）。
 
 ## 8.3 Kanban 长任务编排（`ai_core/planning/`）
 
@@ -174,42 +179,37 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 
 调度器派活时**绕过主人格会话**，不把主会话的框架约束抄进执行体。系统提示词只附
 委派人的人格 ID。需要替这个人做选择或答题时，再读取 persona.md。
-结果经 `_persona_relay` 用人格口吻转译后通知主人。
+有绑定主会话时完成后经 `_wake_main_agent_for_delivery` 回灌主人格交付；无主会话的纯后台任务经去代码清洗后推群。
 
 > 🔁 **交互式 `create_subagent` 不许双份播报**（2026-07-15 修；2026-10 群聊改为派完即走）。
 > `create_subagent(agent_profile=...)` 走 `_dispatch_via_kanban` 建**叶子根**、`kick_root` 后
 > **立刻返回 deferred ack**，主 session 放锁，群里其他人可以继续说话或再委派。结论只走
 > `_wake_main_agent_for_delivery` 回灌主人格，由主人格转述/发图。执行体把 leaf-root 登进
-> `_INTERACTIVE_RELAY_ROOTS` + `_DEFERRED_MAIN_DELIVERY_ROOTS`；终态时消费 deferred 才唤醒，
-> 不再 `_persona_relay` 推群。`create_by` 为 TEST 时同步等到终态，因为该入口等不到回灌。
+> `_rt.interactive_relay_roots` + `_rt.deferred_main_delivery_roots`；终态时消费 deferred 才唤醒，内联或出站已认领（`claim_inline_delivery`）则自动拦截回灌防双发。`create_by` 为 TEST 时同步等到终态，因为该入口等不到回灌。
 > 回灌帧带发起人。任何轮次发 `res_` 都跟当前 `ev.user_id` 对发起人，对不上、没有说话人或没有发起人记录就拒发；
 > 模型传入的 `user_id` 不能改收件人。回灌轮仍把 C 端 @ 钉在 `ev.user_id`。本帧已有主图则禁止再委派；
 > 同一条任务根在 180 秒内第 2 次回灌禁止再委派。同一发起人的另一条任务各自回灌，次数不共用。没有主会话的兜底通知不算回灌次数。群/频道排队**不受** `STALE_CHAT_REQUEST_TTL`（8s）丢弃：
 > 后到说话人只是在等共享 `_run_lock`，晚回优于静默；私聊同用户连发仍按 TTL 丢过期请求。
+> **超期与硬超时保护**：单个 Kanban 节点带 `asyncio.timeout(900s)` 硬上限（配合能力代理 `wall_clock_budget=420s` 软收敛 + 宽限硬截断）；一次性群聊交互子任务耗时超过 30 分钟时，`_wake_main_agent_for_delivery_now` 静默归档不突兀回灌（私聊 / 周期 / 多步任务树不受影响）。
 > **后台 kanban 定时 tick**（无主人格在场）从不登记 → 照常自动播报。句柄禁止写进给用户看的话
 > （配合 `send_chat_result._strip_resource_handles`，见 [§7.13](./07-tool-registry-and-agent.md)）。
 
-内置 6 画像：`research_agent` / `code_agent` / `aigc_creator` / `data_analyst` /
-`memory_curator` / `scheduler_assistant` + 内部 `capability_evaluator`。业务画像（如
-`finance_agent`）由插件注册（`source` 三态 builtin/plugin/user，用户画像落
-`data/ai_core/capability_agents/<id>.json` 启动自动挂回）。
+内置 4 画像：`research_agent` / `render_agent` / `memory_curator` /
+`scheduler_assistant` + 内部 `capability_evaluator`。代码工程画像
+（如 `GsCoder` 的 `coder_agent`）与业务画像（如 `finance_agent`）由插件注册（`source` 三态
+builtin/plugin/user，用户画像落 `data/ai_core/capability_agents/<id>.json` 启动自动挂回）。
 
-> **仅主人节点 + 高危执行工具（2026-09-22）**：`code_agent` / `plugin_developer_agent`
-> 以及白名单含 `execute_file` / `execute_shell_command` / `run_command` 的节点是
-> `master_only`。非主人在 `create_subagent`、`register_kanban_task`、重派、执行器派活前
-> 都会被拒（认主人名单，不认任务上的 `user_pm`）。即便节点门被绕过，`execute_file`、
-> `execute_shell_command`、`run_command`、`run_skill_script` 在**主人格和子代理**里仍由
+> **仅主人节点 + 高危执行工具**：显式声明 `master_only=True` 的节点（如插件注册的编码节点），
+> 以及白名单含 `run_command` / `run_skill_script` 的节点仅主人可委派。非主人在 `create_subagent`、
+> `register_kanban_task`、重派、执行器派活前都会被拒（认主人名单，不认任务上的 `user_pm`）。
+> 即便节点门被绕过，`run_command`、`run_skill_script` 在**主人格和子代理**里仍由
 > `wrap_tool_execute`（`block_high_risk_execute`）在函数体之前拒绝；非主人的能力代理
 > 装配时还会把这些名字从列表里剥掉，技能工具集对非主人隐藏 `run_skill_script`。
 > 实现在 `ai_core/tool_risk.py`。
 
-> **Windows subprocess 兼容（2026-08-14 更正）**：此处此前写「SelectorEventLoop 不支持子进程，
-> `code_agent` 跑 `execute_shell_command`/`execute_file` 在 Windows 必抛 `NotImplementedError`」
-> ——**该前提已过期**。`core.py` 现在不设事件循环策略，Windows 跑 `ProactorEventLoop`，
-> asyncio 子进程可用（详见 [§12.3](./12-developer-pitfalls.md)）。
-> 两个工具里仍保留「Windows 走同步 `subprocess.run` + `asyncio.to_thread`」的分支，
-> 现为**冗余兜底**（timeout 仍转 `asyncio.TimeoutError` 保持上层契约），不必删除，
-> 但**新工具不要再照抄这个平台分支**。
+> **Windows subprocess 兼容**：`core.py` 不设事件循环策略，Windows 跑 `ProactorEventLoop`，
+> `asyncio.create_subprocess_exec` 可用（详见 [§12.3](./12-developer-pitfalls.md)）。
+> 新增工具直接使用 asyncio 子进程，不要按平台分支走同步 `subprocess.run`。
 
 ### HITL 人工审批（确认码，2026-10-26）
 
@@ -219,9 +219,9 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 通过。模型没有转达工具。
 
 同一事项已有待审批时不再开新票、不再发第二条私聊。`check_approval` 只报告状态，
-不返回确认码。`create_subagent(plugin_developer_agent)` 在插件安装还挂着时直接拒绝。
+不返回确认码。
 
-带确认码的新票：批准后领域回调做副作用（复制插件 / 执行冻住的命令或工具体），
+带确认码的新票：批准后领域回调执行冻住的命令或工具体，
 再把续作卡回灌进**提交时的那个会话**（能力代理是 `capagent_…`，不是群会话），
 权限沿用提交时的 `user_pm`。拒绝或超时发关闭通知。副作用失败、续作没有做成，
 或原来的会话已经不在时，关联任务标失败，不回灌。没有确认码哈希的旧票仍走
@@ -250,8 +250,8 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 预算允许、距上一行审计已过 `autonomy_interval_minutes`（15–720，默认 45）再乘 0.8–1.2。
 表是空的时，首次延迟 10–20 分钟。这些门没过不写审计行。底片是空的则写一行休息，不打模型。
 
-一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，主人始终留下；群摘要）
-→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`）
+一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
+→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，不走私聊隐私过滤，底片外群仍拒读）
 → 只认成功工具的事实 → 交付。没做成事、或动力是休息，只记审计。
 
 交付三条：亲近或主人且对方没在说话，立刻把摘要发出去；熟人、配额满或对方正忙，挂到下次开口
@@ -260,6 +260,8 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 
 `send_message_by_ai` 的 `target_type=user` 发私聊。回群用这句发言上标出的群号。
 关心对象最近待过的另一个群不会拿来代替。同时传入 `user_id` 时，群消息才 @ 对方。
+发信前经 `proactive/speak.py`（`Autonomy_Output`，与 `Heartbeat_Output` 共用入戏/人设/表情/底线系统提示和主动发言约束）
+收束成简短自然的口语台词，隔离调研工具上下文以防套话与数据复读；气氛突兀时可返回 `<SILENCE>` 跳过发送。
 
 代跑命令固定 `user_pm = 6`，对象必须在本轮观察名单。发送工具和高危执行不挂。
 审计表只有 `aiautonomyactivity`。问过模型的一轮把 `session_id` 写进行里，会话日志来源是

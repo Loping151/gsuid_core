@@ -4,32 +4,45 @@ import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from gsuid_core.i18n import t
 from gsuid_core.config import core_config
+from gsuid_core.logger import logger
 from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
 from gsuid_core.ai_core.persona.mood import get_all_mood_states
-from gsuid_core.ai_core.autonomy.binds import collect_bound_uids
-from gsuid_core.ai_core.autonomy.codec import load_steps
-from gsuid_core.ai_core.persona.config import (
-    read_drive_traits,
-    scope_covers_session,
-    read_autonomy_runtime,
-    persona_config_manager,
-    persona_should_inspect_session,
+from gsuid_core.ai_core.persona.config import persona_config_manager
+from gsuid_core.ai_core.autonomy.models import (
+    SpokenLine,
+    GroupObservation,
+    ObservationDigest,
+    load_steps,
+    load_str_list,
 )
-from gsuid_core.ai_core.autonomy.models import SpokenLine, GroupObservation, ObservationDigest
 from gsuid_core.ai_core.autonomy.select import (
     GROUP_CAP,
+    GROUP_LINE_CAP,
+    GROUP_LINE_CHARS,
     CARE_COOLDOWN_SECONDS,
     GROUP_LOOKBACK_SECONDS,
+    GROUP_TOPIC_COOLDOWN_SECONDS,
     _age_label,
     care_floor,
     eligible_user_ids,
     minimum_score_for,
+    is_noise_group_line,
     assemble_care_targets,
 )
 from gsuid_core.ai_core.database.models import UserFavorability, AIAutonomyActivity
 from gsuid_core.message_history.manager import get_history_manager
+from gsuid_core.utils.database.base_models import Bind
 from gsuid_core.ai_core.interaction_scaffold import extract_message_body
+from gsuid_core.ai_core.persona.config_rules import (
+    read_target_list,
+    read_drive_traits,
+    read_channel_scopes,
+    read_autonomy_runtime,
+    persona_covers_session,
+)
+from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
 
 async def _user_preferences(user_ids: list[str]) -> dict[str, list[str]]:
@@ -38,7 +51,7 @@ async def _user_preferences(user_ids: list[str]) -> dict[str, list[str]]:
         return {}
     try:
         from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
-        from gsuid_core.ai_core.memory.database.models import AIMemPreference
+        from gsuid_core.ai_core.memory.database.preference import AIMemPreference
 
         result: dict[str, list[str]] = {}
         for uid in user_ids:
@@ -56,24 +69,31 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
     clock = time.time() if now is None else now
     config = persona_config_manager.get_config(persona_name)
     runtime = read_autonomy_runtime(config)
-    scope = _text(config.get_config("scope").data)
-    targets = _str_list(config.get_config("target_groups").data)
-    if scope == "disabled":
+    scopes = read_channel_scopes(config)
+    targets = read_target_list(config, "target_groups")
+    user_targets = read_target_list(config, "target_users")
+    if not scopes.is_enabled:
         return _empty(persona_name)
-    allowed = _allowed_groups(scope, targets)
-    allow_private = scope_covers_session(scope, is_private=True) or scope == "specific"
+    allowed = _allowed_groups(scopes.group_scope, targets)
+    allowed_private_users = _allowed_private_users(scopes.private_scope, user_targets)
+    allow_private = scopes.private_scope != "off"
     masters = _master_ids()
     floor = care_floor(runtime.care_min_zone)
     favor_rows = await UserFavorability.list_at_least(minimum_score_for(floor), persona_name=persona_name, limit=50)
     scores: dict[str, int] = {}
     names: dict[str, str] = {}
     favor_bot: dict[str, str] = {}
+    favor_bots: dict[str, set[str]] = {}
     pairs: list[tuple[str, int]] = []
     for row in favor_rows:
         uid = row.user_id.strip()
         if not uid:
             continue
         pairs.append((uid, row.favorability))
+        if row.bot_id:
+            if uid not in favor_bots:
+                favor_bots[uid] = set()
+            favor_bots[uid].add(row.bot_id)
         previous = scores[uid] if uid in scores else None
         if previous is None or row.favorability > previous:
             scores[uid] = row.favorability
@@ -93,9 +113,36 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
             continue
         scores[uid] = extra.favorability
         favor_bot[uid] = extra.bot_id
+        if extra.bot_id:
+            if uid not in favor_bots:
+                favor_bots[uid] = set()
+            favor_bots[uid].add(extra.bot_id)
         if isinstance(extra.user_name, str) and extra.user_name.strip():
             names[uid] = extra.user_name.strip()
-    lines = _spoken_lines(scope, targets, clock)
+    lines = _spoken_lines(config, clock)
+    # 过滤跨平台幽灵主人（在当前活跃 bot 域既无发言也无好感记录的主人 ID）
+    active_bot_ids = {line.bot_id for line in lines if line.bot_id}
+    if active_bot_ids:
+        spoken_uids = {line.user_id for line in lines if line.role == "user"}
+        master_set = set(masters)
+        filtered_uids: list[str] = []
+        for uid in user_ids:
+            if uid not in master_set or uid in spoken_uids:
+                filtered_uids.append(uid)
+                continue
+            if uid in favor_bots and bool(favor_bots[uid] & active_bot_ids):
+                filtered_uids.append(uid)
+                continue
+            matched_active_bot = ""
+            for active_bid in active_bot_ids:
+                if await UserFavorability.get_user_favorability(uid, active_bid, persona_name) is not None:
+                    matched_active_bot = active_bid
+                    break
+            if matched_active_bot:
+                if uid not in favor_bot or favor_bot[uid] not in active_bot_ids:
+                    favor_bot[uid] = matched_active_bot
+                filtered_uids.append(uid)
+        user_ids = filtered_uids
     binds: dict[str, dict[str, str]] = {}
     for uid in user_ids:
         bot_id = favor_bot[uid] if uid in favor_bot and favor_bot[uid] else _bot_for(lines, uid)
@@ -121,19 +168,28 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
         now=clock,
         allowed_groups=allowed,
         allow_private=allow_private,
+        allowed_private_users=allowed_private_users,
         preferences=user_prefs,
         dm_paused=dm_paused,
     )
-    groups = await _groups(lines, scope, targets, excluded_groups=active_groups)
+    group_stats = await AIAutonomyActivity.group_topic_stats_since(persona_name, clock - GROUP_LOOKBACK_SECONDS)
+    groups = await _groups(
+        lines,
+        config,
+        excluded_groups=active_groups,
+        now=clock,
+        group_topic_stats=group_stats,
+    )
     recent_tools = await _previous(persona_name, clock)
     bot_id, bot_self_id, ws_bot_id = _identity(lines, groups)
     proactive_records = await _recent_proactive_records(persona_name, clock)
+    from gsuid_core.pool import to_thread
     from gsuid_core.ai_core.journal.manager import read_journal_for_context
-    from gsuid_core.ai_core.agent_node.registry import list_nodes
+    from gsuid_core.ai_core.agent_node.registry import list_nodes, is_builtin_roster_node
 
-    journal_text, _ = read_journal_for_context(persona_name)
-    nodes = list_nodes()
-    roster = [f"{n.node_id}: {n.display_name}" for n in nodes[:15]]
+    journal_text, _ = await to_thread(read_journal_for_context)(persona_name)
+    nodes = [n for n in list_nodes() if is_builtin_roster_node(n)]
+    roster = [f"{n.node_id}: {n.display_name}" for n in nodes[:8]]
     return ObservationDigest(
         persona_name=persona_name,
         bot_id=bot_id,
@@ -146,7 +202,6 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
         arc_max_hops=traits.arc_persistence,
         care_targets=care,
         group_digests=groups,
-        available_plugins_summary=_plugin_names(),
         recently_used_tools=recent_tools,
         in_flight_tasks=in_flight,
         recent_proactive_records=proactive_records,
@@ -155,17 +210,12 @@ async def build_observation(persona_name: str, *, now: float | None = None) -> O
     )
 
 
-def _spoken_lines(scope: str, target_groups: list[str], now: float) -> list[SpokenLine]:
+def _spoken_lines(config: StringConfig, now: float) -> list[SpokenLine]:
     history = get_history_manager()
     found: list[SpokenLine] = []
     for event in history.list_sessions():
         group_id = event.group_id if event.user_type != "direct" else None
-        if group_id:
-            if not persona_should_inspect_session(scope, group_id=group_id, target_groups=target_groups):
-                continue
-        elif not scope_covers_session(scope, is_private=True) and scope != "specific":
-            continue
-        elif scope == "specific" and event.user_id not in target_groups:
+        if not persona_covers_session(config, group_id=group_id, user_id=event.user_id):
             continue
         for record in history.get_history(event):
             if record.role not in ("user", "assistant"):
@@ -206,10 +256,11 @@ def _spoken_lines(scope: str, target_groups: list[str], now: float) -> list[Spok
 
 async def _groups(
     lines: list[SpokenLine],
-    scope: str,
-    target_groups: list[str],
+    config: StringConfig,
     *,
     excluded_groups: set[str] | None = None,
+    now: float | None = None,
+    group_topic_stats: dict[str, tuple[float, int]] | None = None,
 ) -> list[GroupObservation]:
     latest: dict[str, SpokenLine] = {}
     latest_ai: dict[str, float] = {}
@@ -218,7 +269,7 @@ async def _groups(
             continue
         if excluded_groups and line.group_id in excluded_groups:
             continue
-        if not persona_should_inspect_session(scope, group_id=line.group_id, target_groups=target_groups):
+        if not persona_covers_session(config, group_id=line.group_id):
             continue
         if line.role == "assistant":
             prev_ai = latest_ai[line.group_id] if line.group_id in latest_ai else 0.0
@@ -228,14 +279,29 @@ async def _groups(
         current = latest[line.group_id] if line.group_id in latest else None
         if current is None or line.ts > current.ts:
             latest[line.group_id] = line
-    ordered = sorted(latest.values(), key=lambda line: line.ts, reverse=True)[:GROUP_CAP]
+    clock = time.time() if now is None else now
+    stats = group_topic_stats or {}
+
+    def _group_sort_key(line: SpokenLine) -> tuple[int, int, float]:
+        gid = line.group_id or ""
+        last_topic_ts, count_24h = stats[gid] if gid in stats else (0.0, 0)
+        in_cooldown = 1 if (last_topic_ts > 0.0 and (clock - last_topic_ts) < GROUP_TOPIC_COOLDOWN_SECONDS) else 0
+        return (in_cooldown, count_24h, -line.ts)
+
+    ordered = sorted(latest.values(), key=_group_sort_key)[:GROUP_CAP]
     found: list[GroupObservation] = []
     for line in ordered:
         if line.group_id is None:
             continue
-        group_lines = [item for item in sorted(lines, key=lambda item: item.ts) if item.group_id == line.group_id][-15:]
+        group_lines = [
+            item
+            for item in sorted(lines, key=lambda item: item.ts)
+            if item.group_id == line.group_id and not is_noise_group_line(item.text)
+        ][-GROUP_LINE_CAP:]
         recent = [
-            f"{'[你]' if item.role == 'assistant' else item.user_name}: {item.text[:160]}" for item in group_lines
+            f"{'[你]' if item.role == 'assistant' else item.user_name}: "
+            f"{' '.join(item.text.split())[:GROUP_LINE_CHARS]}"
+            for item in group_lines
         ]
         found.append(
             GroupObservation(
@@ -304,9 +370,14 @@ async def _recent_proactive_records(persona_name: str, now: float) -> list[str]:
             continue
         age = _age_label(row.created_at, now)
         target = row.target_user_id or row.target_session_key or "群聊"
-        summary = row.summary.strip()[:60]
+        trails = load_str_list(row.open_trails_json)
+        topic = trails[0].strip()[:24] if trails else ""
+        if topic:
+            found.append(f"{age}向 {target} 聊过话题「{topic}」")
+            continue
+        summary = row.summary.strip()[:28]
         if summary:
-            found.append(f"{age}向 {target} 发信：{summary}")
+            found.append(f"{age}向 {target} 聊过：{summary}")
     return found
 
 
@@ -335,14 +406,6 @@ def _mood(persona_name: str) -> float:
     return score
 
 
-def _plugin_names() -> list[str]:
-    from gsuid_core.sv import SL
-
-    names = [name for name in SL.plugins if isinstance(name, str) and name]
-    names.sort()
-    return names[:30]
-
-
 def _master_ids() -> list[str]:
     raw = core_config.get_config("masters")
     if not isinstance(raw, list):
@@ -356,10 +419,18 @@ def _master_ids() -> list[str]:
     return found
 
 
-def _allowed_groups(scope: str, target_groups: list[str]) -> set[str] | None:
-    if scope == "specific":
+def _allowed_groups(group_scope: str, target_groups: list[str]) -> set[str] | None:
+    if group_scope == "specific":
         return set(target_groups)
-    if scope in {"global", "global_group"}:
+    if group_scope == "all":
+        return None
+    return set()
+
+
+def _allowed_private_users(private_scope: str, target_users: list[str]) -> set[str] | None:
+    if private_scope == "specific":
+        return set(target_users)
+    if private_scope == "all":
         return None
     return set()
 
@@ -390,18 +461,91 @@ def _empty(persona_name: str) -> ObservationDigest:
         mood_score=0.0,
         care_targets=[],
         group_digests=[],
-        available_plugins_summary=[],
         recently_used_tools=[],
         in_flight_tasks=[],
         recent_proactive_records=[],
     )
 
 
-def _text(value: object) -> str:
-    return value if isinstance(value, str) else ""
+# ── 插件 Bind 表 UID 反射（原 binds.py）──
 
 
-def _str_list(value: object) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, str)]
+def _uid_fields(cls: type[Bind]) -> list[str]:
+    return [name for name in cls.model_fields if name == "uid" or name.endswith("_uid")]
+
+
+def iter_bind_tables() -> list[type[Bind]]:
+    """只保留真正建了表且含 UID 字段的子类。空子类与非绑定表不会被扫到。"""
+    found: list[type[Bind]] = []
+    seen: set[type[Bind]] = set()
+    stack: list[type[Bind]] = [Bind]
+    while stack:
+        cls = stack.pop()
+        if cls in seen:
+            continue
+        seen.add(cls)
+        stack.extend(cls.__subclasses__())
+        if "__table__" in cls.__dict__ and _uid_fields(cls):
+            found.append(cls)
+    return found
+
+
+async def collect_bound_uids(
+    user_id: str,
+    bot_id: str = "",
+    *,
+    classes: list[type[Bind]] | None = None,
+) -> dict[str, str]:
+    """一张插件表失败不影响其余表。没绑定时返回空字典。"""
+    chosen = classes if classes is not None else iter_bind_tables()
+    found: dict[str, str] = {}
+    for cls in chosen:
+        for key, uid in (await _uids_of(cls, user_id, bot_id)).items():
+            if uid:
+                found[key] = uid
+    return found
+
+
+async def _uids_of(cls: type[Bind], user_id: str, bot_id: str) -> dict[str, str]:
+    fields = _uid_fields(cls)
+    if not fields:
+        if "get_uid_by_game" not in cls.__dict__:
+            return {}
+        try:
+            uid = await cls.get_uid_by_game(user_id, bot_id)
+        except (SQLAlchemyError, ValueError) as exc:
+            logger.warning(t("log.ai.autonomy_bind_skip", plugin=cls.__name__, e=exc))
+            return {}
+        text = _first_uid(uid)
+        return {cls.__name__: text} if text else {}
+
+    try:
+        rows = await cls.select_data_list(user_id)
+    except (SQLAlchemyError, ValueError) as exc:
+        logger.warning(t("log.ai.autonomy_bind_skip", plugin=cls.__name__, e=exc))
+        return {}
+    if not rows:
+        return {}
+    ordered = sorted(rows, key=lambda item: 0 if item.bot_id == bot_id else 1) if bot_id else list(rows)
+    found: dict[str, str] = {}
+    for row in ordered:
+        dumped = row.model_dump()
+        for field_name in fields:
+            key = cls.__name__ if field_name == "uid" else f"{cls.__name__}.{field_name.removesuffix('_uid')}"
+            if key in found:
+                continue
+            raw = dumped[field_name] if field_name in dumped else None
+            uid = _first_uid(raw)
+            if uid:
+                found[key] = uid
+    return found
+
+
+def _first_uid(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    for part in raw.split("_"):
+        token = part.strip()
+        if token:
+            return token
+    return ""

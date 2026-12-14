@@ -10,12 +10,6 @@
 # L3 会话驻留：一个能力族被使用后，继续在随后多少轮里保持常驻（兜底紧邻的追问）。
 _STICKY_FAMILY_TURNS = 2
 
-# 渐进式工具暴露总开关：开启后挂 find_tools + RetrievableToolset，模型可按需拉长尾。
-ENABLE_PROGRESSIVE_TOOLS = True
-# 仅影响「连续无工具强制提醒 / 计数」豁免，**不再**用作向量预装/工具池硬门。
-# 分类器会误判闲聊，工具装配不能因 intent=闲聊 砍召回。
-_PROGRESSIVE_TOOLS_SKIP_INTENTS = ("闲聊",)
-
 # 工具自动装配白名单：列表内的 create_by 未显式传参时执行向量装配。
 _AGENTIC_CREATE_BY = ("SubAgent", "Chat", "Agent", "AutoPlanner", "ScheduledTask_Exec")
 
@@ -27,6 +21,7 @@ MAIN_TURN_CREATE_BY = frozenset(
         "TEST",
         "Heartbeat_Decision",
         "Heartbeat_Output",
+        "Autonomy_Output",
         "Reactive_Gate",
         "MemEntityExtraction",
         "MemPreferenceExtraction",
@@ -55,7 +50,6 @@ SHORT_RUN_CREATE_BY = frozenset(
         "ImageUnderstand",
         "ImageDescSummary",
         "MemeTagger",
-        "DecisionDistill",
         "CapabilityEvaluator",
         "EvalJudge",
         "CoreAIControlBTW",
@@ -63,10 +57,6 @@ SHORT_RUN_CREATE_BY = frozenset(
 )
 
 SHORT_RUN_MAX_ITERATIONS = 5
-
-# skills_toolset 挂载白名单：agentic + CapabilityAgent
-# （需 list_skills/run_skill_script）；名单外后台调用不挂，避免白送 token。
-_SKILLS_CREATE_BY = (*_AGENTIC_CREATE_BY, "CapabilityAgent")
 
 # 永久性 4xx 客户端错误（内容审核拦截 / 请求体过大 / 参数非法等）：重试必复现，应
 # fail-fast 不再重试。408（超时）/429（限流）虽是 4xx 但可重试，明确排除。
@@ -85,3 +75,12 @@ ERROR_QUOTA_EXHAUSTED = "模型套餐用量已达上限"
 # O-A 私聊队头阻塞防护：Chat 在 _run_lock / 全局闸上排队超过此秒数则丢弃。
 # 群/频道共享 session 不丢（后到说话人只是等锁）；框架回灌永不丢。
 STALE_CHAT_REQUEST_TTL = 8.0
+
+# 省略式跟进短句的最大字数默认阈值（interaction_scaffold 使用）。
+FOLLOWUP_MAXLEN_DEFAULT = 24
+
+# 历史渲染同人连发合并窗口（秒，history_format 与 thread_view 共用）。
+HISTORY_MERGE_WINDOW_S: float = 120.0
+
+# 思考内容蒸馏尾部截断字数上限（handle_ai 与 agent_run/settle 共用）。
+THINKING_TEXT_MAX: int = 2000

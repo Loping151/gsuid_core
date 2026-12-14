@@ -7,6 +7,7 @@ AI Session Logs APIs
 """
 
 import os
+import re
 import json
 import time
 import threading
@@ -17,6 +18,7 @@ from typing import (
     List,
     Tuple,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     TypedDict,
@@ -31,11 +33,26 @@ from fastapi.concurrency import run_in_threadpool
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
-from gsuid_core.ai_core.models import SessionLogEntry, LinkedAgentRecord, SessionLogFileData
+from gsuid_core.ai_core.models import (
+    SessionLogEntry,
+    LinkedAgentRecord,
+    SessionUsageStats,
+    SessionLogFileData,
+    SessionUsageModelUnit,
+)
 from gsuid_core.ai_core.resource import AI_SESSION_LOGS_PATH, AI_SUBAGENT_LOGS_PATH
+from gsuid_core.ai_core.agent_node import list_nodes
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth
+from gsuid_core.ai_core.session_logger import extract_session_usage
 from gsuid_core.ai_core.session_registry import get_ai_session_registry
+from gsuid_core.ai_core.configs.task_kinds import (
+    TASK_CAPABILITY_AGENT,
+    CAPABILITY_AGENT_TASK_PREFIX,
+    AITaskKind,
+    list_ai_task_kinds,
+    capability_agent_task_kind,
+)
 
 from ._api_tags import AI_SESSION_LOGS
 
@@ -86,6 +103,7 @@ class SessionLogSummary(TypedDict):
     session_uuid: Optional[str]
     persona_name: Optional[str]
     create_by: Optional[str]
+    task_kind: NotRequired[Optional[str]]
     is_subagent: bool
     # 逻辑会话链身份（同链多分段共享 chain_id）；旧格式文件缺失时以 session_uuid 兜底。
     chain_id: str
@@ -109,6 +127,9 @@ class SessionLogSummary(TypedDict):
     # 以下仅在「链卡片」（分组后的列表条目）上出现；中间态的单分段摘要不带，故 NotRequired。
     segment_count: NotRequired[int]
     segments: NotRequired[List[SegmentMeta]]
+    # token 用量聚合：单分段摘要为自身用量；链卡片仅当链内全部分段摘要都带 usage 时为
+    # 整链合计（新格式文件头预聚合 / 惰性整解析回填）；缺该键时前端走 /usage 接口补齐。
+    usage: NotRequired[SessionUsageStats]
 
 
 class SessionLogDetail(SessionLogSummary, total=False):
@@ -117,7 +138,177 @@ class SessionLogDetail(SessionLogSummary, total=False):
     entries: List[SessionLogEntry]
 
 
+class TaskKindCountOut(TypedDict):
+    count: int
+    active_count: int
+    subagent_count: int
+
+
+class PersonaCountOut(TypedDict):
+    persona_name: str
+    count: int
+    active_count: int
+
+
+class CategoryEntryOut(TypedDict):
+    create_by: str
+    label: str
+    description: str
+    group: str
+    count: int
+    active_count: int
+    subagent_count: int
+
+
+class CategoriesDataOut(TypedDict):
+    categories: List[CategoryEntryOut]
+    groups: Dict[str, int]
+    total: int
+    task_kinds: Dict[str, TaskKindCountOut]
+    unmapped: List[CategoryEntryOut]
+    personas: List[PersonaCountOut]
+
+
+class _TaskKindContext(NamedTuple):
+    """当前任务类型与能力代理注册表的只读快照及缓存签名。"""
+
+    stats_key_map: Dict[str, str]
+    kind_by_id: Dict[str, AITaskKind]
+    known_node_ids: Tuple[str, ...]
+    signature: Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...]]
+
+
+# 剥离 capagent_<node_id>_<suffix> 尾部运行后缀（仅未命中已注册节点时兜底历史日志）
+_CAPAGENT_SUFFIX_RE = re.compile(r"_(?:adhoc|kanban(?:_[0-9a-f]+(?:_[0-9a-f]+)?)?|transient_[^_]+|present_[^_]+)$")
+
+
+def _snapshot_task_kind_ctx() -> _TaskKindContext:
+    """一次性构建 stats_key 映射、能力代理节点列表及注册表签名（微秒级纯内存操作）。"""
+    key_to_kind: Dict[str, str] = {}
+    kind_by_id: Dict[str, AITaskKind] = {}
+    for kind in list_ai_task_kinds():
+        kind_by_id[kind.id] = kind
+        for sk in kind.stats_keys:
+            low = sk.strip().lower()
+            if low and low not in key_to_kind:
+                key_to_kind[low] = kind.id
+        id_low = kind.id.lower()
+        if id_low not in key_to_kind:
+            key_to_kind[id_low] = kind.id
+    known_ids = tuple(
+        sorted({n.node_id for n in list_nodes(include_persona=False) if n.node_id}, key=len, reverse=True)
+    )
+    sig = (tuple(sorted(key_to_kind.items())), known_ids)
+    return _TaskKindContext(key_to_kind, kind_by_id, known_ids, sig)
+
+
+def _extract_capagent_node_id(session_id: str, known_node_ids: Sequence[str]) -> str:
+    """从 capagent_<node_id>_<suffix> 提取 node_id；优先最长前缀匹配已注册节点。"""
+    if not session_id.startswith("capagent_"):
+        return ""
+    rest = session_id[len("capagent_") :]
+    for nid in known_node_ids:
+        if rest == nid or rest.startswith(f"{nid}_"):
+            return nid
+    return _CAPAGENT_SUFFIX_RE.sub("", rest).strip()
+
+
+def _infer_task_kind(
+    create_by: Optional[str],
+    session_id: str,
+    tk_ctx: Optional[_TaskKindContext] = None,
+) -> Optional[str]:
+    """根据 create_by 与 session_id 推断 task_kind（用于旧日志或未显式写入 task_kind 的会话）。"""
+    ctx = tk_ctx if tk_ctx is not None else _snapshot_task_kind_ctx()
+    if session_id.startswith("capagent_"):
+        node_id = _extract_capagent_node_id(session_id, ctx.known_node_ids)
+        return capability_agent_task_kind(node_id) if node_id else TASK_CAPABILITY_AGENT
+    if create_by == "CapabilityAgent":
+        return TASK_CAPABILITY_AGENT
+    if not create_by:
+        return None
+    cb_low = create_by.strip().lower()
+    if not cb_low:
+        return None
+    return ctx.stats_key_map[cb_low] if cb_low in ctx.stats_key_map else None
+
+
+def _matches_task_kind_filter(item_tk: Optional[str], wanted: str) -> bool:
+    """判断单条日志是否命中 task_kind 筛选；父项 capability_agent 涵盖全部子代理。"""
+    if not item_tk:
+        return False
+    if wanted == TASK_CAPABILITY_AGENT:
+        return item_tk == TASK_CAPABILITY_AGENT or item_tk.startswith(CAPABILITY_AGENT_TASK_PREFIX)
+    return item_tk == wanted
+
+
+def _detail_task_kind(resp: Mapping[str, object]) -> Optional[str]:
+    """解析详情字典的 task_kind，旧文件缺省时按 create_by/session_id 补齐。"""
+    existing = resp["task_kind"] if "task_kind" in resp else None
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()
+    cb = resp["create_by"] if "create_by" in resp and isinstance(resp["create_by"], str) else None
+    sid = resp["session_id"] if "session_id" in resp and isinstance(resp["session_id"], str) else ""
+    return _infer_task_kind(cb, sid)
+
+
 # --- 辅助函数 ---
+
+
+def _extract_call_tool_inner_name(raw_args: object) -> str:
+    """从 call_tool 的 args 载荷提取真实内层工具名，供前端展示 call_tool(原函数)。"""
+    if isinstance(raw_args, dict):
+        tn = raw_args["tool_name"] if "tool_name" in raw_args else ""
+        return tn.strip() if isinstance(tn, str) else ""
+    if isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(parsed, dict) and "tool_name" in parsed and isinstance(parsed["tool_name"], str):
+            return parsed["tool_name"].strip()
+    return ""
+
+
+def _format_entries_for_display(entries: List[SessionLogEntry]) -> List[SessionLogEntry]:
+    """API 展示层把 call_tool / 对应回执标注为 call_tool(原函数)，不改磁盘原始日志。"""
+    inner_by_cid: Dict[str, str] = {}
+    out: List[SessionLogEntry] = []
+    for entry in entries:
+        etype = entry["type"] if "type" in entry else ""
+        if etype not in ("tool_call", "tool_return"):
+            out.append(entry)
+            continue
+        data = entry["data"] if "data" in entry else {}
+        if not isinstance(data, dict):
+            out.append(entry)
+            continue
+        tname = data["tool_name"] if "tool_name" in data else ""
+        if tname != "call_tool":
+            out.append(entry)
+            continue
+        cid = str(data["tool_call_id"]) if "tool_call_id" in data and data["tool_call_id"] else ""
+        inner = ""
+        if etype == "tool_call":
+            inner = _extract_call_tool_inner_name(data["args"] if "args" in data else "")
+            if cid and inner:
+                inner_by_cid[cid] = inner
+        elif cid and cid in inner_by_cid:
+            inner = inner_by_cid[cid]
+        if not inner:
+            out.append(entry)
+            continue
+        new_data = dict(data)
+        new_data["tool_name"] = f"call_tool({inner})"
+        new_data["inner_tool_name"] = inner
+        out.append(
+            {
+                "type": entry["type"],
+                "timestamp": entry["timestamp"],
+                "data": new_data,
+            }
+        )
+    return out
 
 
 def _build_summary_from_memory(
@@ -156,6 +347,7 @@ def _build_summary_from_memory(
         "session_uuid": logger_obj.session_uuid,
         "persona_name": logger_obj.persona_name,
         "create_by": logger_obj.create_by,
+        "task_kind": logger_obj.task_kind,
         "is_subagent": logger_obj.is_subagent,
         "chain_id": logger_obj.chain_id or logger_obj.session_uuid,
         "segment_index": logger_obj.segment_index,
@@ -174,6 +366,7 @@ def _build_summary_from_memory(
         "file_name": file_name,
         "linked_agents": _enrich_linked_agents_list(linked_agents, index),
         "linked_agent_count": len(linked_agents),
+        "usage": extract_session_usage(entries),
     }
 
 
@@ -371,16 +564,19 @@ def _parse_log_file_base(path: Path, st: Optional[os.stat_result] = None) -> Opt
     if cached is not None and cached[0] == sig:
         return cached[1]
 
-    # 1. 优先头部快速读取（新格式）：命中即拿到 type_counts / linked_agents，无需读 entries
+    # 1. 优先头部快速读取（新格式）：命中即拿到 type_counts / usage / linked_agents，无需读 entries
     header = _read_log_header(path)
     data: Dict[str, Any]
     type_counts: Dict[str, int]
+    usage: Optional[SessionUsageStats]
     if header is not None and "type_counts" in header and "session_id" in header and "created_at" in header:
         data = header
         tc = header.get("type_counts")
         type_counts = tc if isinstance(tc, dict) else {}
+        # 头部 usage 缺省（中间版本文件）→ 摘要不带该键，由 /usage 接口惰性整解析补齐
+        usage = header.get("usage") if isinstance(header.get("usage"), dict) else None
     else:
-        # 2. 回退完整解析（旧格式 / 头部不可用）：遍历 entries 现算 type_counts
+        # 2. 回退完整解析（旧格式 / 头部不可用）：遍历 entries 现算 type_counts 与 usage
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -389,24 +585,54 @@ def _parse_log_file_base(path: Path, st: Optional[os.stat_result] = None) -> Opt
         # 磁盘文件可能由历史版本写入、字段不全；按 _build_data 契约类型化读取，缺字段取默认
         if not isinstance(data, dict) or "session_id" not in data or "created_at" not in data:
             return None
+        raw_entries: List[SessionLogEntry] = data.get("entries", [])
         type_counts = {}
-        for entry in data.get("entries", []):
+        for entry in raw_entries:
             etype: str = entry.get("type", "unknown")
             type_counts[etype] = type_counts.get(etype, 0) + 1
+        usage = extract_session_usage(raw_entries)
 
+    summary = _base_summary_from_data(path, data, type_counts, usage)
+    with _CACHE_LOCK:
+        _BASE_SUMMARY_CACHE[key] = (sig, summary)
+        _cache_dirty = True
+    return summary
+
+
+def _base_summary_from_data(
+    path: Path,
+    data: Mapping[str, Any],
+    type_counts: Dict[str, int],
+    usage: Optional[SessionUsageStats],
+) -> SessionLogSummary:
+    """从已解析的日志文件数据（头部或全文）构建基础摘要；``usage`` 缺省时该键不出现。"""
     created_at: float = data.get("created_at", 0)
     ended_at: Optional[float] = data.get("ended_at")
-    updated_at: float = data.get("updated_at", 0)
+    raw_updated = data.get("updated_at")
+    # 旧格式/异常日志缺少 updated_at 时回退 created_at，避免排序沉底
+    updated_at: float = (
+        float(raw_updated)
+        if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool) and raw_updated > 0
+        else created_at
+    )
 
     duration: Optional[float] = (ended_at - created_at) if (ended_at and created_at) else None
     linked_agents: List[LinkedAgentRecord] = data.get("linked_agents", [])
 
     session_uuid_val: Optional[str] = data.get("session_uuid")
+    session_id_val: str = data.get("session_id", "")
+    create_by_val: Optional[str] = data.get("create_by")
+    # sidecar 缓存仅存文件原生 task_kind，避免固化推断结果；推断留在链聚合层随注册表生效
+    raw_task_kind = data["task_kind"] if "task_kind" in data else None
+    task_kind_val: Optional[str] = (
+        raw_task_kind.strip() if isinstance(raw_task_kind, str) and raw_task_kind.strip() else None
+    )
     summary: SessionLogSummary = {
-        "session_id": data.get("session_id", ""),
+        "session_id": session_id_val,
         "session_uuid": session_uuid_val,
         "persona_name": data.get("persona_name"),
-        "create_by": data.get("create_by"),
+        "create_by": create_by_val,
+        "task_kind": task_kind_val,
         "is_subagent": data.get("is_subagent", False),
         # 旧格式文件缺 chain_id → 以 session_uuid 兜底为独立一条链（见 session_logger 模块 docstring）
         "chain_id": data.get("chain_id") or session_uuid_val or "",
@@ -427,9 +653,8 @@ def _parse_log_file_base(path: Path, st: Optional[os.stat_result] = None) -> Opt
         "linked_agents": linked_agents,
         "linked_agent_count": len(linked_agents),
     }
-    with _CACHE_LOCK:
-        _BASE_SUMMARY_CACHE[key] = (sig, summary)
-        _cache_dirty = True
+    if usage is not None:
+        summary["usage"] = usage
     return summary
 
 
@@ -685,6 +910,9 @@ def _find_log_by_file_stem(file_stem: str) -> Optional[Dict[str, Any]]:
                 continue
             # 在原始文件结构上补充响应字段（source / is_active / 已 enrich 的 linked_agents）
             resp: Dict[str, Any] = dict(file_data)
+            resp["task_kind"] = _detail_task_kind(resp)
+            if "entries" in resp and isinstance(resp["entries"], list):
+                resp["entries"] = _format_entries_for_display(resp["entries"])
             resp["source"] = "disk"
             # 修正 is_active：磁盘 ended_at 为 null 时需检查内存 registry
             disk_ended: Optional[float] = file_data.get("ended_at")
@@ -721,7 +949,59 @@ def _seg_meta(s: SessionLogSummary) -> SegmentMeta:
     }
 
 
-def _aggregate_chain(chain_id: str, segs: List[SessionLogSummary]) -> SessionLogSummary:
+def _merge_usage_stats(usages: Sequence[SessionUsageStats]) -> SessionUsageStats:
+    """把多个分段的用量聚合为整链用量（models 按模型名归并）。"""
+    merged: SessionUsageStats = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "runs": 0,
+        "models": [],
+    }
+    models: Dict[str, SessionUsageModelUnit] = {}
+    for u in usages:
+        merged["input_tokens"] += u["input_tokens"]
+        merged["output_tokens"] += u["output_tokens"]
+        merged["cache_read_tokens"] += u["cache_read_tokens"]
+        merged["cache_write_tokens"] += u["cache_write_tokens"]
+        merged["runs"] += u["runs"]
+        for m in u["models"]:
+            slot = models.get(m["model"])
+            if slot is None:
+                slot = SessionUsageModelUnit(
+                    model=m["model"],
+                    input_tokens=m["input_tokens"],
+                    output_tokens=m["output_tokens"],
+                    cache_read_tokens=m["cache_read_tokens"],
+                    cache_write_tokens=m["cache_write_tokens"],
+                )
+                models[m["model"]] = slot
+            else:
+                slot["input_tokens"] += m["input_tokens"]
+                slot["output_tokens"] += m["output_tokens"]
+                slot["cache_read_tokens"] += m["cache_read_tokens"]
+                slot["cache_write_tokens"] += m["cache_write_tokens"]
+    merged["models"] = list(models.values())
+    return merged
+
+
+def _resolve_chain_task_kind(segs: Sequence[SessionLogSummary], tk_ctx: _TaskKindContext) -> Optional[str]:
+    """倒序取链内最近一段的原生 task_kind，均缺失时按最新段 create_by/session_id 推断。"""
+    for seg in reversed(segs):
+        if "task_kind" in seg:
+            raw = seg["task_kind"]
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    latest = segs[-1]
+    return _infer_task_kind(latest["create_by"], latest["session_id"], tk_ctx)
+
+
+def _aggregate_chain(
+    chain_id: str,
+    segs: List[SessionLogSummary],
+    tk_ctx: Optional[_TaskKindContext] = None,
+) -> SessionLogSummary:
     """把同一 chain_id 的多个分段摘要聚合成一张「逻辑会话链卡片」。
 
     ``segs`` 已按 (segment_index, created_at) 升序。聚合口径：
@@ -735,7 +1015,7 @@ def _aggregate_chain(chain_id: str, segs: List[SessionLogSummary]) -> SessionLog
     latest = segs[-1]
 
     created_at = min(s["created_at"] for s in segs)
-    updated_at = max(s["updated_at"] for s in segs)
+    updated_at = max((s["updated_at"] or s["created_at"]) for s in segs)
     is_active = latest["is_active"]
     ended_at: Optional[float] = None if is_active else latest["ended_at"]
 
@@ -762,11 +1042,22 @@ def _aggregate_chain(chain_id: str, segs: List[SessionLogSummary]) -> SessionLog
     elif created_at:
         duration = time.time() - created_at
 
-    return {
+    # 全部分段摘要都带 usage 时归并为整链用量；缺任一段则不出该键，由 /usage 接口补齐
+    usages: List[SessionUsageStats] = []
+    for s in segs:
+        su = s.get("usage")
+        if su is None:
+            usages = []
+            break
+        usages.append(su)
+
+    ctx = tk_ctx if tk_ctx is not None else _snapshot_task_kind_ctx()
+    card: SessionLogSummary = {
         "session_id": latest["session_id"],
         "session_uuid": latest["session_uuid"],
         "persona_name": latest["persona_name"],
         "create_by": latest["create_by"],
+        "task_kind": _resolve_chain_task_kind(segs, ctx),
         "is_subagent": latest["is_subagent"],
         "chain_id": chain_id,
         "segment_index": latest["segment_index"],
@@ -787,10 +1078,17 @@ def _aggregate_chain(chain_id: str, segs: List[SessionLogSummary]) -> SessionLog
         "segment_count": len(segs),
         "segments": [_seg_meta(s) for s in segs],
     }
+    if usages:
+        card["usage"] = _merge_usage_stats(usages)
+    return card
 
 
-def _group_segments_into_chains(segments: List[SessionLogSummary]) -> List[SessionLogSummary]:
+def _group_segments_into_chains(
+    segments: List[SessionLogSummary],
+    tk_ctx: Optional[_TaskKindContext] = None,
+) -> List[SessionLogSummary]:
     """把一组「单分段」摘要按 chain_id 分组、聚合成链卡片列表。"""
+    ctx = tk_ctx if tk_ctx is not None else _snapshot_task_kind_ctx()
     by_chain: Dict[str, List[SessionLogSummary]] = {}
     for s in segments:
         cid = s.get("chain_id") or s.get("session_uuid") or s.get("file_name") or ""
@@ -798,7 +1096,7 @@ def _group_segments_into_chains(segments: List[SessionLogSummary]) -> List[Sessi
     cards: List[SessionLogSummary] = []
     for cid, segs in by_chain.items():
         segs.sort(key=lambda x: (x["segment_index"], x["created_at"]))
-        cards.append(_aggregate_chain(cid, segs))
+        cards.append(_aggregate_chain(cid, segs, ctx))
     return cards
 
 
@@ -822,6 +1120,7 @@ def _memory_signature(sessions: Dict[str, "GsCoreAIAgent"]) -> Tuple[Tuple[str, 
 def _build_unified_list(
     disk_entries: Optional[List[Tuple[Path, os.stat_result]]] = None,
     sessions: Optional[Dict[str, "GsCoreAIAgent"]] = None,
+    tk_ctx: Optional[_TaskKindContext] = None,
 ) -> List[SessionLogSummary]:
     """
     构建统一的**逻辑会话链**列表：合并内存活跃会话 + 磁盘持久化分段，按 chain_id 归并。
@@ -882,50 +1181,82 @@ def _build_unified_list(
     for key, summary in memory_segs.items():
         seg_by_uuid[key] = summary
 
-    # 4. 按 chain_id 归并为链卡片，按 created_at 倒序
-    chains = _group_segments_into_chains(list(seg_by_uuid.values()))
-    return sorted(chains, key=lambda x: x["created_at"], reverse=True)
+    # 4. 按 chain_id 归并为链卡片，按最近更新时间倒序（缺失时回退创建时间）
+    chains = _group_segments_into_chains(list(seg_by_uuid.values()), tk_ctx)
+    return sorted(
+        chains,
+        key=lambda x: (x["updated_at"] or x["created_at"], x["created_at"]),
+        reverse=True,
+    )
 
 
 class _UnifiedCache(NamedTuple):
     disk_sig: Tuple[Tuple[str, int, int], ...]
     mem_sig: Tuple[Tuple[str, int, float], ...]
+    reg_sig: Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...]]
     chains: List[SessionLogSummary]
 
 
-# 目录和活跃会话都没变就复用上次的链列表，不再逐个打开日志。
+class _CategoriesCache(NamedTuple):
+    disk_sig: Tuple[Tuple[str, int, int], ...]
+    mem_sig: Tuple[Tuple[str, int, float], ...]
+    reg_sig: Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...]]
+    data: CategoriesDataOut
+
+
+# 目录、活跃会话与任务注册表都没变就复用上次的链列表与分类统计，不再逐个打开日志或重扫。
 _unified_cache: Optional[_UnifiedCache] = None
-# 仅用于"同一时刻多线程并发构建"的去重，避免三个接口各跑一遍全量构建。
 _UNIFIED_BUILD_LOCK = threading.Lock()
+_categories_cache: Optional[_CategoriesCache] = None
+_CATEGORIES_BUILD_LOCK = threading.Lock()
 
 
-def _build_unified_list_cached() -> List[SessionLogSummary]:
-    """供 list / overview / categories 共用的统一列表。
-
-    先比目录签名和活跃会话签名。都没变就返回上次的链卡片，不再逐个打开日志。
-    未命中时加锁构建，并发请求复用刚建好的结果。返回结果只读共享。
-    """
+def _get_unified_snapshot() -> Tuple[
+    Tuple[Tuple[str, int, int], ...],
+    Tuple[Tuple[str, int, float], ...],
+    _TaskKindContext,
+    List[SessionLogSummary],
+]:
+    """返回 (disk_sig, mem_sig, tk_ctx, chains)，供 list / overview / categories 复用同一次目录扫描。"""
     global _unified_cache
     disk_entries = _iter_log_files_with_stat()
     disk_sig = _file_signature(disk_entries)
     sessions = get_ai_session_registry().get_all_ai_sessions()
     mem_sig = _memory_signature(sessions)
+    tk_ctx = _snapshot_task_kind_ctx()
     cache = _unified_cache
-    if cache is not None and cache.disk_sig == disk_sig and cache.mem_sig == mem_sig:
-        return cache.chains
+    if (
+        cache is not None
+        and cache.disk_sig == disk_sig
+        and cache.mem_sig == mem_sig
+        and cache.reg_sig == tk_ctx.signature
+    ):
+        return disk_sig, mem_sig, tk_ctx, cache.chains
     with _UNIFIED_BUILD_LOCK:
         cache = _unified_cache
-        if cache is not None and cache.disk_sig == disk_sig and cache.mem_sig == mem_sig:
-            return cache.chains
-        results = _build_unified_list(disk_entries, sessions)
-        _unified_cache = _UnifiedCache(disk_sig, mem_sig, results)
-        return results
+        if (
+            cache is not None
+            and cache.disk_sig == disk_sig
+            and cache.mem_sig == mem_sig
+            and cache.reg_sig == tk_ctx.signature
+        ):
+            return disk_sig, mem_sig, tk_ctx, cache.chains
+        results = _build_unified_list(disk_entries, sessions, tk_ctx)
+        _unified_cache = _UnifiedCache(disk_sig, mem_sig, tk_ctx.signature, results)
+        return disk_sig, mem_sig, tk_ctx, results
+
+
+def _build_unified_list_cached() -> List[SessionLogSummary]:
+    """供 list / overview / usage 共用的统一列表，返回结果只读共享。"""
+    return _get_unified_snapshot()[3]
 
 
 def _apply_filters(
     items: List[SessionLogSummary],
     session_id: Optional[str] = None,
     create_by: Optional[str] = None,
+    task_kind: Optional[str] = None,
+    unmapped_only: bool = False,
     persona_name: Optional[str] = None,
     is_active: Optional[bool] = None,
     date_from: Optional[str] = None,
@@ -934,28 +1265,55 @@ def _apply_filters(
 ) -> List[SessionLogSummary]:
     """对统一列表应用筛选条件
 
-    ``session_id`` 为精确匹配（供程序化调用）；``search`` 为大小写不敏感的模糊搜索，
-    跨 session_id / file_name / persona_name 做子串匹配（前端搜索框用它，能搜到诸如
-    ``capagent_..._developer_...`` 这类以文件名体现的“标题”）。
+    ``session_id`` 为精确匹配；``task_kind`` 支持按任务类型筛选（``capability_agent`` 涵盖全部子代理）；
+    ``unmapped_only`` 仅保留未归入任何 ``task_kind`` 的记录；``search`` 跨可读字段子串匹配。
     """
     results: List[SessionLogSummary] = []
 
     search_lc: Optional[str] = search.strip().lower() if search and search.strip() else None
+    wanted_tk: Optional[str] = task_kind.strip() if task_kind and task_kind.strip() else None
+    wanted_persona: Optional[str] = persona_name.strip() if persona_name and persona_name.strip() else None
+    # 链卡片已由 _aggregate_chain 预解 task_kind；仅外部直接传入缺键摘要时按需建上下文兜底
+    fallback_ctx: Optional[_TaskKindContext] = None
 
     for item in items:
         if session_id and item["session_id"] != session_id:
             continue
-        if create_by and item["create_by"] != create_by:
+        if create_by:
+            if create_by == "Unknown":
+                if item["create_by"] and item["create_by"] != "Unknown":
+                    continue
+            elif item["create_by"] != create_by:
+                continue
+        item_tk: Optional[str] = None
+        if wanted_tk or unmapped_only or search_lc:
+            if "task_kind" in item:
+                raw_tk = item["task_kind"]
+                item_tk = raw_tk if isinstance(raw_tk, str) and raw_tk else None
+            else:
+                if fallback_ctx is None:
+                    fallback_ctx = _snapshot_task_kind_ctx()
+                item_tk = _infer_task_kind(item["create_by"], item["session_id"], fallback_ctx)
+        if unmapped_only and item_tk is not None:
             continue
-        if persona_name and item["persona_name"] != persona_name:
+        if wanted_tk and not _matches_task_kind_filter(item_tk, wanted_tk):
+            continue
+        if wanted_persona and (item["persona_name"] or "").strip() != wanted_persona:
             continue
         if is_active is not None and item["is_active"] != is_active:
             continue
 
         if search_lc:
-            # 跨可读字段子串匹配：session_id / file_name（子 Agent 日志的标题来源）/
-            # persona_name。用 \n 拼接，避免含空格的关键词跨字段边界误命中。
-            haystack = "\n".join((item["session_id"], item["file_name"] or "", item["persona_name"] or "")).lower()
+            # 跨可读字段子串匹配：用 \n 拼接，避免含空格关键词跨字段边界误命中
+            haystack = "\n".join(
+                (
+                    item["session_id"],
+                    item["file_name"] or "",
+                    item["persona_name"] or "",
+                    item["create_by"] or "",
+                    item_tk or "",
+                )
+            ).lower()
             if search_lc not in haystack:
                 continue
 
@@ -1022,6 +1380,7 @@ def _find_log_by_session_id_and_uuid(
                 "session_uuid": mem_uuid,
                 "persona_name": logger_obj.persona_name,
                 "create_by": logger_obj.create_by,
+                "task_kind": logger_obj.task_kind or _infer_task_kind(logger_obj.create_by, session_id),
                 "is_subagent": logger_obj.is_subagent,
                 "chain_id": logger_obj.chain_id or mem_uuid,
                 "segment_index": logger_obj.segment_index,
@@ -1031,7 +1390,7 @@ def _find_log_by_session_id_and_uuid(
                 "ended_at": mem_ended_at,
                 "is_active": mem_ended_at is None,
                 "entry_count": len(logger_obj.entries),
-                "entries": mem_entries,
+                "entries": _format_entries_for_display(mem_entries),
                 "linked_agents": _enrich_linked_agents_list(mem_linked),
                 "linked_agent_count": len(mem_linked),
                 "source": "memory" if logger_obj.has_unpersisted_data else "disk",
@@ -1049,6 +1408,9 @@ def _find_log_by_session_id_and_uuid(
 
     # 在原始文件结构上补充响应字段（source / is_active / 已 enrich 的 linked_agents）
     resp: Dict[str, Any] = dict(best_file)
+    resp["task_kind"] = _detail_task_kind(resp)
+    if "entries" in resp and isinstance(resp["entries"], list):
+        resp["entries"] = _format_entries_for_display(resp["entries"])
     resp["source"] = "disk"
     # 修正 is_active：磁盘 ended_at 为 null 时需检查内存 registry
     disk_ended: Optional[float] = best_file.get("ended_at")
@@ -1082,6 +1444,7 @@ _CREATE_BY_CATALOG: Dict[str, Tuple[str, str, str]] = {
     "Heartbeat_Decision": ("心跳决策", "心跳机制判断是否主动发言", "heartbeat"),
     "Heartbeat_Output": ("心跳输出", "心跳机制生成主动发言内容", "heartbeat"),
     "Autonomy": ("自主行动", "人格在作息内自己查一点东西或关心某人", "proactive"),
+    "Autonomy_Output": ("自主发言", "自主行动生成人格化主动发言内容", "proactive"),
     "Reactive_Gate": ("续聊沉默门", "判断是否继续搭话还是保持沉默的软闸门", "heartbeat"),
     "MemeTagger": ("表情包打标", "为表情包生成描述与标签", "meme"),
     "MemCategorization": ("记忆分类", "对记忆进行分层图谱分类", "memory"),
@@ -1100,12 +1463,14 @@ _CREATE_BY_PREFIX_CATALOG: Dict[str, Tuple[str, str, str]] = {
 }
 
 
-def _categorize_create_by(create_by: Optional[str]) -> Dict[str, str]:
+def _categorize_create_by(
+    create_by: Optional[str],
+    tk_ctx: Optional[_TaskKindContext] = None,
+) -> Dict[str, str]:
     """把原始 create_by 归一化为带展示名/说明/分组的分类元数据。"""
     cb = create_by or "Unknown"
-    meta = _CREATE_BY_CATALOG.get(cb)
-    if meta is not None:
-        label, desc, group = meta
+    if cb in _CREATE_BY_CATALOG:
+        label, desc, group = _CREATE_BY_CATALOG[cb]
         return {"create_by": cb, "label": label, "description": desc, "group": group}
 
     for prefix, (label, desc, group) in _CREATE_BY_PREFIX_CATALOG.items():
@@ -1114,10 +1479,50 @@ def _categorize_create_by(create_by: Optional[str]) -> Dict[str, str]:
             display = f"{label}({suffix})" if suffix else label
             return {"create_by": cb, "label": display, "description": desc, "group": group}
 
+    # 未在静态字典收录时，回查 task_kinds 注册表（同步覆盖新增核心/插件来源）
+    ctx = tk_ctx if tk_ctx is not None else _snapshot_task_kind_ctx()
+    cb_low = cb.strip().lower()
+    if cb_low in ctx.stats_key_map:
+        tk_id = ctx.stats_key_map[cb_low]
+        if tk_id in ctx.kind_by_id:
+            kind = ctx.kind_by_id[tk_id]
+            return {"create_by": cb, "label": kind.title, "description": kind.desc, "group": kind.group}
+
     return {"create_by": cb, "label": cb, "description": "未归类的会话来源", "group": "other"}
 
 
 # --- 1. 统一日志列表 API（合并内存 + 磁盘，去重） ---
+
+
+def _list_session_logs_sync(
+    *,
+    session_id: Optional[str],
+    search: Optional[str],
+    create_by: Optional[str],
+    task_kind: Optional[str],
+    unmapped_only: bool,
+    persona_name: Optional[str],
+    is_active: Optional[bool],
+    date_from: Optional[str],
+    date_to: Optional[str],
+    limit: int,
+    offset: int,
+) -> Tuple[List[SessionLogSummary], int]:
+    """列表扫描与过滤整段在线程池执行，避免大列表遍历阻塞事件循环。"""
+    unified = _build_unified_list_cached()
+    filtered = _apply_filters(
+        unified,
+        session_id=session_id,
+        search=search,
+        create_by=create_by,
+        task_kind=task_kind,
+        unmapped_only=unmapped_only,
+        persona_name=persona_name,
+        is_active=is_active,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    return filtered[offset : offset + limit], len(filtered)
 
 
 @app.get("/api/ai/session_logs", summary="列出会话日志", tags=AI_SESSION_LOGS)
@@ -1125,6 +1530,8 @@ async def list_session_logs(
     session_id: Optional[str] = None,
     search: Optional[str] = None,
     create_by: Optional[str] = None,
+    task_kind: Optional[str] = None,
+    unmapped_only: bool = False,
     persona_name: Optional[str] = None,
     is_active: Optional[bool] = None,
     date_from: Optional[str] = None,
@@ -1138,12 +1545,14 @@ async def list_session_logs(
 
     返回综合列表，每个条目包含 source 字段标识来源（"memory" 或 "disk"），
     is_active 字段标识是否仍在运行。同一 session_uuid 在内存和磁盘中都存在时，
-    优先使用内存版本（数据更新）。结果按创建时间倒序排列。
+    优先使用内存版本（数据更新）。结果按最近更新时间（updated_at）倒序排列。
 
     Args:
         session_id: 按 session_id 精确筛选
-        search: 模糊搜索关键词（大小写不敏感，跨 session_id/file_name/persona_name 子串匹配）
+        search: 模糊搜索关键词（大小写不敏感，跨 session_id/file_name/persona_name/create_by/task_kind 子串匹配）
         create_by: 按创建来源筛选
+        task_kind: 按任务类型筛选（capability_agent 匹配全部能力代理；capability_agent:<node_id> 匹配单代理）
+        unmapped_only: 仅返回未归入任何 task_kind 的记录（配合 create_by 与 categories.unmapped 口径一致）
         persona_name: 按 Persona 名称筛选
         is_active: 按是否活跃筛选 (true=仅活跃, false=仅已结束)
         date_from: 起始日期 YYYY-MM-DD
@@ -1156,21 +1565,20 @@ async def list_session_logs(
         data: 日志列表及分页信息
     """
     try:
-        # 磁盘扫描放线程池。目录未变时复用上次链列表，三个接口共用这一份。
-        unified = await run_in_threadpool(_build_unified_list_cached)
-        filtered = _apply_filters(
-            unified,
+        paginated, total = await run_in_threadpool(
+            _list_session_logs_sync,
             session_id=session_id,
             search=search,
             create_by=create_by,
+            task_kind=task_kind,
+            unmapped_only=unmapped_only,
             persona_name=persona_name,
             is_active=is_active,
             date_from=date_from,
             date_to=date_to,
+            limit=limit,
+            offset=offset,
         )
-
-        total: int = len(filtered)
-        paginated = filtered[offset : offset + limit]
 
         return {
             "status": 0,
@@ -1379,6 +1787,9 @@ def _get_session_log_by_file_sync(file_name: str) -> Dict[str, Any]:
 
     # 在原始文件结构上 enrich linked_agents（type_counts / entry_count / is_active）
     resp: Dict[str, Any] = dict(file_data)
+    resp["task_kind"] = _detail_task_kind(resp)
+    if "entries" in resp and isinstance(resp["entries"], list):
+        resp["entries"] = _format_entries_for_display(resp["entries"])
     file_linked = file_data.get("linked_agents", [])
     if file_linked:
         resp["linked_agents"] = _enrich_linked_agents_list(file_linked)
@@ -1563,7 +1974,232 @@ async def get_session_logs_overview(
         }
 
 
+# --- 5.5 会话链 Token 用量 API ---
+
+
+def _usage_for_disk_file(path: Path) -> Optional[SessionUsageStats]:
+    """取单个磁盘日志文件的 token 用量聚合。
+
+    先走 ``_parse_log_file_base`` 的摘要路径（头部快速读取会把新格式文件的预聚合
+    ``usage`` 带进摘要缓存，旧格式整解析时也会顺带算好）。摘要缺 ``usage`` 的仅有
+    中间版本文件（有 type_counts 无 usage）——对它整文件解析一次，把带 usage 的
+    摘要原子换入缓存，之后访问零解析开销。
+    """
+    base = _parse_log_file_base(path)
+    u = base.get("usage") if base is not None else None
+    if u is not None:
+        return u
+
+    data = _load_log_detail(path)
+    if data is None:
+        return None
+    usage = extract_session_usage(data.get("entries", []))
+
+    try:
+        st = path.stat()
+    except OSError:
+        return usage
+    tc = data.get("type_counts")
+    type_counts = tc if isinstance(tc, dict) else {}
+    fresh = _base_summary_from_data(path, data, type_counts, usage)
+    global _cache_dirty
+    with _CACHE_LOCK:
+        _BASE_SUMMARY_CACHE[str(path)] = ((st.st_mtime, st.st_size), fresh)
+        _cache_dirty = True
+    return usage
+
+
+def _resolve_chain_usage(chain_id: str) -> Optional[SessionUsageStats]:
+    """整链 token 用量：对链内每个分段取 usage 后归并。
+
+    分段解析顺序：内存活跃分段（uuid 匹配则从实时 entries 聚合）→ 磁盘文件
+    （索引 O(1) 定位 → 摘要缓存/文件头/惰性整解析）。任一源都拿不到的分段跳过，
+    其余照常合计——拿不到用量比「整链 0」更不误导。
+    """
+    card: Optional[SessionLogSummary] = None
+    for item in _build_unified_list_cached():
+        if item["chain_id"] == chain_id:
+            card = item
+            break
+    if card is None:
+        return None
+
+    # 链卡片自身已带整链 usage（全部分段摘要齐备）→ 直接返回，零文件 IO
+    existing = card.get("usage")
+    if existing is not None:
+        return existing
+
+    registry = get_ai_session_registry()
+    usages: List[SessionUsageStats] = []
+    for seg in card.get("segments", []):
+        sid: str = seg["session_id"]
+        suuid: Optional[str] = seg["session_uuid"]
+
+        session = registry.get_ai_session(sid)
+        if session is not None:
+            logger_obj = session._session_logger
+            if suuid is None or logger_obj.session_uuid == suuid:
+                usages.append(extract_session_usage(list(logger_obj.entries)))
+                continue
+
+        path = _lookup_log_path(sid, suuid)
+        if path is None and seg["file_name"]:
+            for base_dir in (AI_SESSION_LOGS_PATH, AI_SUBAGENT_LOGS_PATH):
+                cand = base_dir / seg["file_name"]
+                if cand.exists():
+                    path = cand
+                    break
+        if path is None:
+            continue
+        u = _usage_for_disk_file(path)
+        if u is not None:
+            usages.append(u)
+
+    if not usages:
+        return None
+    return _merge_usage_stats(usages)
+
+
+@app.get("/api/ai/session_logs/usage", summary="会话链 Token 用量", tags=AI_SESSION_LOGS)
+async def get_session_chain_usage(
+    chain_id: str,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """
+    获取整条逻辑会话链的 token 用量聚合（覆盖链内全部分段）
+
+    前端详情头部展示的是整链口径：未懒加载的分段也计入，避免超长会话只看到
+    最新分段的局部统计。返回 ``models`` 为按模型归并的计价单元（供费用估算）。
+
+    Args:
+        chain_id: 逻辑会话链标识（列表卡片的 chain_id；旧文件即 session_uuid）
+
+    Returns:
+        status: 0成功，1失败
+        data: {input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+               runs, models: [{model, input_tokens, output_tokens,
+               cache_read_tokens, cache_write_tokens}]}
+    """
+    try:
+        usage = await run_in_threadpool(_resolve_chain_usage, chain_id)
+        if usage is None:
+            return {
+                "status": 1,
+                "msg": f"未找到会话链或无用量数据: {chain_id}",
+                "data": None,
+            }
+        return {"status": 0, "msg": "ok", "data": usage}
+    except Exception as e:
+        logger.error(t("log.webconsole.sesslog_retrieve_log_usage", e=e))
+        return {
+            "status": 1,
+            "msg": f"获取会话用量失败: {str(e)}",
+            "data": None,
+        }
+
+
 # --- 6. 日志分类 API（按会话来源 create_by 聚合） ---
+
+
+def _bump_category(
+    bucket: Dict[str, CategoryEntryOut],
+    cb: str,
+    meta: Mapping[str, str],
+    item: SessionLogSummary,
+) -> None:
+    if cb not in bucket:
+        bucket[cb] = {
+            "create_by": meta["create_by"],
+            "label": meta["label"],
+            "description": meta["description"],
+            "group": meta["group"],
+            "count": 0,
+            "active_count": 0,
+            "subagent_count": 0,
+        }
+    entry = bucket[cb]
+    entry["count"] += 1
+    if item["is_active"]:
+        entry["active_count"] += 1
+    if item["is_subagent"]:
+        entry["subagent_count"] += 1
+
+
+def _get_session_log_categories_cached() -> CategoriesDataOut:
+    """按 (目录签名, 活跃会话签名, 任务注册表签名) 缓存聚合结果，未变化时 O(1) 返回。"""
+    global _categories_cache
+    disk_sig, mem_sig, tk_ctx, unified = _get_unified_snapshot()
+    cached = _categories_cache
+    if (
+        cached is not None
+        and cached.disk_sig == disk_sig
+        and cached.mem_sig == mem_sig
+        and cached.reg_sig == tk_ctx.signature
+    ):
+        return cached.data
+
+    with _CATEGORIES_BUILD_LOCK:
+        cached = _categories_cache
+        if (
+            cached is not None
+            and cached.disk_sig == disk_sig
+            and cached.mem_sig == mem_sig
+            and cached.reg_sig == tk_ctx.signature
+        ):
+            return cached.data
+
+        stats: Dict[str, CategoryEntryOut] = {}
+        group_counts: Dict[str, int] = {}
+        task_kind_stats: Dict[str, TaskKindCountOut] = {}
+        unmapped_stats: Dict[str, CategoryEntryOut] = {}
+        persona_stats: Dict[str, PersonaCountOut] = {}
+        meta_cache: Dict[str, Dict[str, str]] = {}
+
+        for item in unified:
+            cb: str = item["create_by"] or "Unknown"
+            if cb not in meta_cache:
+                meta_cache[cb] = _categorize_create_by(cb, tk_ctx)
+            meta = meta_cache[cb]
+            _bump_category(stats, cb, meta, item)
+            grp = meta["group"]
+            group_counts[grp] = (group_counts[grp] if grp in group_counts else 0) + 1
+
+            # 链卡片已由 _aggregate_chain 预解 task_kind，零重复推断
+            raw_tk = item["task_kind"] if "task_kind" in item else None
+            tk: Optional[str] = raw_tk if isinstance(raw_tk, str) and raw_tk else None
+            if tk is not None:
+                if tk not in task_kind_stats:
+                    task_kind_stats[tk] = {"count": 0, "active_count": 0, "subagent_count": 0}
+                tk_entry = task_kind_stats[tk]
+                tk_entry["count"] += 1
+                if item["is_active"]:
+                    tk_entry["active_count"] += 1
+                if item["is_subagent"]:
+                    tk_entry["subagent_count"] += 1
+            else:
+                _bump_category(unmapped_stats, cb, meta, item)
+
+            pname = item["persona_name"]
+            if isinstance(pname, str) and pname.strip():
+                pn = pname.strip()
+                if pn not in persona_stats:
+                    persona_stats[pn] = {"persona_name": pn, "count": 0, "active_count": 0}
+                p_entry = persona_stats[pn]
+                p_entry["count"] += 1
+                if item["is_active"]:
+                    p_entry["active_count"] += 1
+
+        categories = sorted(stats.values(), key=lambda x: x["count"], reverse=True)
+        data: CategoriesDataOut = {
+            "categories": categories,
+            "groups": group_counts,
+            "total": len(categories),
+            "task_kinds": task_kind_stats,
+            "unmapped": sorted(unmapped_stats.values(), key=lambda x: x["count"], reverse=True),
+            "personas": sorted(persona_stats.values(), key=lambda x: x["count"], reverse=True),
+        }
+        _categories_cache = _CategoriesCache(disk_sig, mem_sig, tk_ctx.signature, data)
+        return data
 
 
 @app.get("/api/ai/session_logs/categories", summary="获取会话日志分类", tags=AI_SESSION_LOGS)
@@ -1571,59 +2207,13 @@ async def get_session_log_categories(
     _: Dict[str, Any] = Depends(require_auth),
 ) -> Dict[str, Any]:
     """
-    获取当前后台日志的会话分类（按来源 create_by 聚合）
+    获取当前后台日志的会话分类、按 task_kind 分桶统计、未归类来源及全量人格计数。
 
-    扫描内存活跃会话 + 磁盘持久化日志中实际出现的所有会话来源（create_by，
-    如 Chat / MemCategorization / Heartbeat_Decision / Heartbeat_Output 等），
-    为每个分类附带前端展示名、说明、所属分组与数量统计，供前端渲染分类筛选 Tab/Chip。
-    返回的 create_by 可直接作为 /api/ai/session_logs 的 create_by 查询参数使用。
-
-    Returns:
-        status: 0成功，1失败
-        data:
-            categories: 分类列表（按 count 倒序），每项含:
-                create_by:       原始来源标识，可直接用于列表接口筛选
-                label:           前端展示名
-                description:     分类说明
-                group:           所属分组（chat/memory/heartbeat/...）
-                count:           该来源会话总数
-                active_count:    其中仍活跃的会话数
-                subagent_count:  其中属于 SubAgent 的会话数
-            groups: 分组维度的会话数量聚合 {group: count}
-            total: 分类种类数
+    目录、活跃会话与任务注册表均未变化时直接命中内存缓存（O(1) 返回）。
     """
     try:
-        # 与列表/概览接口一致，目录未变时复用同一份链列表，并放线程池执行。
-        unified = await run_in_threadpool(_build_unified_list_cached)
-
-        stats: Dict[str, Dict[str, Any]] = {}
-        group_counts: Dict[str, int] = {}
-
-        for item in unified:
-            cb: str = item["create_by"] or "Unknown"
-            meta = _categorize_create_by(cb)
-            entry: Optional[Dict[str, Any]] = stats.get(cb)
-            if entry is None:
-                entry = {**meta, "count": 0, "active_count": 0, "subagent_count": 0}
-                stats[cb] = entry
-            entry["count"] += 1
-            if item["is_active"]:
-                entry["active_count"] += 1
-            if item["is_subagent"]:
-                entry["subagent_count"] += 1
-            group_counts[meta["group"]] = group_counts.get(meta["group"], 0) + 1
-
-        categories = sorted(stats.values(), key=lambda x: x["count"], reverse=True)
-
-        return {
-            "status": 0,
-            "msg": "ok",
-            "data": {
-                "categories": categories,
-                "groups": group_counts,
-                "total": len(categories),
-            },
-        }
+        data = await run_in_threadpool(_get_session_log_categories_cached)
+        return {"status": 0, "msg": "ok", "data": data}
     except Exception as e:
         logger.error(t("log.webconsole.sesslog_retrieve_log_categories", e=e))
         return {

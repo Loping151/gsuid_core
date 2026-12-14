@@ -3,7 +3,7 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 
 本模块**只负责导入并 re-export 工具函数**，让其在框架启动时被 ``@ai_tools(...)``
 装饰器执行、登记到全局 ``_TOOL_REGISTRY``。真正的工具实现散落在各子文件
-（``file_manager.py`` / ``command_executor.py`` / ``scheduler.py`` 等）。
+（``scheduler.py`` / ``rag_search.py`` / ``html_render_tools.py`` 等）。
 
 ## 一、工具分类（category）与"框架保底池"的关系
 
@@ -14,8 +14,8 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
                                    web_search、self 信息、命令执行不进核，由状态信号、
                                    本句检索或 ``find_tools`` 补上。
 - ``search_tools(query=...)``    → 在未暴露工具里做向量检索（含未进核的 self/buildin）；
-                                   ``meta`` / ``plugin_dev`` 永不被检索。
-- ``tool_state_signals``         → 按"用户名下持久实体"把能力族精确补进工具列表。
+                                   ``meta`` 永不被检索。
+- ``tool_health``                → 按"用户名下持久实体"把能力族精确补进工具列表。
 - ``create_subagent`` 默认子代理 → 默认装配 ``default`` 分类 + ``buildin`` 部分。
 
 要让一个新工具进入通道核，把它的名字加进 ``MAIN_AGENT_CORE_TOOLS``（并想清楚 schema 税）。
@@ -34,8 +34,7 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 | 工具 | 来源 | 说明 |
 |---|---|---|
 | ``send_message_by_ai`` | ``message_sender.py`` | 主动以当前人格口吻发消息给主人（**仅主人格可用，能力代理禁用**） |
-| ``add_once_task`` | ``scheduler.py`` | 一次性定时任务（通道核入口） |
-| ``add_interval_task`` | ``scheduler.py`` | 周期定时任务（通道核入口） |
+| ``schedule_task`` | ``scheduler.py`` | 定时任务统一入口（once/interval/recurring，通道核入口） |
 
 > ``create_subagent`` / ``evaluate_agent_mesh_capability`` 为 ``common``。
 > 好感度由框架每轮结算，没有增量工具；绝对值覆盖仅主人 ``set_user_favorability``。
@@ -47,11 +46,11 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
   ``code_callable`` 的查询/读取工具；发消息和写入在代码外直调
 - ``search_cognition``（``rag_search.py``）：回想（记忆 / 偏好 / 知识 / 落盘 / 产物 / 近窗 / 记录 / 图片 / 表情）
 - ``read_handle``（``planning/tool_output_tools.py``）：统一读句柄（已删除 ``read_persisted_output``）
-- ``web_search_tool``（``web_search.py``）：统一 web 搜索（Tavily / Jina / Exa / AnySearch / Firecrawl / MCP）
+- ``web_search_tool``（``web_search.py``）：按设置选择提供方进行 Web 搜索
 - ``web_fetch_tool``（``web_fetch.py``）：抓取网页并转 Markdown
 - ``get_self_info``（``self_info.py``）：取完整自我认知（身份 / 能力 / 主人）
 - ``get_self_persona_info``（``self_info.py``）：查 Persona 资源（立绘/头像/音频/配置/角色卡）
-- ``read_image``（``image_reader.py``）：按图片ID取回群聊图片并转述（通道核；``visible_when`` 有图才露）
+- ``read_image``（``image_reader.py``）：按图片ID取回群聊图片并转述（永冻通道核，常驻可见）
 - ``read_video``（``video_reader.py``）：按视频ID取回。通道核默认在有视频且模型声明
   video 时露出；未声明时 ``find_tools`` 仍能召回
 - ``state_get`` / ``state_set``（``state_store/tools.py``）：高频持久键值
@@ -59,7 +58,7 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 
 ### 2.2.1 ``category="planning"`` —— 状态驱动 + 向量检索按需（**非保底**）
 长任务编排 / 产物 / 结构化集合工具。**刻意不进保底池**——这 15 个重型 schema 每轮常驻会
-显著抬高 Token 并稀释工具选择精度。改由 ``tool_state_signals`` 按"用户名下的持久实体"
+显著抬高 Token 并稀释工具选择精度。改由 ``tool_health`` 按"用户名下的持久实体"
 精确召回 + ``search_tools()`` 向量检索按需加载（命中后按 ``capability_domain`` 整族展开）：
 
 - ``register_kanban_task`` / ``respawn_subtask`` / ``fail_task_tree``
@@ -89,6 +88,10 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 - ``set_user_favorability``（``favorability_manager.py``）：绝对值设置好感度
 - ``remember_user_alias``（``identity_tools.py``，``capability_domain="用户档案"``）：
   记群成员称呼（受保护称谓仅 PM=0 可注册）
+- ``lookup_person_memory``（``memory_dossier.py``，``capability_domain="用户档案"``）：
+  按昵称/外号/UID 查成员长期档案、活跃统计与关联故事线
+- ``get_period_overview``（``memory_period.py``，``capability_domain="记忆概览"``）：
+  按时间窗纯 SQL 汇总活跃统计、高频指令、核心故事线（含里程碑）、热议实体与手账索引
 - ``state_delete`` / ``state_append``（``state_store/tools.py``，
   ``capability_domain="持久状态"``）：低频持久键值删除 / 追加
 - ``install_skill``（``skill_installer.py``，``capability_domain="技能管理"``）：
@@ -113,42 +116,11 @@ Buildin Tools 模块 —— 框架内置 AI 工具集中入口
 > 主人格经 exclusive 剥离后**不应**直调，应
 > ``create_subagent(agent_profile="render_agent", task=事实包)``。
 
-### 2.5 ``category="default"`` —— 沙盒 / 子 Agent 专用
-``@ai_tools()`` 不传 category 即落入 ``"default"``。这些工具不在保底池，
-但会被 ``create_subagent`` 装配 + 由能力代理（``code_agent`` 等）通过显式
-白名单引用。
+### 2.5 ``category="default"`` —— 子 Agent / 插件工具默认分类
+``@ai_tools()`` 不传 category 即落入 ``"default"``。框架内置仅保留时间原语，
+由能力代理在 ``tool_names`` 中显式引用：
 
-- ``read_file_content`` / ``write_file_content`` / ``diff_file_content`` /
-  ``list_directory`` / ``execute_file``（``file_manager.py``）：
-  Artifact Workspace 沙盒文件操作。``execute_file`` 仅主人可执行
-  （``check_high_risk_operator``，无 Event 也拒绝）
-- ``execute_shell_command``（``command_executor.py``）：沙盒 shell，
-  同样只认主人名单，不认任务行上的 ``user_pm``
 - ``_get_current_date``（``get_time.py``）：当前日期时间（注册名带下划线前缀）
-- ``move_file`` / ``copy_file`` / ``pack_to_zip``（``file_operations.py``）：
-  artifacts 路径内文件移动（不可覆盖）/ 复制 / 打包 zip
-
-> 注：``dynamic_tool_discovery.py`` 里的 ``discover_tools`` / ``list_available_tools``
-> 当前注释掉了 ``@ai_tools``，未在注册表中——通过 Python import 暴露给框架内部使用。
-
-### 2.6 ``category="plugin_dev"`` —— 插件开发代理专用（**强权限 · 不进任何保底池**）
-``plugin_developer.py`` 里让 AI「自助编写并热加载一个 GsCore 插件」的工具集。它们被
-``rag.tools.NON_SEARCHABLE_TOOL_CATEGORIES`` 登记为「永不可检索」——既不进主人格保底
-池(self/buildin)、也**永不**被任何 Agent 的向量检索召回；**只**由
-``capability_agents`` 的 ``plugin_developer_agent`` 画像在 ``tool_names`` 里显式装配
-（``runner._resolve_tools`` 按名取，无视 category）。每个工具都 ``check_func=check_pm``——
-**仅主人 (PM=0)** 可触发；插件代码全程在工作区读写（用 file_manager 工具），仅
-``copy_to_plugin_dir`` 经主人审批后才落 ``plugins/``。
-
-- ``scaffold_plugin``：在工作区生成嵌套加载骨架（含可加载的业务示例）
-- ``validate_plugin``：对工作区里插件所有 ``.py`` 做 ``py_compile`` 语法自检
-- ``copy_to_plugin_dir``：非阻塞发起安装审批，主人同意后把工作区插件装进 ``plugins/``
-- ``load_plugin_into_core``：复用 ``reload_plugin`` 把（全新 / 改动后的）插件热加载进框架
-- ``test_plugin_command``：**功能自测**——实跑插件某条命令（MockBot 拦截下发、只回收产出），
-  回复主人前确认命令真能跑出预期结果
-- ``search_skill_docs``：**查文档首选**——对启动时挂载进知识库的 .agents/skills 全部开发文档做混合检索
-  （dense+BM25）；可选 ``skill=`` 限定到某一份（如 ``gscore-plugin-development``）
-- ``read_plugin_dev_guide``：确定性阅读 ``gscore-plugin-development`` SKILL（目录 / 整章，亦作 RAG 关闭时的兜底）
 
 ## 三、能力代理的"任务基础族"
 
@@ -212,13 +184,15 @@ from gsuid_core.ai_core.buildin_tools.run_code import run_code
 # Subagent工具 - 创建子Agent完成特定任务
 from gsuid_core.ai_core.buildin_tools.subagent import create_subagent
 
+# 元执行器 - 按名调用 find_tools 发现的非核心工具，不改会话 tools[]
+from gsuid_core.ai_core.buildin_tools.call_tool import call_tool
+
 # 声明式图表原语（方案八）：chart_spec → 内联 SVG，供 render_agent 出真图表
 from gsuid_core.ai_core.buildin_tools.chart_svg import render_chart_spec
 
 # 定时任务工具 - 管理定时/循环任务（增删改查启停）
 from gsuid_core.ai_core.buildin_tools.scheduler import (
-    add_once_task,
-    add_interval_task,
+    schedule_task,
     list_scheduled_tasks,
     pause_scheduled_task,
     query_scheduled_task,
@@ -227,9 +201,10 @@ from gsuid_core.ai_core.buildin_tools.scheduler import (
     resume_scheduled_task,
 )
 
-# 自我信息工具 - 获取自身Persona信息与完整自我认知
+# 自我信息工具 - 获取自身Persona信息、完整自我认知与框架实时运行信息
 from gsuid_core.ai_core.buildin_tools.self_info import (
     get_self_info,
+    get_core_runtime_info,
     get_self_persona_info,
 )
 
@@ -248,21 +223,20 @@ from gsuid_core.ai_core.buildin_tools.rag_search import (
     search_cognition,
 )
 
-# Web搜索工具 - 统一调度 Tavily / Jina / Exa / AnySearch / Firecrawl / MCP
+# Web 搜索工具
 from gsuid_core.ai_core.buildin_tools.web_search import web_search_tool
+
+# 中文技能读写与脚本执行工具（load_skill 进通道核，其余按需经 call_tool 调用）
+from gsuid_core.ai_core.buildin_tools.skill_tools import (
+    load_skill,
+    list_skills,
+    run_skill_script,
+    read_skill_resource,
+)
 
 # 用户头像工具 - 按用户ID取头像并注册到RM，返回图片ID
 from gsuid_core.ai_core.buildin_tools.avatar_tools import get_user_avatar
 from gsuid_core.ai_core.buildin_tools.chat_history import read_chat_history
-
-# 文件管理工具 - 读写执行文件和diff对比
-from gsuid_core.ai_core.buildin_tools.file_manager import (
-    execute_file,
-    list_directory,
-    diff_file_content,
-    read_file_content,
-    write_file_content,
-)
 
 # HTML渲染与图片检索工具 - 将HTML/Markdown/结构化卡片渲染为图片 / 搜索网络配图
 # （外链/icon/资源图在 render_html_to_image 内自动嵌 data URI，无独立嵌图工具）
@@ -274,13 +248,16 @@ from gsuid_core.ai_core.buildin_tools.image_finder import (
 # 图片读取工具 - 按图片ID取回群聊图片并转述为文字（保底）
 from gsuid_core.ai_core.buildin_tools.image_reader import read_image
 
+# 生活手账工具 - 按隐私边界读自我探索、昨日回顾与本群/本人行动流水
+from gsuid_core.ai_core.buildin_tools.life_journal import read_life_journal
+
 # 视频读取工具 - 通道核；有视频且模型声明 video 才露
 from gsuid_core.ai_core.buildin_tools.video_reader import read_video
 
-# 控制面工具 - 查在途委派 / 对框架校验申辩（非用户可见通道）
-from gsuid_core.ai_core.buildin_tools.control_tools import (
-    check_delegation,
-    dispute_directive,
+# 控制面工具 - 查在途委派（非用户可见通道）
+from gsuid_core.ai_core.buildin_tools.control_tools import check_delegation
+from gsuid_core.ai_core.buildin_tools.memory_period import (
+    get_period_overview,
 )
 
 # 统一审批交互工具。裁决走私聊确认码或审批中心。
@@ -293,9 +270,12 @@ from gsuid_core.ai_core.buildin_tools.approval_tools import (
     request_master_approval,
 )
 
-# A-4：群成员称呼 / 身份确定性记忆
+# A-4：群成员称呼 / 身份确定性记忆与人物档案
 from gsuid_core.ai_core.buildin_tools.identity_tools import (
     remember_user_alias,
+)
+from gsuid_core.ai_core.buildin_tools.memory_dossier import (
+    lookup_person_memory,
 )
 
 # 消息发送工具 - 主动发送消息
@@ -303,38 +283,14 @@ from gsuid_core.ai_core.buildin_tools.message_sender import (
     send_message_by_ai,
 )
 from gsuid_core.ai_core.buildin_tools.cognition_write import attach_article
-
-# 文件操作工具 - artifacts 路径内的文件移动/复制/打包 zip
-from gsuid_core.ai_core.buildin_tools.file_operations import (
-    copy_file,
-    move_file,
-    pack_to_zip,
-)
 from gsuid_core.ai_core.buildin_tools.memory_timeline import (
     read_session,
     search_turns,
-    mark_evidence,
     recall_session,
 )
 
 # 技能安装工具 - 从 git/zip/SKILL.md 直链安装技能到 SKILLS_PATH 并热重载（限主人）
 from gsuid_core.ai_core.buildin_tools.skill_installer import install_skill
-
-# 命令执行工具
-from gsuid_core.ai_core.buildin_tools.command_executor import execute_shell_command
-
-# 插件开发工具 - 让「插件开发代理」在工作区脚手架/自检，审批后热加载一个 GsCore 插件
-# （category="plugin_dev"，仅 plugin_developer_agent 画像显式装配；全部 check_pm 限主人）
-from gsuid_core.ai_core.buildin_tools.plugin_developer import (
-    scaffold_plugin,
-    validate_plugin,
-    search_skill_docs,
-    copy_to_plugin_dir,
-    test_plugin_command,
-    load_plugin_into_core,
-    pull_installed_plugin,
-    read_plugin_dev_guide,
-)
 from gsuid_core.ai_core.buildin_tools.html_render_tools import (
     render_card,
     render_html_to_image,
@@ -346,13 +302,8 @@ from gsuid_core.ai_core.buildin_tools.favorability_manager import (
     set_user_favorability,
 )
 
-# 动态工具发现 - 允许AI搜索和发现可能需要的新工具
-# find_tools 为已注册的 meta 工具（渐进式工具暴露），按需由 gs_agent 注入主 Agent。
-from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import (
-    find_tools,
-    discover_tools,
-    list_available_tools,
-)
+# 动态工具发现 - find_tools 为已注册的 meta 工具（渐进式工具暴露），按需由 gs_agent 注入主 Agent。
+from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import find_tools
 
 __all__ = [
     # 工具装饰器
@@ -363,7 +314,6 @@ __all__ = [
     "recall_session",
     "search_turns",
     "read_session",
-    "mark_evidence",
     "read_chat_history",
     "attach_article",
     # 图片读取工具（按ID取图转述，保底）
@@ -379,8 +329,6 @@ __all__ = [
     "web_fetch_tool",
     # 消息发送工具
     "send_message_by_ai",
-    # 命令执行工具
-    "execute_shell_command",
     # 命令执行器（主人专属 buildin）
     "run_command",
     "check_command_available",
@@ -393,8 +341,10 @@ __all__ = [
     "request_master_approval",
     # 好感度管理工具（仅主人绝对值覆盖；增量由框架结算）
     "set_user_favorability",
-    # 群成员称呼 / 身份
+    # 群成员称呼 / 身份、人物档案与周期概览
     "remember_user_alias",
+    "lookup_person_memory",
+    "get_period_overview",
     # 表情包工具
     "collect_meme",
     "search_meme",
@@ -405,44 +355,28 @@ __all__ = [
     "create_subagent",
     # 控制面工具
     "check_delegation",
-    "dispute_directive",
     # 自我信息工具
     "get_self_persona_info",
     "get_self_info",
-    # 文件管理工具
-    "read_file_content",
-    "write_file_content",
-    "execute_file",
-    "diff_file_content",
-    "list_directory",
-    # 文件操作工具（artifacts 路径内移动/复制/打包 zip）
-    "move_file",
-    "copy_file",
-    "pack_to_zip",
+    "get_core_runtime_info",
     # 定时任务工具
-    "add_once_task",
-    "add_interval_task",
+    "schedule_task",
     "list_scheduled_tasks",
     "query_scheduled_task",
     "modify_scheduled_task",
     "cancel_scheduled_task",
     "pause_scheduled_task",
     "resume_scheduled_task",
-    # 技能安装工具（限主人）
+    # 技能工具与安装工具
+    "load_skill",
+    "list_skills",
+    "read_skill_resource",
+    "run_skill_script",
     "install_skill",
-    # 动态工具发现
+    # 动态工具发现与零缓存击穿执行器
     "find_tools",
-    "discover_tools",
-    "list_available_tools",
-    # 插件开发工具（plugin_developer_agent 专用）
-    "scaffold_plugin",
-    "validate_plugin",
-    "pull_installed_plugin",
-    "load_plugin_into_core",
-    "test_plugin_command",
-    "read_plugin_dev_guide",
-    "search_skill_docs",
-    "copy_to_plugin_dir",
+    "call_tool",
+    "read_life_journal",
     # 通用持久状态存储工具
     "state_get",
     "state_set",

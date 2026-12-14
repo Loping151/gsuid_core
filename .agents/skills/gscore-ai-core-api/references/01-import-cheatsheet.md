@@ -52,10 +52,10 @@ from gsuid_core.ai_core.rag.tools import (
 ## 1.4 AI 聊天入口
 
 ```python
-from gsuid_core.ai_core.handle_ai import handle_ai_chat
+from gsuid_core.ai_core.handle_ai import handle_inbox_turn
 ```
 
-详见 [§5.4 `handle_ai_chat`](./05-create-agent.md)。
+详见 [§5.4 `handle_inbox_turn`](./05-create-agent.md)。
 
 ## 1.5 工具上下文与 PydanticAI
 
@@ -152,8 +152,7 @@ from gsuid_core.ai_core.buildin_tools import (
     # --- Self 工具 (category="self") --- 保底池，无条件全部加载
     # 只有主Agent能调用，用于核心操作；self 白名单再收敛到发送/定时创建
     send_message_by_ai,         # 发送消息给用户
-    add_once_task,              # 添加一次性定时任务（创建入口，口语化触发）
-    add_interval_task,          # 添加循环任务（创建入口，口语化触发）
+    schedule_task,              # 定时任务统一创建入口（mode="once"/"interval"）
 
     # --- Buildin 工具 (category="buildin") --- 保底池，无条件全部加载
     search_cognition,           # 回想（记忆/偏好/知识/落盘/产物）
@@ -165,6 +164,7 @@ from gsuid_core.ai_core.buildin_tools import (
     render_html_to_image,       # media；主路径经 create_subagent(render_agent)
 
     # --- Common 工具 (category="common") --- 向量检索按需
+    get_period_overview, lookup_person_memory,
     search_image, get_self_persona_info, set_user_favorability, create_subagent,
     collect_meme, search_meme,
     list_scheduled_tasks, query_scheduled_task, modify_scheduled_task,
@@ -177,18 +177,8 @@ from gsuid_core.ai_core.buildin_tools import (
     render_chart_spec,          # 声明式图表 → 内联 SVG（line/bar/hbar/pie；series+图例+signed）
 
     # --- Default 工具 (category="default") ---
-    # 通过 create_subagent 调用，用于文件操作、代码执行等
-    execute_shell_command,      # 执行系统命令
     get_current_date,           # 获取当前日期时间
-    read_file_content,          # 读取文件
-    write_file_content,         # 写入文件
-    execute_file,               # 执行脚本
-    diff_file_content,          # 文件对比
-    list_directory,             # 列出目录
-
-    # --- 动态工具发现（未注册为AI工具，仅可手动调用） ---
-    discover_tools,             # 发现可能需要的新工具
-    list_available_tools,       # 列出可用工具
+    _get_current_date,          # 能力代理用当前日期时间
 )
 ```
 
@@ -286,12 +276,14 @@ from gsuid_core.ai_core.agent_node import (
 # task-mode 运行入口（Kanban 调度器调用；插件一般不直接调）
 from gsuid_core.ai_core.capability_agents import run_capability_agent
 
-# 旧 API 兼容层（下个大版本移除，勿在新代码使用）
+# 旧 API 兼容层（已废弃，下个大版本移除，勿在新代码使用）
 from gsuid_core.ai_core.capability_agents import (
     CapabilityAgentProfile,     # 【废弃】旧画像 dataclass（自动转 AgentNode）
     register_capability_agent,  # 【废弃】兼容注册入口
 )
 ```
+
+> 新代码请统一用 `AgentNode` + `register_agent_node`。
 
 ## 1.12 统一审批中心
 

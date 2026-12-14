@@ -3,7 +3,7 @@ import json
 import datetime
 from abc import ABC
 from copy import deepcopy
-from typing import Any, Dict, List, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Union
 from pathlib import Path
 
 from msgspec import ValidationError, json as msgjson, to_builtins
@@ -15,6 +15,7 @@ from gsuid_core.data_store import RES, CONFIGS_PATH
 
 from .models import (
     GSC,
+    GSCData,
     GsDivider,
     ButtonState,
     GsIntConfig,
@@ -32,7 +33,6 @@ from .models import (
 )
 from .sp_config import SP_CONIFG
 from .log_config import LOG_CONFIG
-from .pass_config import PASS_CONIFG_DEFAULT
 from .backup_config import BACKUP_CONFIG
 from .status_config import STATUS_CONIFG
 from .config_default import CONIFG_DEFAULT
@@ -627,12 +627,6 @@ backup_config = StringConfig(
     BACKUP_CONFIG,
 )
 
-pass_config = StringConfig(
-    "GsCore验证配置",
-    CONFIGS_PATH / "pass_config.json",
-    PASS_CONIFG_DEFAULT,
-)
-
 bm_config = StringConfig(
     "GsCore按钮和MD配置",
     CONFIGS_PATH / "bm_config.json",
@@ -640,10 +634,42 @@ bm_config = StringConfig(
 )
 
 
-pass_config.migrate_from(core_plugins_config)
 pic_upload_config.migrate_from(core_plugins_config)
 bm_config.migrate_from([core_plugins_config, sp_config])
 sp_config.migrate_from(core_plugins_config)
+
+_legacy_pass_config: StringConfig | None = None
+
+
+def _get_legacy_pass_config() -> StringConfig:
+    global _legacy_pass_config
+    if _legacy_pass_config is None:
+        from .pass_config import PASS_CONIFG_DEFAULT
+
+        _legacy_pass_config = StringConfig(
+            "GsCore验证配置",
+            CONFIGS_PATH / "pass_config.json",
+            PASS_CONIFG_DEFAULT,
+        )
+        _legacy_pass_config.migrate_from(core_plugins_config)
+    return _legacy_pass_config
+
+
+if TYPE_CHECKING:
+    pass_config: StringConfig
+
+
+def __getattr__(name: str) -> object:
+    if name != "pass_config":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+    return resolve_mihoyo_symbol(
+        __name__,
+        "pass_config",
+        "core_mihoyo.api.pass_config",
+        _get_legacy_pass_config,
+    )
 
 
 # ==================== ConfigSetManager 基类 ====================
@@ -765,6 +791,11 @@ class ConfigSetManager(ABC):
         for name in self.list_available():
             result[name] = self.get_config(name)
         return result
+
+    def get_config_dict(self, config_name: str) -> Dict[str, GSCData]:
+        """获取指定配置名的键值字典"""
+        config = self.get_config(config_name)
+        return {key: config.get_config(key).data for key in self._config_template}
 
     def exists(self, config_name: str) -> bool:
         """

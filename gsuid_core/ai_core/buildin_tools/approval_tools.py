@@ -25,9 +25,13 @@ from gsuid_core.models import Event
 from gsuid_core.ai_core import approval as approval_center
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
-from gsuid_core.ai_core.approval.halt import APPROVAL_HALT_MARK, halt_line
-from gsuid_core.ai_core.approval.models import AIApprovalRequest
-from gsuid_core.ai_core.approval.session_ctx import session_has_pending, current_caller_session_id
+from gsuid_core.ai_core.approval.models import (
+    APPROVAL_HALT_MARK,
+    AIApprovalRequest,
+    halt_line,
+    session_has_pending,
+    current_caller_session_id,
+)
 
 
 def _has_pending(ctx: "RunContext[ToolContext]") -> bool:
@@ -68,6 +72,8 @@ def _status_text(row: AIApprovalRequest) -> str:
 @ai_tools(
     category="buildin",
     capability_domain="审批交互",
+    covers=["检查审批状态", "查询主人审批结果", "核验待处理授权"],
+    aliases=["审批状态", "待审批"],
     visible_when=_this_session_pending,
     code_callable=False,
 )
@@ -104,7 +110,13 @@ async def check_approval(ctx: RunContext[ToolContext], request_ref: str = "") ->
     return f"{APPROVAL_HALT_MARK}\n" + "\n".join(lines) + "\n已在等主人。不要再安装，不要再派开发任务。"
 
 
-@ai_tools(category="buildin", capability_domain="审批交互", visible_when=_has_pending)
+@ai_tools(
+    category="buildin",
+    capability_domain="审批交互",
+    covers=["列出全部待审批请求", "查看当前等待主人批准的事项"],
+    aliases=["待审批列表"],
+    visible_when=_has_pending,
+)
 async def list_pending_approvals(ctx: RunContext[ToolContext]) -> str:
     """列出当前用户可裁决的全部待审批请求（多条时用于定位编号 request_ref）。"""
     ev = ctx.deps.ev

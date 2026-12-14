@@ -20,12 +20,13 @@ from gsuid_core.ai_core.agent_run.state import (
     RunOnceState,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.interaction_scaffold import CheapGate, TurnGraph
+from gsuid_core.ai_core.configs.task_kinds import capability_agent_task_kind
+from gsuid_core.ai_core.interaction_scaffold import TurnGraph
 
 
-class OrchestratorPhase(RunOnceHost):
+class OrchestratorPhase:
     async def _execute_run_once(
-        self,
+        self: RunOnceHost,
         user_message: Union[str, Sequence[UserContent]],
         bot: Optional[Bot] = None,
         ev: Optional[Event] = None,
@@ -39,7 +40,6 @@ class OrchestratorPhase(RunOnceHost):
         suppress_intermediate_text: bool = False,
         fake_done_retry: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
         injection_reason: str = "",
     ) -> object:
@@ -59,7 +59,7 @@ class OrchestratorPhase(RunOnceHost):
             budget_gate: 本次 run 是否为预算入口。True 时（巡检 / proactive / 定时等自主
                 调用）超额直接早退、绝不花费 Token；交互被动路径已在 handle_ai 提前闸门，
                 按默认 False 只记账不二次拦截；在途嵌套子 agent 同样默认 False（只记账）。
-            suppress_intermediate_text: True 时抑制带工具回复里的文字；委派开场句由 create_subagent 代发。
+            suppress_intermediate_text: True 时抑制带函数工具调用响应里的伴随文字，仅放行无工具终局回复。
             fake_done_retry: 本次是否为假完成闸的纠正重跑（护栏随调用栈传递而非实例状态，
                 避免共享 session 并发 run 间互相压制闸门 / 复位遗漏）。
         """
@@ -67,6 +67,9 @@ class OrchestratorPhase(RunOnceHost):
 
         # 形参默认 False；配置默认 True。任一为 True 则抑制（控制台可改配置）。
         _suppress = suppress_intermediate_text or bool(ai_config.get_config("suppress_intermediate_text").data)
+        _default_stats_type = (
+            capability_agent_task_kind(self.capability_node_id) if self.capability_node_id else self.create_by
+        )
 
         st = RunOnceState(
             user_message=user_message,
@@ -82,11 +85,10 @@ class OrchestratorPhase(RunOnceHost):
             suppress_intermediate_text=_suppress,
             fake_done_retry=fake_done_retry,
             turn_graph=turn_graph,
-            cheap_gate=cheap_gate,
             is_framework_injection=is_framework_injection,
             injection_reason=injection_reason,
             outbound_stream=self._outbound_stream,
-            stats_chat_type=self._stats_chat_type if self._stats_chat_type else self.create_by,
+            stats_chat_type=self._stats_chat_type if self._stats_chat_type else _default_stats_type,
         )
 
         # 1) 预算闸门（可早退；放行返回哨兵，尚未 install 墙钟 / scope token）

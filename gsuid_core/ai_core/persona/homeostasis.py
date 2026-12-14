@@ -12,10 +12,11 @@ from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dataclasses import field, asdict, dataclass
 
-from gsuid_core.ai_core.persona.config import parse_active_window
+from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
+from gsuid_core.ai_core.persona.config_rules import parse_active_window
 
 if TYPE_CHECKING:
-    from gsuid_core.ai_core.persona.config import DriveTraits
+    from gsuid_core.ai_core.persona.config_rules import DriveTraits
 
 _PERSONA_SCOPE_PREFIX = "persona:"
 _HOMEOSTASIS_KEY = "homeostasis"
@@ -120,8 +121,8 @@ def advance_homeostasis(
 
 def apply_turn_shock(state: PersonaHomeostasis, traits: "DriveTraits", now: float) -> None:
     """一次实际可见发言的冲击：耗能、涨饱食、累计连续轮次（20 分钟内算连续）。"""
-    state.energy = max(0.10, state.energy - (0.09 - 0.0006 * traits.energy_endurance))
-    state.social_satiety = min(1.0, state.social_satiety + 0.18)
+    state.energy = max(0.10, state.energy - (0.045 - 0.0003 * traits.energy_endurance))
+    state.social_satiety = min(1.0, state.social_satiety + 0.10)
     state.consecutive_turns = state.consecutive_turns + 1 if now - state.last_turn_at < 1200 else 1
     state.last_turn_at = now
 
@@ -131,13 +132,33 @@ def apply_cold_shoulder(state: PersonaHomeostasis) -> None:
     state.social_satiety = min(1.0, state.social_satiety + 0.25)
 
 
+def _topics_overlap(a: str, b: str) -> bool:
+    """互为子串或共享非虚词汉字二字片段时视为同一话题族，防换措辞绕过冷却。"""
+    if not a or not b:
+        return False
+    if len(a) >= 2 and len(b) >= 2 and (a in b or b in a):
+        return True
+    from gsuid_core.ai_core.persona.self_repetition import han_core_bigrams
+
+    ga = han_core_bigrams(a)
+    return bool(ga) and bool(ga & han_core_bigrams(b))
+
+
 def touch_topic(state: PersonaHomeostasis, topic_key: str, now: float) -> None:
+    key = topic_key.strip()
+    if not key:
+        return
     entries = state.topic_fatigue
-    if topic_key in entries:
-        entries[topic_key]["fatigue"] = min(1.0, entries[topic_key]["fatigue"] + 0.45)
-        entries[topic_key]["last_touch"] = now
+    target_key = key if key in entries else ""
+    if not target_key:
+        matches = [k for k in entries if _topics_overlap(k, key)]
+        if matches:
+            target_key = max(matches, key=lambda k: entries[k]["fatigue"])
+    if target_key:
+        entries[target_key]["fatigue"] = min(1.0, entries[target_key]["fatigue"] + 0.45)
+        entries[target_key]["last_touch"] = now
     else:
-        entries[topic_key] = {"fatigue": 0.45, "last_touch": now}
+        entries[key] = {"fatigue": 0.45, "last_touch": now}
     if len(entries) > _TOPIC_MAX_ENTRIES:
         weakest = min(entries, key=lambda k: entries[k]["fatigue"])
         del entries[weakest]
@@ -196,4 +217,6 @@ async def load_homeostasis(persona_name: str) -> PersonaHomeostasis:
 async def save_homeostasis(persona_name: str, state: PersonaHomeostasis) -> None:
     from gsuid_core.ai_core.state_store import state_set_value
 
+    if is_persona_frozen(persona_name):
+        return
     await state_set_value(persona_scope(persona_name), _HOMEOSTASIS_KEY, asdict(state))

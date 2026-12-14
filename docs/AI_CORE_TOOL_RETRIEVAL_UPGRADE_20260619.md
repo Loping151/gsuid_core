@@ -1,5 +1,10 @@
 # GsCore AI 工具检索三期升级说明（2026-06-19）
 
+> ⚠️ **已被取代（2026-11）**：本文档描述的 `RetrievableToolset` / `dynamic_toolset.py` /
+> `ENABLE_PROGRESSIVE_TOOLS` 开关已随「永冻核心 + `call_tool`」改造移除；主会话 tools[] 现
+> 线缆级冻结，长尾工具经 `call_tool` 执行。当前机制以源码及
+> `AI_AGENT_LIFECYCLE_SEQUENCE.md` / Skill 07 为准。以下仅作历史背景保留。
+
 > 本文档说明 2026-06-19 这一批针对 `ai_core` **工具检索 / 装配链路**的三期升级：
 > **要解决的问题、各期设计与实现、改动文件、取舍细节、风险与回滚、验证情况**。
 >
@@ -62,7 +67,7 @@
 | L1 保底池 | `get_main_agent_tools()`：`self`(白名单) + `buildin` 无条件加载 | 框架基础能力常驻 |
 | L2 状态驱动 | `get_state_driven_family_tools()`：按用户持久实体补能力族 | 跨轮追问定时任务 / Kanban / record |
 | L3 会话驻留 | `_recent_tool_families`（sticky 3 轮） | 刚用过的族继续常驻数轮 |
-| 语境池 | `get_tools_by_context_tags()` | 群画像标签匹配工具 |
+| 语境池 | `get_tools_by_context_tags()`（`27aa5780` 起移除） | 群画像标签匹配工具 |
 | L4 族展开 | `expand_tools_to_families()` | 召回任一工具即带出整族 |
 | L5 上文增强检索 | `_recent_user_texts` 拼进检索 query | 「改成后天吧」借上文召回 |
 

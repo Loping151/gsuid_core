@@ -6,7 +6,7 @@ MCP Config APIs
 所有增删改和 toggle 操作会自动触发实时工具注册/注销，无需重启服务。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TypedDict
 
 from fastapi import Depends
 from pydantic import BaseModel
@@ -22,8 +22,9 @@ from gsuid_core.ai_core.mcp.startup import (
     register_single_mcp_server,
     register_single_from_catalog,
 )
-from gsuid_core.ai_core.mcp.transport import MCP_TRANSPORT_STDIO, resolve_mcp_transport
+from gsuid_core.ai_core.mcp.transport import MCP_TRANSPORT_STDIO, McpServerStatus, resolve_mcp_transport
 from gsuid_core.ai_core.mcp.mcp_presets import MCP_PRESETS
+from gsuid_core.webconsole.session_store import SessionRecord
 from gsuid_core.ai_core.mcp.config_manager import (
     MCPConfig,
     MCPToolDefinition,
@@ -34,6 +35,22 @@ from gsuid_core.ai_core.mcp.config_manager import (
 from gsuid_core.utils.plugins_config.models import GsStrConfig
 
 from ._api_tags import MCP_CONFIG
+
+
+class _McpServerStatusResponse(TypedDict):
+    status: int
+    msg: str
+    data: McpServerStatus
+
+
+@app.get("/api/ai/mcp-server/status", summary="获取内置 MCP Server 运行状态", tags=MCP_CONFIG)
+async def get_mcp_server_status_api(
+    _: SessionRecord = Depends(require_admin),
+) -> _McpServerStatusResponse:
+    """返回内置 MCP Server 的挂载状态、主服务端口、路径、鉴权模式与是否需要重启。"""
+    from gsuid_core.ai_core.mcp.server import get_mcp_server_status
+
+    return {"status": 0, "msg": "ok", "data": get_mcp_server_status()}
 
 
 class MCPToolDefinitionModel(BaseModel):
@@ -1365,6 +1382,7 @@ async def admin_bind_mcp(
         return {"status": 1, "msg": "共享配置中找不到凭据值，无法安装绑定", "data": None}
 
     from gsuid_core.ai_core.mcp.startup import drop_user_client_cache
+    from gsuid_core.ai_core.evidence.store import notify_credential_changed
     from gsuid_core.ai_core.mcp.credential_store import MCPUserCredential
 
     now = time.time()
@@ -1380,6 +1398,7 @@ async def admin_bind_mcp(
             last_ok_at=now,
         )
         drop_user_client_cache(config_id, pair.bot_id, pair.user_id)
+        notify_credential_changed(config_id, pair.bot_id, pair.user_id)
         bound += 1
 
     return {"status": 0, "msg": "ok", "data": {"bound_count": bound}}
@@ -1394,10 +1413,12 @@ async def revoke_mcp_binding(
 ) -> Dict[str, Any]:
     """删除一条用户绑定并清对应 @user: 客户端缓存。"""
     from gsuid_core.ai_core.mcp.startup import drop_user_client_cache
+    from gsuid_core.ai_core.evidence.store import notify_credential_changed
     from gsuid_core.ai_core.mcp.credential_store import MCPUserCredential
 
     ok = await MCPUserCredential.delete_row(config_id, bot_id, user_id)
     drop_user_client_cache(config_id, bot_id, user_id)
+    notify_credential_changed(config_id, bot_id, user_id)
     if not ok:
         return {"status": 1, "msg": "该用户在此服务下没有绑定", "data": None}
     return {"status": 0, "msg": "ok", "data": {"revoked": True}}

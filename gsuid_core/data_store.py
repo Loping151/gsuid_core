@@ -78,6 +78,14 @@ DIST_EX_PATH = gs_data_path / "dist"
 WEB_SESSIONS_PATH = gs_data_path / "webconsole_sessions.json"
 # 会话管理页的会话偏好：置顶 / 拉黑 / 群备注，纯面板状态，与适配器无关
 CHAT_PREFS_PATH = gs_data_path / "webconsole_chat_prefs.json"
+# 插件选择器偏好：最近使用插件列表与最后编辑插件，纯面板状态
+PLUGIN_PREFS_PATH = gs_data_path / "webconsole_plugin_prefs.json"
+# GitHub 账号连接（Device Flow token，Fernet 加密落盘）
+GITHUB_AUTH_PATH = gs_data_path / "webconsole_github.json"
+# GitHub 仓库 star 数磁盘缓存（跨重启复用，避免频繁重启耗尽匿名 REST 配额）
+GITHUB_STARS_CACHE_PATH = gs_data_path / "webconsole_github_stars.json"
+# 离线插件商店索引快照（仅 {plugin_id: link}，供断网启动识别官方仓与 Fork）
+PLUGIN_STORE_INDEX_CACHE_PATH = gs_data_path / "plugin_store_index.json"
 
 # Live Chat（控制台实时聊天）多文件目录：
 #   identity.json / index.json / conversations/{id}.json

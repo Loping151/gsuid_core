@@ -31,9 +31,6 @@ _SECURITY_OUTPUT_KEYS = [
     "output_firewall_extra_terms",
     "memory_sensitive_extra_terms",
     "render_long_markdown_as_image",
-    "markdown_image_min_chars",
-    "markdown_image_max_width",
-    "history_merge_window",
     "follow_up_window",
     "follow_up_max_total",
     "tool_search_recall",
@@ -138,8 +135,8 @@ async def ops_sessions(_user: Dict = Depends(require_auth)) -> Dict[str, Any]:
         "msg": "ok",
         "data": {
             "count": len(items),
-            "idle_threshold": getattr(registry, "IDLE_THRESHOLD", 1800),
-            "max_ai_history": getattr(registry, "MAX_AI_HISTORY_LENGTH", 30),
+            "idle_threshold": registry.IDLE_THRESHOLD,
+            "max_ai_history": int(_cfg_get("agent_max_history", 15) or 15),
             "items": items,
             "ts": now,
         },
@@ -220,9 +217,21 @@ class IntentRequest(BaseModel):
 @app.post("/api/ops/intent", summary="意图分类试跑", tags=_OPS)
 async def ops_intent(body: IntentRequest, _user: Dict = Depends(require_auth)) -> Dict[str, Any]:
     try:
-        from gsuid_core.ai_core.classifier.mode_classifier import classifier_service
+        from gsuid_core.ai_core.classifier.turn_router import structural_route
 
-        result = await classifier_service.predict_async(body.text.strip())
+        text = body.text.strip()
+        decision = structural_route(text)
+        result = {
+            "text": text,
+            "intent": decision.intent,
+            "conf": 0.6,
+            "reason": decision.source,
+            "memory_intent": decision.memory_intent,
+            "soft_speak": decision.soft_speak,
+            "is_live_lookup": decision.is_live_lookup,
+            "needs_committed_work": decision.needs_committed_work,
+            "source": decision.source,
+        }
         return {"status": 0, "msg": "ok", "data": result}
     except Exception as e:
         return {"status": 1, "msg": str(e), "data": None}
@@ -302,12 +311,10 @@ async def ops_trigger_replay(
         session_id = f"ops:{body.bot_id}:{body.bot_self_id}:group:{body.group_id}"
 
     persona_name = body.persona_name or persona_config_manager.get_persona_for_session(session_id)
-    # get_persona_for_session 可能依赖真实 group——若失败用 global persona
+    # get_persona_for_session 可能依赖真实 group——若失败回退当前通道全局人格
     if persona_name is None:
-        try:
-            persona_name = persona_config_manager.get_global_persona()
-        except Exception:
-            persona_name = None
+        is_private_probe = bool(body.is_private or not body.group_id)
+        persona_name = persona_config_manager.get_fallback_persona(is_private=is_private_probe)
     steps.append(
         {
             "step": "persona_match",
@@ -372,9 +379,21 @@ async def ops_trigger_replay(
     intent = None
     if should_respond and body.text.strip():
         try:
-            from gsuid_core.ai_core.classifier.mode_classifier import classifier_service
+            from gsuid_core.ai_core.classifier.turn_router import structural_route
 
-            intent = await classifier_service.predict_async(body.text.strip())
+            text = body.text.strip()
+            decision = structural_route(text, soft_triggered=soft_triggered)
+            intent = {
+                "text": text,
+                "intent": decision.intent,
+                "conf": 0.6,
+                "reason": decision.source,
+                "memory_intent": decision.memory_intent,
+                "soft_speak": decision.soft_speak,
+                "is_live_lookup": decision.is_live_lookup,
+                "needs_committed_work": decision.needs_committed_work,
+                "source": decision.source,
+            }
             steps.append({"step": "intent", "pass": True, "detail": intent})
         except Exception as e:
             steps.append({"step": "intent", "pass": False, "detail": str(e)})
@@ -406,17 +425,22 @@ async def ops_output_preview(
     body: OutputPreviewRequest,
     _user: Dict = Depends(require_auth),
 ) -> Dict[str, Any]:
-    from gsuid_core.ai_core import output_firewall
-    from gsuid_core.ai_core.utils import (
-        _strip_persona_markdown,
+    from gsuid_core.ai_core.protocol_text import (
         _strip_resource_handles,
-        _normalize_html_linebreaks,
         _strip_tool_call_artifacts,
         _strip_special_control_tokens,
     )
+    from gsuid_core.ai_core.delivery_present import (
+        _strip_persona_markdown,
+        _normalize_html_linebreaks,
+    )
+    from gsuid_core.ai_core.control.outbound_detectors import (
+        inspect_outbound_ooc,
+        is_ooc_firewall_enabled,
+    )
 
     raw = body.text or ""
-    hit = output_firewall.check_ooc(raw, tier=body.tier, user_text=body.user_text or "")
+    hit = inspect_outbound_ooc(raw, tier=body.tier, user_text=body.user_text or "")
     stages: Dict[str, str] = {"raw": raw}
     t1 = _strip_tool_call_artifacts(raw)
     stages["after_strip_tool_call"] = t1
@@ -433,7 +457,7 @@ async def ops_output_preview(
         "status": 0,
         "msg": "ok",
         "data": {
-            "firewall_enabled": output_firewall.is_enabled(),
+            "firewall_enabled": is_ooc_firewall_enabled(),
             "ooc_hit": (None if hit is None else {"category": hit.category, "matched": list(hit.matched)}),
             "stages": stages,
             "final": t5,

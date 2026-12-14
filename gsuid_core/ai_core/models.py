@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, Any, Set, Dict, List, Optional, TypedDict, NotRequired
+from typing import TYPE_CHECKING, Any, Set, Dict, List, Callable, Optional, TypedDict, NotRequired
 from dataclasses import field, dataclass
 
 from gsuid_core.bot import Bot
@@ -8,13 +8,6 @@ if TYPE_CHECKING:
     from pydantic_ai.tools import Tool
 
     from gsuid_core.ai_core.agent_node.tool_scope import ToolScope
-
-
-@dataclass(frozen=True)
-class PendingImage:
-    img_id: str
-    text: str
-    time_str: str
 
 
 @dataclass
@@ -32,8 +25,7 @@ class ToolContext:
     ev: Optional[Event] = None
     extra: Dict[str, Any] = field(default_factory=dict)
     parent_session_id: Optional[str] = None
-    # 渐进式工具暴露：find_tools 本轮命中的工具名集合，RetrievableToolset 每 step 读它
-    # 解析成可调用工具。作用域为单次 run（ToolContext 每轮新建），轮末自然丢弃。
+    # 渐进式工具暴露：find_tools 本轮命中的工具名集合，供 call_tool 与轮内守卫引用。
     dynamic_tool_names: Set[str] = field(default_factory=set)
     # 主人格交互轮：能力代理专属工具名。find_tools 默认不回灌。
     blocked_tool_names: Set[str] = field(default_factory=set)
@@ -43,6 +35,10 @@ class ToolContext:
     allow_user_outbound: bool = True
     # 人格 enabled_tools 作用域快照。find_tools 检索时按它收放；None = 不限。
     tool_scope: Optional["ToolScope"] = None
+    # 多说话人/多事件轮次映射：#seq -> 真实发言人 Event（供 call_tool 按 source_seq 精确切身份与权限）。
+    events_by_seq: Dict[int, Event] = field(default_factory=dict)
+    # 发起本次运行的 Agent 角色类型（如 Chat / ScheduledTask_Exec / Autonomy）。
+    create_by: str = ""
 
 
 class KnowledgeBase(TypedDict):
@@ -103,33 +99,6 @@ class ImageEntity(TypedDict):
     _hash: Optional[str]  # 内容哈希，用于增量更新检测
 
 
-class KnowledgeHash(TypedDict):
-    """知识点哈希值类型"""
-
-    id: str
-    hash: str
-
-
-class ModelInfo(TypedDict):
-    """模型信息类型"""
-
-    title: str
-    content: str
-    tags: List[str]
-
-
-class FunctionDef(TypedDict):
-    name: str
-    description: str
-    # JSON Schema 对象（OpenAI function-calling 的 parameters 字段）
-    parameters: Dict[str, object]
-
-
-class ToolDef(TypedDict):
-    type: str
-    function: FunctionDef
-
-
 # AI 会话日志序列化结构
 # 这三个 TypedDict 是 ``AISessionLogger`` 落盘格式的唯一类型来源
 
@@ -154,19 +123,45 @@ class LinkedAgentRecord(TypedDict):
     linked_at: float
 
 
+class SessionUsageModelUnit(TypedDict):
+    """按模型归并的计价单元（同模型多次调用合并即可线性计价）"""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+
+
+class SessionUsageStats(TypedDict):
+    """单分段 / 整链的 token 用量聚合（``extract_session_usage`` 唯一产出）
+
+    ``runs`` 为计量到的 run 数；``models`` 为按模型归并的计价单元，
+    供 webconsole/前端做费用估算。
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_write_tokens: int
+    runs: int
+    models: List[SessionUsageModelUnit]
+
+
 class SessionLogFileData(TypedDict):
     """AI 会话日志文件的磁盘 JSON 结构（``AISessionLogger._build_data`` 唯一来源）
 
-    字段顺序即落盘顺序：``entries`` 始终在最后，``type_counts`` 在 entries 之前预先
-    持久化，使 webconsole 能只读 entries 之前的元数据头构建摘要（见
-    ``ai_session_logs_api._read_log_header``）。``type_counts`` 标记为 ``NotRequired``
-    仅为兼容历史（升级前落盘）文件——新写入恒包含该字段。
+    字段顺序即落盘顺序：``entries`` 始终在最后，``type_counts`` 与 ``usage`` 在
+    entries 之前预先持久化，使 webconsole 能只读 entries 之前的元数据头构建摘要
+    （见 ``ai_session_logs_api._read_log_header``）。``type_counts`` / ``usage``
+    标记为 ``NotRequired`` 仅为兼容历史（升级前落盘）文件——新写入恒包含这两个字段。
     """
 
     session_id: str
     session_uuid: str
     persona_name: Optional[str]
     create_by: str
+    task_kind: NotRequired[Optional[str]]
     is_subagent: bool
     # 逻辑会话链三元组（同链多分段共享 chain_id）。标记 NotRequired 仅为兼容历史（升级前
     # 落盘）文件——新写入恒包含；读取旧文件缺失时以其 session_uuid 兜底为独立一条链。
@@ -178,6 +173,7 @@ class SessionLogFileData(TypedDict):
     ended_at: Optional[float]
     entry_count: int
     type_counts: NotRequired[Dict[str, int]]
+    usage: NotRequired[SessionUsageStats]
     linked_agents: List[LinkedAgentRecord]
     linked_agent_count: int
     entries: List[SessionLogEntry]
@@ -191,7 +187,7 @@ class ToolBase:
     plugin: str  # 插件名称，core表示核心模块
     tool: "Tool[ToolContext]"
     check_func: Any  # 可选的权限检查函数
-    context_tags: List[str]  # 语境标签，用于语境工具池自动加载
+    context_tags: List[str]  # 语境工具池已移除，仅为兼容保留
     capability_domain: Optional[str]  # C3-d 能力域，用于聚合成自然语言能力清单
     covers: List[str]  # 数据/能力覆盖面陈述，进向量检索文本，供召回与 roster 聚合
     aliases: List[str]  # 领域内同义表述（须带领域前缀，如「领域A·能力X」）
@@ -199,6 +195,10 @@ class ToolBase:
     category: str  # 注册分类；花名册按此跳过主人格调不到的族
     hide_from_main: bool  # visible_to_capability_only：主人格花名册/速览不列
     code_callable: bool  # 模型写的 Python 可否按名 await 本工具
+    check_in_wrapper: bool  # True 表示 wrapper 内部已执行 check_func，call_tool 无需重复执行
+    skip_persist: bool  # True 表示内容已有本地真身，不落 FileOS、不折叠、不回流认知层
+    pm: int  # 所需最低权限值（0=主人/超管，2=管理员，6=普通用户，越小权限越高）
+    pm_resolver: Optional[Callable[[], int]]  # 运行期动态读取所需最低 pm，支持热更
 
     def __init__(
         self,
@@ -215,6 +215,10 @@ class ToolBase:
         category: str = "",
         hide_from_main: bool = False,
         code_callable: bool = True,
+        check_in_wrapper: bool = False,
+        skip_persist: bool = False,
+        pm: int = 6,
+        pm_resolver: Optional[Callable[[], int]] = None,
     ):
         self.name = name
         self.description = description
@@ -229,6 +233,16 @@ class ToolBase:
         self.category = category
         self.hide_from_main = hide_from_main
         self.code_callable = code_callable
+        self.check_in_wrapper = check_in_wrapper
+        self.skip_persist = skip_persist
+        self.pm = pm
+        self.pm_resolver = pm_resolver
+
+    def effective_pm(self) -> int:
+        """返回当前生效的最低权限值，支持运行时权限热更。"""
+        if self.pm_resolver is not None:
+            return self.pm_resolver()
+        return self.pm
 
     @property
     def retrieval_text(self) -> str:

@@ -11,7 +11,33 @@ from zoneinfo import ZoneInfo
 from .mood import get_mood_description
 from .resource import load_persona
 from .settings import get_master_title
-from ..base_prompts import join_framework_constraints
+from ..base_prompts import (
+    FRAMEWORK_CORE_CONSTRAINTS,
+    framework_constraints,
+    join_framework_constraints,
+)
+
+
+def _format_persona_aliases_line(char_name: str) -> str:
+    """把人格配置的额外唤醒词作为稳定别称写进 system，避免模型认不出自己。"""
+    from gsuid_core.ai_core.memory.group_profile import (
+        _normalize_surface_key,
+        collect_persona_surfaces,
+    )
+
+    own_key = _normalize_surface_key(char_name)
+    aliases: list[str] = []
+    seen: set[str] = {own_key} if own_key else set()
+    for surface in collect_persona_surfaces(char_name):
+        key = _normalize_surface_key(surface)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        aliases.append(surface)
+    if not aliases:
+        return ""
+    joined = "、".join(aliases)
+    return f"我的其他称呼：{joined}（群聊或私聊中提到或呼喊这些称呼时，默认都是在叫你，不区分大小写）。"
 
 
 def _render_system_constraints(char_name: str) -> str:
@@ -56,6 +82,9 @@ async def build_persona_prompt(
         完整的角色扮演prompt字符串
     """
     persona_content = await load_persona(char_name)
+    aliases_line = _format_persona_aliases_line(char_name)
+    if aliases_line:
+        persona_content += f"\n{aliases_line}"
     from gsuid_core.ai_core.persona.appearance import load_appearance_line
 
     appearance = load_appearance_line(char_name)
@@ -83,9 +112,20 @@ async def build_persona_prompt(
     # 精确到分的当前时间已由 user_message 侧补上。不经 buildin_tools，避免拼装人设时注册整库工具。
     current_date = clock_date or datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y年%m月%d日")
 
-    # 稳定前缀：人设 + 合规 + 工具编排。正文来自该人格绑定的提示词组。
+    # 稳定前缀：人设 + 合规 + 工具编排。仅在默认系统约束与默认框架底线均未改写时跳过重复拼接；
+    # 任一方被自定义提示词组修改时仍附 framework_core，确保框架底线不静默丢失。
+    from gsuid_core.ai_core.prompt_group.store import effective_text
+    from gsuid_core.ai_core.prompt_group.catalog import default_body
+
     role = render_prompt(char_name, "role_playing_start")
-    constraints = join_framework_constraints(char_name, _render_system_constraints(char_name))
+    sys_constraints = _render_system_constraints(char_name)
+    fw_block = framework_constraints(char_name)
+    default_sys = effective_text(char_name, "system_constraints").strip() == default_body("system_constraints").strip()
+    default_fw = fw_block == FRAMEWORK_CORE_CONSTRAINTS.strip()
+    if fw_block and not (default_sys and default_fw):
+        constraints = join_framework_constraints(char_name, sys_constraints)
+    else:
+        constraints = sys_constraints
     tools = render_prompt(char_name, "tool_orchestration")
     date_line = render_prompt(char_name, "date_line", date=current_date)
     from gsuid_core.ai_core.meme.vocab import SCENE_WORDS, EMOTION_WORDS, join_words
@@ -101,10 +141,18 @@ async def build_persona_prompt(
             scene_words=join_words(SCENE_WORDS),
             meme_frequency=resolve_meme_frequency_line(char_name),
         )
+    from gsuid_core.ai_core.content_guard import UNTRUSTED_LEGEND
+
     prompt = join_around_card(
         join_prompt_parts(role),
         persona_content,
-        join_prompt_parts(constraints, tools, meme_protocol, date_line),
+        join_prompt_parts(
+            constraints,
+            "" if UNTRUSTED_LEGEND in constraints else UNTRUSTED_LEGEND,
+            tools,
+            meme_protocol,
+            date_line,
+        ),
     )
 
     # 能力代理花名册：进 system 可缓存，避免每轮塞进 user 侧
@@ -117,6 +165,13 @@ async def build_persona_prompt(
     if roster:
         heading = render_prompt(char_name, "capability_heading")
         prompt += f"\n\n{heading}\n{roster}"
+
+    # 技能索引进稳定前缀：仅纳入已启用技能，替代原英文 SkillsToolset 隐式指令。
+    from gsuid_core.ai_core.skills import get_enabled_skills, format_skills_index
+
+    skills_index = format_skills_index(get_enabled_skills())
+    if skills_index:
+        prompt += f"\n\n{skills_index}"
 
     from gsuid_core.ai_core.prompt_group.catalog import RENDER_CLAUSE_WHEN_ALLOWED
 

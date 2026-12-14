@@ -8,61 +8,62 @@ from typing import Sequence
 
 from sqlalchemy.exc import SQLAlchemyError
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai.messages import TextPart, ModelMessage, ModelResponse
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
-from gsuid_core.ai_core import interaction_scaffold
-from gsuid_core.ai_core.const import (
-    _PROGRESSIVE_TOOLS_SKIP_INTENTS,
-)
-from gsuid_core.ai_core.utils import (
-    _truncate_message_for_log,
-    notify_master_of_budget_block,
-)
+from gsuid_core.ai_core import wall_clock, interaction_scaffold
 from gsuid_core.ai_core.models import ToolContext
+from gsuid_core.ai_core.agent_errors import notify_master_of_budget_block
 from gsuid_core.ai_core.control.lines import UNMET_TOOL_REMINDER
 from gsuid_core.ai_core.agent_run.host import RunOnceHost
-from gsuid_core.ai_core.persona.config import ASIDE_MODE
 from gsuid_core.ai_core.agent_run.state import (
     BUDGET_GATE_PASS,
     RunOnceState,
 )
+from gsuid_core.ai_core.history_compact import _truncate_message_for_log
 from gsuid_core.ai_core.persona.prompts import INNER_OS_MARKER
 from gsuid_core.ai_core.agent_run.support import (
     _STATUS_INQUIRY_HINT,
     _INTERACTIVE_CREATE_BY,
     _append_user_text,
+    request_limit_for,
     _capability_exclusive_tool_names,
     _ensure_session_anchor_on_first_user,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.control.directive import DISPUTE_EXTRA_KEY, is_control_envelope
-from gsuid_core.ai_core.agent_run.budget_ctx import _current_budget_scope
-from gsuid_core.ai_core.agent_run.request_limit import request_limit_for
-from gsuid_core.ai_core.agent_run.speech_policy import (
+from gsuid_core.ai_core.control.directive import is_control_envelope
+from gsuid_core.ai_core.agent_run.budget_ctx import (
+    get_user_turn_id,
+    set_user_turn_id,
+    _current_budget_scope,
+)
+from gsuid_core.ai_core.persona.config_rules import ASIDE_MODE
+from gsuid_core.ai_core.agent_run.speech_policy import resolve_speech_policy
+from gsuid_core.ai_core.control.outbound_detectors import (
     spoken_user_body_len,
-    resolve_speech_policy,
     looks_like_status_inquiry,
 )
-from gsuid_core.ai_core.agent_run.user_turn_ctx import get_user_turn_id, set_user_turn_id
 
 
-def _ephemeral_system_block(text: str) -> str:
-    """入史前按行剥（系统：）。动态清单不能留在持久 user turn 里。"""
-    lines: list[str] = []
-    for ln in text.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        if s.startswith("（系统："):
-            lines.append(s)
-        else:
-            lines.append(f"（系统：{s}）")
-    return "\n".join(lines)
+def _journal_delta_in_recent_history(delta_text: str, history: Sequence[ModelMessage]) -> bool:
+    """若「刚刚经历」各分条正文均已在最近 2 条 ModelResponse 中出现，跳过重复注入。"""
+    inner = delta_text.removeprefix("（系统提示：刚刚经历：").rstrip("）)").strip()
+    needles = [(seg.split("] ", 1)[1] if "] " in seg else seg).strip()[:24] for seg in inner.split("；") if seg.strip()]
+    needles = [n for n in needles if len(n) >= 8]
+    if not needles:
+        return False
+    recent_texts = [
+        p.content
+        for m in [m for m in history if isinstance(m, ModelResponse)][-2:]
+        for p in m.parts
+        if isinstance(p, TextPart)
+    ]
+    return all(any(n in txt for txt in recent_texts) for n in needles)
 
 
-class PreparePhase(RunOnceHost):
-    async def _run_once_budget_gate(self, st: RunOnceState) -> object:
+class PreparePhase:
+    async def _run_once_budget_gate(self: RunOnceHost, st: RunOnceState) -> object:
         """预算闸门：超额返回早退值；放行返回 ``BUDGET_GATE_PASS``。"""
         # ============ 预算闸门 + scope 解析（统一入口）============
         # 仅 st.budget_gate=True 的自主入口在此早退；放行/未启用/豁免均零额外开销。
@@ -105,7 +106,7 @@ class PreparePhase(RunOnceHost):
 
         return BUDGET_GATE_PASS
 
-    def _run_once_init_state(self, st: RunOnceState) -> None:
+    def _run_once_init_state(self: RunOnceHost, st: RunOnceState) -> None:
         """scope 绑定、环内可变状态、limits、ToolContext。"""
         # 提前到 try 前设置归属 scope：使本次 run 期间未显式绑定 scope 的嵌套 LLM 调用（含
         # _prepare_user_message 的图片理解）都按此记账；finally 还原，泄漏至多止于本 task。
@@ -120,6 +121,7 @@ class PreparePhase(RunOnceHost):
         self._last_attempt_pending_async = False
         self._last_attempt_effectual_mutate = False
         self._last_attempt_has_status_tool = False
+        self._last_attempt_tool_outcomes = (frozenset(), frozenset())
         self._last_attempt_thinking = ""
         # 出戏防火墙拦下的文本段（§D.4）：iter 结束后走"提醒→重说→放行"闭环
         st.ooc_blocked = []
@@ -149,18 +151,18 @@ class PreparePhase(RunOnceHost):
 
         reset_run_image_delivered()
         st.has_status_tool_call = False
-        st.presentation_mismatch = False
         st.presentation_withheld = []
         st.presentation_withheld_reasons = []
-        st.wait_comfort_sent = False
         st.in_flight_short = False
-        st.render_ack_seen = False
 
-        # 思考轮只看 create_by。max_iterations 参数不再改这一限。
-        st.limits = UsageLimits(request_limit=request_limit_for(self.create_by))
+        # 思考轮按 create_by 分档；传入正整数 max_iterations 时仅收紧上限（不放宽）。
+        st.limits = UsageLimits(request_limit=request_limit_for(self.create_by, self.max_iterations))
 
-        # 记录开始时间用于延迟统计
+        # 记录开始时间用于延迟统计与墙钟预算
         st.start_time = time.time()
+        st.wall_acc, st.wall_token = wall_clock.install_clock()
+        st.wall_nudge_request = 0
+        st.wall_timed_out = False
 
         logger.info(i18n_t("log.agent.run_start_started"))
         # st.turn_id：本轮 Agent Run 的唯一标识（= agent_run_id），写入 ToolContext.extra
@@ -192,13 +194,14 @@ class PreparePhase(RunOnceHost):
             "turn_id": st.turn_id,
             "agent_run_id": st.turn_id,
             "run_sent_texts": self._run_sent_texts,
+            "run_sent_order": self._run_sent_order,
+            "sent_user_ids": set(),
             "read_image_ids": self.read_image_ids,
             "disable_direct_image_injection": self._disable_direct_image_in_run,
-            # 同引用透传：纠正轮里 dispute_directive 的申辩要能被外层 settle 读到
-            DISPUTE_EXTRA_KEY: self._run_disputes,
             "speech_policy": "free",
             "has_status_tool": False,
             "parent_create_by": self.create_by,
+            "return_mode": st.return_mode,
             MODEL_DECLARES_VIDEO_KEY: self._model_declares_video(),
         }
         # 记录原始用户问题，供话术策略与后续总结共用
@@ -207,15 +210,6 @@ class PreparePhase(RunOnceHost):
             st.last_user_question = st.user_message.strip()
         elif isinstance(st.user_message, Sequence):
             st.last_user_question = "\n".join(item for item in st.user_message if isinstance(item, str)).strip()
-        if st.ev is not None and not (st.ev.image_id_list or st.ev.image_id):
-            if "待读图片ID:" in st.last_user_question:
-                st.run_extra["pending_unread_images"] = True
-            else:
-                from gsuid_core.ai_core.turn_pipeline import extract_pending_unread_images
-
-                _pending = extract_pending_unread_images(st.ev, self.read_image_ids)
-                if _pending:
-                    st.run_extra["pending_unread_images"] = _pending
         if self.persona_name:
             st.run_extra["persona_name"] = self.persona_name
         if st.user_turn_id:
@@ -237,6 +231,7 @@ class PreparePhase(RunOnceHost):
             _probe_for_policy,
             has_active_task=st.has_active_task,
         )
+        st.run_extra["is_framework"] = st.fw_msg
         st.speech_policy = resolve_speech_policy(
             is_framework=st.fw_msg,
             fake_done_retry=st.fake_done_retry,
@@ -250,12 +245,19 @@ class PreparePhase(RunOnceHost):
             from gsuid_core.ai_core.outbound import remember_outbound_topic
 
             st.run_extra["delivery_wake"] = True
+            if _probe_for_policy.lstrip().startswith("[框架·任务未完成]"):
+                st.run_extra["delivery_failed"] = True
             remember_outbound_topic(st.run_extra, _probe_for_policy)
-            if "主图：`" in _probe_for_policy:
+            if (
+                "主图：`" in _probe_for_policy
+                or "图片，资源ID:" in _probe_for_policy
+                or "[已生成图片，资源ID:" in _probe_for_policy
+            ):
                 st.run_extra["delivery_has_image"] = True
         st.in_flight_short = (not st.fw_msg) and st.has_active_task and spoken_user_body_len(_probe_for_policy) <= 48
-        if self.route_decision is not None:
-            st.run_extra["memory_intent"] = self.route_decision.memory_intent
+        from gsuid_core.ai_core.inbox.turn import current_turn
+
+        _active_turn = current_turn()
         st.context = ToolContext(
             bot=st.bot,
             ev=st.ev,
@@ -265,11 +267,13 @@ class PreparePhase(RunOnceHost):
             parent_session_id=self.session_id,
             blocked_tool_names=st.blocked_exclusive,
             allow_user_outbound=st.allow_outbound,
+            events_by_seq=_active_turn.events_by_seq if _active_turn is not None else {},
+            create_by=self.create_by,
         )
 
-    async def _run_once_prepare_user_message(self, st: RunOnceState) -> None:
+    async def _run_once_prepare_user_message(self: RunOnceHost, st: RunOnceState) -> None:
         """用户消息外壳 / RAG / DS / 无工具提醒 / 脚手架 hints / session log。"""
-        from gsuid_core.ai_core.utils import mention_names_in_text
+        from gsuid_core.ai_core.delivery import mention_names_in_text
 
         st.run_extra["mention_names"] = mention_names_in_text(st.last_user_question)
 
@@ -284,7 +288,7 @@ class PreparePhase(RunOnceHost):
         # history：框架注入的 UserPrompt 整段剥掉（不进 B 轨，避免被当成群友）
         # 真人轮才 lean 成精简发言
         if st.fw_msg:
-            from gsuid_core.ai_core.utils import lean_delivery_frame
+            from gsuid_core.ai_core.history_compact import lean_delivery_frame
 
             st.lean_user_message = lean_delivery_frame(st.user_message) if isinstance(st.user_message, str) else ""
         else:
@@ -300,7 +304,6 @@ class PreparePhase(RunOnceHost):
         st.addr_gated = False
         st.followup_detected = False
         st.tg = st.turn_graph
-        st.cheap = st.cheap_gate
         if self.create_by in _INTERACTIVE_CREATE_BY and not st.fw_msg and st.stats_chat_type != ASIDE_MODE:
             _cur_text = st.last_user_question
             _probe = st.ev.raw_text if st.ev is not None and st.ev.raw_text else st.last_user_question
@@ -315,8 +318,8 @@ class PreparePhase(RunOnceHost):
                 _has_reply = bool(st.ev.reply or st.ev.reply_id) if st.ev is not None else False
                 from gsuid_core.ai_core.outbound import inspect_quote_relation
 
-                is_rep_bot, is_bystander_q, is_stale_q = (
-                    inspect_quote_relation(st.ev) if st.ev is not None else (None, False, False)
+                is_rep_bot, is_bystander_q, is_stale_q, quoted_ch = (
+                    inspect_quote_relation(st.ev) if st.ev is not None else (None, False, False, "")
                 )
                 st.tg = interaction_scaffold.build_turn_graph(
                     _probe or _cur_text,
@@ -326,60 +329,27 @@ class PreparePhase(RunOnceHost):
                     primary_speaker=_spk0,
                     recent=_recent,
                     recent_tool_call=interaction_scaffold.has_recent_tool_call(self.history),
-                    followup_max_len=int(ai_config.get_config("scaffold_followup_max_len").data),
-                    ambient_max_len=int(ai_config.get_config("scaffold_ambient_max_len").data),
                     has_reply=_has_reply,
                     at_bot=bool(st.ev.at_bot) if st.ev is not None else False,
+                    has_at_other=bool(
+                        st.ev is not None
+                        and st.ev.group_id
+                        and not st.ev.at_bot
+                        and any(str(uid) != str(st.ev.bot_self_id) for uid in st.ev.at_list)
+                    ),
                     is_reply_to_bot=is_rep_bot,
                     is_bystander_quote=is_bystander_q,
                     is_stale_quote=is_stale_q,
-                )
-            if st.cheap is None:
-                st.cheap = interaction_scaffold.decide_cheap_gate(
-                    st.tg, has_active_task=st.has_active_task, intent=str(st.intent or "")
+                    quoted_channel=quoted_ch,
                 )
             st.addr_gated = bool(st.tg.address_gated)
             st.followup_detected = bool(st.tg.needs_task_tools)
             st.run_extra["turn_followup"] = st.followup_detected
-            from gsuid_core.ai_core.buildin_tools.visibility import (
-                SCHED_CREATE_OK_KEY,
-                SCHED_MUTATE_OK_KEY,
-                sched_tool_visibility,
-            )
-
-            _has_sched = False
-            if st.ev is not None and st.ev.user_id:
-                from gsuid_core.ai_core.tool_state_signals import user_has_active_schedules
-
-                _has_sched = await user_has_active_schedules(st.ev.user_id)
-            _manage_form = interaction_scaffold.is_manage_ellipsis_form(st.tg.message_text)
-            _create_ok, _mutate_ok = sched_tool_visibility(
-                is_group=bool(st.tg.is_group),
-                address_gated=st.addr_gated,
-                call_to_self=bool(st.tg.call_to_self),
-                followup_detected=st.followup_detected,
-                has_active_schedules=_has_sched,
-                manage_form=_manage_form,
-            )
-            st.run_extra[SCHED_CREATE_OK_KEY] = _create_ok
-            st.run_extra[SCHED_MUTATE_OK_KEY] = _mutate_ok
-            from gsuid_core.ai_core.buildin_tools.visibility import visibility_user_hint
-
-            _vh = visibility_user_hint(
-                is_group=bool(st.tg.is_group),
-                call_to_self=bool(st.tg.call_to_self),
-                followup_detected=st.followup_detected,
-                create_ok=_create_ok,
-            )
-            if _vh:
-                st.final_user_message = _append_user_text(st.final_user_message, f"\n{_vh}")
             _hints = interaction_scaffold.scaffold_hints_from_graph(
                 st.tg,
-                cheap=st.cheap,
                 speaker_recall=self.dynamic_tools is not False,
                 intent=str(st.intent or ""),
                 persona_name=self.persona_name,
-                route_decision=self.route_decision,
             )
             # C-2：≥2 且比上轮增加才保留漂移提醒（hints 里可能已有，按计数裁）
             _pushes = st.tg.style_push_count
@@ -396,12 +366,7 @@ class PreparePhase(RunOnceHost):
             for _h in _hints:
                 st.final_user_message = _append_user_text(st.final_user_message, _h)
             _skip_nudge = bool(st.tg.is_group) and (not st.tg.call_to_self or st.tg.quoted_tome or st.addr_gated)
-            if (
-                not _skip_nudge
-                and self.create_by in ["Chat", "Agent"]
-                and self._unmet_tool_promise
-                and st.intent not in _PROGRESSIVE_TOOLS_SKIP_INTENTS
-            ):
+            if not _skip_nudge and self.create_by in ["Chat", "Agent"] and self._unmet_tool_promise:
                 st.final_user_message = _append_user_text(st.final_user_message, UNMET_TOOL_REMINDER)
                 logger.debug(i18n_t("log.agent.forced_nudge_consecutive_turns"))
 
@@ -430,35 +395,46 @@ class PreparePhase(RunOnceHost):
         if st.tools is None:
             st.tools = []
 
-    def _inject_deepseek_rp_marker(self, st: RunOnceState) -> None:
+    def _inject_deepseek_rp_marker(self: RunOnceHost, st: RunOnceState) -> None:
         if self.create_by not in ("Chat", "Agent"):
             return
         marker = INNER_OS_MARKER if ai_config.get_config("enable_deepseek_rp").data else ""
         persona_name = self.persona_name or ""
-        group_id = st.ev.group_id if st.ev is not None else None
-        st.final_user_message, st.lean_user_message, where, latest_ts = _ensure_session_anchor_on_first_user(
+        group_id = st.ev.group_id if (st.ev is not None and st.ev.user_type != "direct") else None
+        user_id = st.ev.user_id if st.ev is not None else None
+        st.final_user_message, st.lean_user_message, where, _ = _ensure_session_anchor_on_first_user(
             self.history,
             st.final_user_message,
             st.lean_user_message,
-            persona_name=persona_name,
-            group_id=group_id,
             marker=marker,
             is_framework=st.fw_msg,
+            force_reanchor=self._session_anchor_due,
         )
-        if where in ("history", "current"):
-            if latest_ts > 0.0:
-                self._anchor_journal_ts = latest_ts
-            if marker:
-                logger.info(i18n_t("log.agent.ds_inject"))
-        elif where == "already" and persona_name and not st.fw_msg:
-            from gsuid_core.ai_core.journal.manager import read_journal_for_context
+        if not st.fw_msg and self._session_anchor_due:
+            self._session_anchor_due = False
+        if where in ("history", "current") and marker:
+            logger.info(i18n_t("log.agent.ds_inject"))
 
-            since_ts = self._anchor_journal_ts if self._anchor_journal_ts > 0.0 else 0.01
-            delta_text, latest_ts = read_journal_for_context(
-                persona_name,
-                current_group_id=group_id,
-                since_ts=since_ts,
-            )
-            if delta_text:
-                st.final_user_message = _append_user_text(st.final_user_message, f"\n{delta_text}")
-                self._anchor_journal_ts = latest_ts
+        if not persona_name or st.fw_msg:
+            return
+        # 生活手账基线已在建会话时固化进 system_prompt；仅在中途分片有新写入时补 1 行增量。
+        if self._anchor_journal_ts <= 0.0:
+            self._anchor_journal_ts = time.time()
+            return
+        from gsuid_core.ai_core.inbox.turn import current_turn
+        from gsuid_core.ai_core.journal.manager import read_journal_for_context
+
+        since_ts = self._anchor_journal_ts
+        _turn = current_turn()
+        _targets = [e.item.user_id for e in _turn.entries] if _turn is not None else None
+        delta_text, latest_ts = read_journal_for_context(
+            persona_name,
+            current_group_id=group_id,
+            current_user_id=user_id,
+            since_ts=since_ts,
+            turn_target_uids=_targets,
+        )
+        if latest_ts > since_ts:
+            self._anchor_journal_ts = latest_ts
+        if delta_text and not _journal_delta_in_recent_history(delta_text, self.history):
+            st.final_user_message = _append_user_text(st.final_user_message, f"\n{delta_text}")

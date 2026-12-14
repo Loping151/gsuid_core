@@ -5,8 +5,8 @@
 
 1. 节点门：``master_only`` 或白名单含高危工具的节点，非主人不能 ``create_subagent`` /
    ``register_kanban_task`` / 重派；执行器在跑起来之前再拦一次。
-2. 工具门：``execute_file`` / ``execute_shell_command`` / ``run_command`` /
-   ``run_skill_script`` 无论主人格还是子代理，非主人或没有 Event 都拒绝。
+2. 工具门：``run_command`` / ``run_skill_script`` 无论主人格还是子代理，
+   非主人或没有 Event 都拒绝。
    子代理装配时会把这些名字从工具列表剥掉；Agent 的 ``wrap_tool_execute``
    在函数体之前再拦一次，技能脚本也走这道门。
 """
@@ -23,13 +23,12 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.utils import _is_master_user
 from gsuid_core.ai_core.models import ToolContext
+from gsuid_core.ai_core.control.lines import TOOLS_EXECUTION_GATED_DENY
 from gsuid_core.ai_core.agent_node.models import AgentNode
 
-# 会在宿主上跑代码或 shell 的工具。写文件不算：没执行入口就落在沙盒里。
+# 会在宿主上跑脚本或 shell 的工具。写文件不算：没执行入口就落在沙盒里。
 HIGH_RISK_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "execute_file",
-        "execute_shell_command",
         "run_command",
         "run_skill_script",
     }
@@ -37,6 +36,7 @@ HIGH_RISK_TOOL_NAMES: frozenset[str] = frozenset(
 
 MASTER_ONLY_NODE_DENY = "🚫 该能力代理仅主人可触发。"
 HIGH_RISK_TOOL_DENY = "🚫 高危工具仅主人可执行，已拒绝。"
+TOOLS_EXECUTION_GATED_KEY = "tools_execution_gated"
 
 
 class _NamedTool(Protocol):
@@ -92,6 +92,13 @@ def check_high_risk_operator(ev: Optional[Event]) -> tuple[bool, str]:
     return False, _log_high_risk_refuse(ev)
 
 
+def check_pm(ev: Event) -> tuple[bool, str]:
+    """检查用户是否为管理员。"""
+    if ev.user_pm == 0:
+        return True, "✅ 您是管理员，为你进行操作！"
+    return False, "🚫 您不是管理员，权限不足，无法执行此操作！"
+
+
 def high_risk_block(ev: Optional[Event], tool_name: str) -> Optional[str]:
     """高危工具且调用人不是主人时返回拒绝文案，否则 None。"""
     if tool_name not in HIGH_RISK_TOOL_NAMES or event_is_master(ev):
@@ -105,13 +112,6 @@ def _event_from_deps(deps: object) -> Optional[Event]:
     return None
 
 
-def skill_tool_visible(ctx: RunContext[object], tool_def: ToolDefinition) -> bool:
-    """技能工具集过滤器：非主人看不见 ``run_skill_script``，其余技能工具保留。"""
-    if tool_def.name not in HIGH_RISK_TOOL_NAMES:
-        return True
-    return event_is_master(_event_from_deps(ctx.deps))
-
-
 async def block_high_risk_execute(
     ctx: RunContext[object],
     *,
@@ -120,8 +120,14 @@ async def block_high_risk_execute(
     args: ValidatedToolArgs,
     handler: WrapToolExecuteHandler,
 ) -> object:
-    """``wrap_tool_execute``：非主人的高危调用不进入工具函数。"""
+    """``wrap_tool_execute``：非主人的高危调用或寻址门/旁白轮次不进入工具函数。"""
+    if isinstance(ctx.deps, ToolContext) and (
+        TOOLS_EXECUTION_GATED_KEY in ctx.deps.extra and bool(ctx.deps.extra[TOOLS_EXECUTION_GATED_KEY])
+    ):
+        return TOOLS_EXECUTION_GATED_DENY
     name = (call.tool_name or tool_def.name or "").strip()
+    if isinstance(ctx.deps, ToolContext) and name in ctx.deps.blocked_tool_names:
+        return f"⚠️ 工具 `{name}` 在当前会话被禁用。"
     denied = high_risk_block(_event_from_deps(ctx.deps), name)
     if denied is not None:
         return denied

@@ -22,6 +22,7 @@ from datetime import datetime
 
 from sqlmodel import Field, SQLModel, col, select, update
 from sqlalchemy import Text, Column, or_, func
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.dialects.postgresql import JSON
@@ -174,6 +175,12 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
     # 必须随任务持久化：Kanban 执行体由 _build_event 重建 Event 后，pm 门控工具
     user_pm: int = Field(default=6)
 
+    # 触发来源审计（创建时固化；历史任务为空，绝不回填猜测）
+    # source: chat / autonomy / proactive / scheduled_task / subagent / kanban / webconsole / recurring / other
+    trigger_source: str = Field(default="", max_length=32)
+    trigger_actor: str = Field(default="", max_length=128)
+    trigger_ref: str = Field(default="", max_length=128)
+
     # 授权播报白名单（群号 / 用户号列表）；空表示仅回送 owner
     broadcast_targets: list = Field(default_factory=list, sa_column=Column(JSON, nullable=False))
     # 复盘累积区（任务树终结后由调用方追加）
@@ -263,13 +270,34 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         return task
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_id(cls, session: AsyncSession, task_id: str) -> Optional["AIAgentTask"]:
         result = await session.execute(select(cls).where(col(cls.id) == task_id))
         return result.scalar_one_or_none()
 
     @classmethod
-    @with_session
+    @with_read_session
+    async def get_root_by_ordinal(
+        cls,
+        session: AsyncSession,
+        ordinal: int,
+        *,
+        owner_user_id: str = "",
+        session_id: str = "",
+    ) -> Optional["AIAgentTask"]:
+        stmt = select(cls).where(col(cls.node_kind) == "root", col(cls.ordinal) == ordinal)
+        if owner_user_id:
+            stmt = stmt.where(col(cls.owner_user_id) == owner_user_id)
+        elif session_id:
+            stmt = stmt.where(col(cls.session_id) == session_id)
+        else:
+            return None
+        stmt = stmt.order_by(col(cls.updated_at).desc()).limit(1)
+        result = await session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    @classmethod
+    @with_read_session
     async def list_for_owner(
         cls,
         session: AsyncSession,
@@ -293,7 +321,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def list_by_status(cls, session: AsyncSession, *statuses: str) -> List["AIAgentTask"]:
         result = await session.execute(select(cls).where(col(cls.status).in_(statuses)))
         return list(result.scalars().all())
@@ -330,6 +358,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         group_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         status: Optional[str] = None,
+        trigger_source: Optional[str] = None,
     ) -> List[ColumnElement[bool]]:
         """看板 / 批量删除共用的根任务筛选。空字符串与 None 都不约束该列。"""
         clauses: List[ColumnElement[bool]] = [col(cls.node_kind) == "root"]
@@ -343,6 +372,8 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
             clauses.append(col(cls.owner_user_id) == owner_user_id)
         if status:
             clauses.append(col(cls.status) == status)
+        if trigger_source:
+            clauses.append(col(cls.trigger_source) == trigger_source)
         return clauses
 
     @classmethod
@@ -356,6 +387,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
         group_id: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         status: Optional[str] = None,
+        trigger_source: Optional[str] = None,
         include_children: bool = True,
     ) -> tuple[Sequence["AIAgentTask"], Dict[str, List["AIAgentTask"]]]:
         """一次读出看板的根任务和子任务。筛选只作用在根任务上。
@@ -370,6 +402,7 @@ class AIAgentTask(_PlanCRUD, SQLModel, table=True):
                 group_id=group_id,
                 owner_user_id=owner_user_id,
                 status=status,
+                trigger_source=trigger_source,
             )
 
         root_result = await session.execute(select(cls).where(*clauses()).order_by(col(cls.updated_at).desc()))
@@ -405,7 +438,7 @@ def classify_task_node_role(task: AIAgentTask, children_count: int = 0) -> TaskN
 class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
     """任务事件日志表。表名自动推导为 ``aiagenttasklog``。
 
-    event_type 取值：plan_created / step_started / step_done / step_failed /
+    event_type 取值：plan_created / trigger / step_started / step_done / step_failed /
     decision / broadcast / review / approval / workspace_violation。
     """
 
@@ -429,7 +462,7 @@ class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
         session.add(cls(task_id=task_id, event_type=event_type, content=content[:4000], step_id=step_id))
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_for_task(
         cls,
         session: AsyncSession,
@@ -441,9 +474,26 @@ class AIAgentTaskLog(_PlanCRUD, SQLModel, table=True):
         )
         return list(result.scalars().all())
 
+    @classmethod
+    @with_read_session
+    async def count_by_event(
+        cls,
+        session: AsyncSession,
+        task_id: str,
+        event_type: str,
+    ) -> int:
+        stmt = (
+            select(func.count())
+            .select_from(cls)
+            .where(col(cls.task_id) == task_id)
+            .where(col(cls.event_type) == event_type)
+        )
+        row = await session.execute(stmt)
+        return int(row.scalar_one() or 0)
 
-# Artifact 类型；workspace_file 由命令执行后扫描 workspace 变更登记
-ARTIFACT_KINDS = ("output", "workspace_file", "log", "report", "patch")
+
+# Artifact 类型；workspace_file 由工作区写入/上传登记；draft 为重渲作废草稿
+ARTIFACT_KINDS = ("output", "workspace_file", "log", "report", "patch", "draft")
 
 
 class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
@@ -478,26 +528,59 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
     expires_at: Optional[datetime] = Field(default=None, index=True)
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_id(cls, session: AsyncSession, res_id: str) -> Optional["AIAgentArtifact"]:
         result = await session.execute(select(cls).where(col(cls.id) == res_id))
         return result.scalar_one_or_none()
 
     @classmethod
-    @with_session
-    async def list_for_root(cls, session: AsyncSession, root_task_id: str) -> List["AIAgentArtifact"]:
-        result = await session.execute(
-            select(cls).where(col(cls.root_task_id) == root_task_id).order_by(col(cls.created_at).asc())
-        )
+    @with_read_session
+    async def list_for_root(
+        cls,
+        session: AsyncSession,
+        root_task_id: str,
+        *,
+        include_drafts: bool = False,
+    ) -> List["AIAgentArtifact"]:
+        stmt = select(cls).where(col(cls.root_task_id) == root_task_id)
+        if not include_drafts:
+            stmt = stmt.where(col(cls.artifact_kind) != "draft")
+        result = await session.execute(stmt.order_by(col(cls.created_at).asc()))
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_for_task(
+        cls,
+        session: AsyncSession,
+        task_id: str,
+        *,
+        include_drafts: bool = False,
+    ) -> List["AIAgentArtifact"]:
+        stmt = select(cls).where(col(cls.task_id) == task_id)
+        if not include_drafts:
+            stmt = stmt.where(col(cls.artifact_kind) != "draft")
+        result = await session.execute(stmt.order_by(col(cls.created_at).asc()))
         return list(result.scalars().all())
 
     @classmethod
     @with_session
-    async def list_for_task(cls, session: AsyncSession, task_id: str) -> List["AIAgentArtifact"]:
-        result = await session.execute(
-            select(cls).where(col(cls.task_id) == task_id).order_by(col(cls.created_at).asc())
+    async def demote_prior_image_outputs(cls, session: AsyncSession, task_id: str, keep_id: str) -> int:
+        """同任务重渲出图时，把先前 output 图片降级为 draft（保留落盘供复核，不参与交付）。"""
+        if not task_id or not keep_id:
+            return 0
+        stmt = (
+            update(cls)
+            .where(
+                col(cls.task_id) == task_id,
+                col(cls.id) != keep_id,
+                col(cls.artifact_kind) == "output",
+                col(cls.mime).like("image/%"),
+            )
+            .values(artifact_kind="draft")
         )
-        return list(result.scalars().all())
+        result = await session.execute(stmt)
+        return result.rowcount if isinstance(result, CursorResult) else 0
 
     @classmethod
     @with_read_session
@@ -507,6 +590,7 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         *,
         task_id: str | None = None,
         root_task_id: str | None = None,
+        from_profile: str | None = None,
         include_expired: bool = False,
         limit: int = 500,
         offset: int = 0,
@@ -519,6 +603,8 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
             filters.append(col(cls.task_id) == task_id)
         elif root_task_id:
             filters.append(col(cls.root_task_id) == root_task_id)
+        if from_profile:
+            filters.append(col(cls.from_profile) == from_profile)
         if not include_expired:
             filters.append(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
 
@@ -535,21 +621,44 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         return list(result.scalars().all()), total
 
     @classmethod
-    @with_session
+    @with_read_session
+    async def list_from_profiles(
+        cls,
+        session: AsyncSession,
+        *,
+        include_expired: bool = False,
+    ) -> List[tuple[str, int]]:
+        """产出物的 From 去重列表（附条数），供控制台筛选下拉。"""
+        now = datetime.now()
+        stmt = select(col(cls.from_profile), func.count())
+        if not include_expired:
+            stmt = stmt.where(or_(col(cls.expires_at).is_(None), col(cls.expires_at) >= now))
+        stmt = stmt.group_by(col(cls.from_profile))
+        rows = await session.execute(stmt)
+        return sorted(
+            ((str(profile or ""), int(count)) for profile, count in rows.all()),
+            key=lambda item: (-item[1], item[0]),
+        )
+
+    @classmethod
+    @with_read_session
     async def list_recent_for_root(
         cls,
         session: AsyncSession,
         root_task_id: str,
         limit: int = 1,
+        *,
+        include_drafts: bool = False,
     ) -> List["AIAgentArtifact"]:
         """按 created_at 倒序拉最近 N 条 artifact——给主人格"追问溯源"用。"""
-        result = await session.execute(
-            select(cls).where(col(cls.root_task_id) == root_task_id).order_by(col(cls.created_at).desc()).limit(limit)
-        )
+        stmt = select(cls).where(col(cls.root_task_id) == root_task_id)
+        if not include_drafts:
+            stmt = stmt.where(col(cls.artifact_kind) != "draft")
+        result = await session.execute(stmt.order_by(col(cls.created_at).desc()).limit(limit))
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def search_recent_for_owner(
         cls,
         session: AsyncSession,
@@ -569,7 +678,7 @@ class AIAgentArtifact(_PlanCRUD, SQLModel, table=True):
         owner_tasks = select(col(AIAgentTask.root_task_id)).where(col(AIAgentTask.owner_user_id) == owner_user_id)
         if group_id:
             owner_tasks = owner_tasks.where(col(AIAgentTask.group_id) == group_id)
-        stmt = select(cls).where(col(cls.root_task_id).in_(owner_tasks))
+        stmt = select(cls).where(col(cls.root_task_id).in_(owner_tasks), col(cls.artifact_kind) != "draft")
         kw = keyword.strip()
         if kw:
             stmt = stmt.where(col(cls.summary).contains(kw))

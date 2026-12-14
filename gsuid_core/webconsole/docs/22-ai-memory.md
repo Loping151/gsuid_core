@@ -1,8 +1,8 @@
 # 22. AI Memory API - /api/ai/memory
 
-> **架构版本：schema_v2（2026-11-08 起）**
-> 记忆系统已升级为 **四表 + 偏好、两阶段摄入（WindowRouter + Algebra）、四态事实代数、五模态检索（`dual_route_retrieve`）**。
-> 旧 System-2 分层语义图、`AIMemCategory*` 与 `AIMemHierarchicalGraphMeta` 已物理移除；`/categories` 改为零 Token 虚拟分类投影，`/hiergraph/rebuild` 改为零 LLM 的 FTS5 与 Qdrant 向量补偿对账。
+> **架构版本：schema_v2（含五态代数与实体语义接地）**
+> 记忆系统采用 **四表 + 偏好、两阶段摄入（WindowRouter + Algebra）、五态事实代数、H05 极简事实注入 + `search_cognition` 联邦深度回想**。
+> 旧 System-2 分层语义图、`AIMemCategory*`、`AIMemHierarchicalGraphMeta` 与 `evidence_mode` 已物理移除；`/categories` 改为零 Token 虚拟分类投影，`/hiergraph/rebuild` 改为零 LLM 的 FTS5 与 Qdrant 向量补偿对账。
 > 完整内部架构详见 [`docs/MEMORY_SYSTEM.md`](../../../docs/MEMORY_SYSTEM.md)。
 
 提供 AI 记忆系统的管理接口，包括五模态记忆检索、Episode/Entity/Edge/Thread/Preference 浏览与治理、虚拟分类投影、索引对账、配置与统计信息等。
@@ -14,23 +14,24 @@
 - **前置路由（`TurnRouter`）**：入站消息在 `CLASSIFY` 点位经一次无思考低档调用产出 `memory_intent`（`none` / `point_latest` / `version_diff` / `timeline_order` / `broad_summary`）。
 - **两阶段摄入（`IngestionWorker`）**：
   - **Pass 1 `WindowRouter`**：按话题切分对话窗口，归入已有或新建的 `AIMemThread` 故事线，或标记为 `episode_only` / `open_lines`。
-  - **Pass 2 `Algebra`**：抽取实体、执行四态边代数操作（`ADD` / `MERGE` / `SUPERSEDE` / `CONTRADICT`）、写入 `USER_GLOBAL` 偏好规则，并将 `milestone` 边追加至故事线脊柱。
+  - **Pass 2 `Algebra`**：抽取 7 类实体与非说话人开放 `tags`、执行五态边代数操作（`ADD` / `MERGE` / `SUPERSEDE` / `RETRACT` / `CONTRADICT`）、写入 `USER_GLOBAL` 偏好规则，并将 `milestone` 边追加至故事线脊柱。
 - **五模态检索（`dual_route_retrieve`）**：结合 FTS5 词面召回、Qdrant 稠密向量检索与 Thread/Session 时间轴，按 `memory_intent` 执行针对性的边状态过滤、版本链展开、升序时间线或跨会话均衡节选。
 
 ### 核心数据模型（四表 + 偏好）
 
 | 模型 | 说明 | 存储层 |
 |------|------|--------|
-| **Thread** (`AIMemThread`) | 故事线 / 专题（追加式里程碑脊柱，记录起止时间与里程碑数） | DB + Qdrant (`memory_threads`) |
+| **Thread** (`AIMemThread`) | 故事线 / 专题（追加式里程碑脊柱，记录起止时间与里程碑数） | DB |
 | **Episode** (`AIMemEpisode`) | 原始对话片段（关联 `session_id`、`turn_index`、`thread_id`） | DB + FTS5 (`aimemepisode_fts`) + Qdrant (`memory_episodes`) |
-| **Entity** (`AIMemEntity`) | 提取的实体节点（人物/事物，含 `name_dense` + `summary_dense` 双向量） | DB + Qdrant (`memory_entities`) |
-| **Edge** (`AIMemEdge`) | 四态事实边（`edge_kind`: `attribute`/`relation`/`milestone`；`resolution_state`: `active`/`staging`/`superseded`/`contradicted`） | DB + Qdrant (`memory_edges`) |
+| **Entity** (`AIMemEntity`) | 提取的实体节点（`entity_kind` 7 类 + 开放 `tag`，含 `name_dense` + `summary_dense` 双向量） | DB + Qdrant (`memory_entities`) |
+| **Edge** (`AIMemEdge`) | 五态事实边（`edge_kind`: `attribute`/`relation`/`milestone`；`resolution_state`: `active`/`staging`/`superseded`/`contradicted`/`retracted`） | DB + Qdrant (`memory_edges`) |
 | **Preference** (`AIMemPreference`) | 程序性/偏好规则（纠正 Agent 未来行为，如"调 `generate_image` 用竖图"），**硬约束**工具调用 | DB（SQL-only，无向量） |
 
-> **四态边状态说明**：
+> **五态边状态说明**：
 > - `active`：当前有效事实（本人自述或无特定主语归属）。
 > - `staging`：转述、传闻或第三人称未证实信息（检索注入时标记 `[待证实传闻]`）。
 > - `superseded`：已被后续新事实替代的历史版本（记录 `invalid_at` 与 `superseded_by_id`，在 `version_diff` 模态下展开）。
+> - `retracted`：明确取消或撤回的旧计划（记录 `invalid_at` 且无替代新值）。
 > - `contradicted`：存在未消解矛盾的事实（双边互相记录 `contradicts_edge_id`，注入时标记 `⚠️[存在未消解矛盾]`）。
 
 ### Scope Key 隔离体系
@@ -160,6 +161,13 @@ GET /api/ai/memory/episodes
                 "scope_key": "group:789012",
                 "content": "聚合后的对话文本",
                 "speaker_ids": ["user001", "user002"],
+                "speakers": [
+                    {
+                        "user_id": "user001",
+                        "name": "用户一",
+                        "avatar_url": "https://example.com/avatar/user001.png"
+                    }
+                ],
                 "valid_at": "2026-11-08 10:30:00",
                 "created_at": "2026-11-08 10:30:00",
                 "qdrant_id": "uuid-string"
@@ -379,7 +387,7 @@ DELETE /api/ai/memory/entities/{entity_id}
 GET /api/ai/memory/edges
 ```
 
-获取 Edge（四态事实边）列表，支持按群组、关联 Entity 过滤。默认仅返回 `active` 与 `contradicted` 状态的当前边；设置 `include_history=true` 可包含 `staging`（待证实传闻）与 `superseded`（已替代历史版本）。
+获取 Edge（五态事实边）列表，支持按群组、关联 Entity 过滤。默认仅返回 `active` 与 `contradicted` 状态的当前边；设置 `include_history=true` 可包含 `staging`、`superseded` 与 `retracted` 历史边。
 
 **Query 参数**:
 
@@ -389,7 +397,7 @@ GET /api/ai/memory/edges
 | `scope_key` | string | 否 | - | 完整的 Scope Key（优先级高于 `group_id`） |
 | `all_scopes` | bool | 否 | false | 是否返回所有范围的 Edge |
 | `entity_id` | string | 否 | - | 关联的 Entity ID（返回该 Entity 的出边和入边） |
-| `include_history` | bool | 否 | false | 是否包含 `staging` 和 `superseded` 状态的边 |
+| `include_history` | bool | 否 | false | 是否包含 `staging`、`superseded` 与 `retracted` 状态的边 |
 | `page` | int | 否 | 1 | 页码 |
 | `page_size` | int | 否 | 20 | 每页数量 |
 
@@ -406,6 +414,10 @@ GET /api/ai/memory/edges
                 "fact": "实体A喜欢实体B",
                 "source_entity_id": "uuid-string",
                 "target_entity_id": "uuid-string",
+                "source_entity_name": "实体A",
+                "source_avatar_url": "https://example.com/avatar/a.png",
+                "target_entity_name": "实体B",
+                "target_avatar_url": "https://example.com/avatar/b.png",
                 "valid_at": "2026-11-08 10:30:00",
                 "invalid_at": null,
                 "created_at": "2026-11-08 10:30:00",
@@ -437,7 +449,7 @@ GET /api/ai/memory/edges
 GET /api/ai/memory/edges/{edge_id}
 ```
 
-获取单个 Edge 详情，包含四态代数元数据以及源 Entity 和目标 Entity 信息。
+获取单个 Edge 详情，包含五态代数元数据以及源 Entity 和目标 Entity 信息。
 
 **路径参数**:
 
@@ -674,6 +686,10 @@ GET /api/ai/memory/preferences
                 "id": "uuid-string",
                 "scope_key": "user_global:12345",
                 "user_id": "12345",
+                "user_name": "用户一",
+                "user_avatar_url": "https://example.com/avatar/user001.png",
+                "scope_display_name": "用户一",
+                "scope_avatar_url": "https://example.com/avatar/user001.png",
                 "target_context": "general",
                 "preference_rule": "调用生成图片类工具时默认用竖图",
                 "polarity": "do",
@@ -907,7 +923,7 @@ POST /api/ai/memory/hiergraph/rebuild
 GET /api/ai/memory/stats
 ```
 
-获取指定 scope 或全局的各类记忆节点数量、故事线数与四态边状态分布统计。
+获取指定 scope 或全局的各类记忆节点数量、故事线数与五态边状态分布统计。
 
 **Query 参数**: `group_id`（可选）、`scope_key`（可选，优先级高于 `group_id`）。不传则返回全局统计。
 
@@ -965,11 +981,10 @@ GET /api/ai/memory/config
         "enable_retrieval": true,
         "enable_user_global_memory": true,
         "enable_heartbeat_memory": true,
-        "retrieval_top_k": 10,
-        "memory_inject_max_chars": 3200,
-        "memory_inject_wide_chars": 48000,
+        "retrieval_top_k": 15,
+        "memory_inject_max_chars": 2000,
         "session_gap_seconds": 1800,
-        "fact_max_inject": 18,
+        "fact_max_inject": 8,
         "dedup_similarity_threshold": 0.92,
         "enable_preference_memory": true,
         "preference_max_inject": 12,
@@ -1022,6 +1037,15 @@ GET /api/ai/memory/scopes
             "scope_key": "group:789012",
             "scope_type": "group",
             "scope_id": "789012",
+            "display_name": "示例群聊",
+            "avatar_url": "https://example.com/group-icon.png",
+            "speaker_previews": [
+                {
+                    "user_id": "12345",
+                    "name": "示例用户",
+                    "avatar_url": "https://example.com/user-avatar.png"
+                }
+            ],
             "episode_count": 50,
             "entity_count": 30,
             "edge_count": 40,
@@ -1033,6 +1057,9 @@ GET /api/ai/memory/scopes
             "scope_key": "user_global:12345",
             "scope_type": "user_global",
             "scope_id": "12345",
+            "display_name": "示例用户",
+            "avatar_url": "https://example.com/user-avatar.png",
+            "speaker_previews": [],
             "episode_count": 20,
             "entity_count": 15,
             "edge_count": 10,
@@ -1044,11 +1071,13 @@ GET /api/ai/memory/scopes
 }
 ```
 
+`display_name`、`avatar_url` 来自 CoreUser / CoreGroup 或人格头像，缺失时为空字符串；`speaker_previews` 最多返回 3 个近期说话人，供群范围头像兜底展示。
+
 ---
 
 ## 22.22 清理与批量删除记忆
 
-以下接口会同步清理 SQL 四表 + 偏好、SQLite FTS5 索引以及 Qdrant 四个集合（`memory_episodes` / `memory_entities` / `memory_edges` / `memory_threads`）。
+以下接口会同步清理 SQL 四表 + 偏好、SQLite FTS5 索引以及 Qdrant 三个活跃集合（`memory_episodes` / `memory_entities` / `memory_edges`）。
 
 ### 22.22.1 删除单个 Scope 记忆
 
@@ -1128,7 +1157,7 @@ DELETE /api/ai/memory/users/{user_id}/global/clear?dry_run=false
 | GET | `/api/ai/memory/entities` | Entity 列表 |
 | GET | `/api/ai/memory/entities/{entity_id}` | Entity 详情 |
 | DELETE | `/api/ai/memory/entities/{entity_id}` | 删除 Entity |
-| GET | `/api/ai/memory/edges` | Edge 四态事实边列表（支持 `include_history`） |
+| GET | `/api/ai/memory/edges` | Edge 五态事实边列表（支持 `include_history`） |
 | GET | `/api/ai/memory/edges/{edge_id}` | Edge 详情 |
 | DELETE | `/api/ai/memory/edges/{edge_id}` | 删除 Edge |
 | GET | `/api/ai/memory/categories` | 记忆虚拟分类投影（L0 故事线 + L1 四大原语） |

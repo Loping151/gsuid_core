@@ -1,8 +1,8 @@
 import asyncio
-from typing import Any, Dict, List, Type, Union, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Type, Union, Optional, Sequence
 
 from sqlmodel import Field, Index, col, select, update
-from sqlalchemy import Row, UniqueConstraint, or_, func, delete, distinct
+from sqlalchemy import Row, UniqueConstraint, case, func, delete, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gsuid_core.bot import Bot
@@ -13,10 +13,6 @@ from gsuid_core.models import Event, Message
 from gsuid_core.message_models import ButtonType
 
 from .base_models import (
-    Bind,
-    Push,
-    User,
-    Cache,
     BaseModel,
     BaseIDModel,
     BaseBotIDModel,
@@ -117,78 +113,78 @@ class Subscribe(BaseModel, table=True):
         command_tips: str = "请输入以下命令之一:",
         command_start_text: str = "",
         force_direct: bool = False,
-        extra_metadata: Optional[Dict[str, Any]] = None,
+        extra_metadata: Optional[Dict[str, object]] = None,
     ) -> int:
-        if force_direct:
+        if force_direct or self.user_type == "direct":
             user_type = "direct"
             group_id = None
-        else:
-            user_type = self.user_type
+        elif self.user_type == "channel":
+            user_type = "channel"
             group_id = self.group_id
-        ev = Event(
+        elif self.user_type == "sub_channel":
+            user_type = "sub_channel"
+            group_id = self.group_id
+        else:
+            user_type = "group"
+            group_id = self.group_id
+
+        from gsuid_core.message_history import get_history_manager
+
+        hm = get_history_manager()
+        target_id = group_id if user_type != "direct" else self.user_id
+        resolved_ws, matched_ws = hm.pick_active_ws_bot_id(
+            ws_bot_id=self.WS_BOT_ID,
             bot_id=self.bot_id,
-            user_id=self.user_id,
             bot_self_id=self.bot_self_id,
-            user_type=user_type,  # type: ignore
-            group_id=group_id,
-            real_bot_id=self.bot_id,
-            msg_id=self.msg_id if self.msg_id else "",
+            target_type=user_type,
+            target_id=target_id,
+            active_bots=gss.active_bot,
         )
-        params = {
-            "reply": reply,
-            "option_list": option_list,
-            "unsuported_platform": unsuported_platform,
-            "sep": sep,
-            "command_tips": command_tips,
-            "command_start_text": command_start_text,
-        }
-
-        if extra_metadata and reply is not None:
-            params["extra_metadata"] = extra_metadata
-
-        async def _dispatch(bot: Bot) -> None:
-            if extra_metadata is not None:
-                assert reply is not None
-                await bot.send(reply, extra_metadata=extra_metadata)
-            else:
-                await bot.send_option(**params)
-
-        if self.WS_BOT_ID:
-            if self.WS_BOT_ID in gss.active_bot:
-                BOT = gss.active_bot[self.WS_BOT_ID]
-                bot = Bot(BOT, ev)
-                await _dispatch(bot)
-                return 0
-            # WS_BOT_ID 失效（可能重连后 ID 变了），尝试通过 bot_id 查找活跃 Bot
-            for ws_bot_id, _bot in gss.active_bot.items():
-                if _bot.bot_id == self.bot_id:
-                    logger.info(
-                        t(
-                            "log.database.subscription_ws_bot_id_invalid",
-                            p0=self.WS_BOT_ID,
-                            ws_bot_id=ws_bot_id,
-                        )
-                    )
-                    # 更新数据库中的 WS_BOT_ID
-                    self.WS_BOT_ID = ws_bot_id
-                    await self.update_data(
-                        user_id=self.user_id,
-                        bot_id=self.bot_id,
-                        WS_BOT_ID=ws_bot_id,
-                    )
-                    bot = Bot(_bot, ev)
-                    await _dispatch(bot)
-                    return 0
+        if not resolved_ws:
+            if self.WS_BOT_ID:
+                logger.error(t("log.database.subscription_bot_exist_cannot_send", p0=self.WS_BOT_ID))
+            return -1
+        if self.WS_BOT_ID and not matched_ws:
             logger.error(t("log.database.subscription_bot_exist_cannot_send", p0=self.WS_BOT_ID))
             return -1
-        else:
-            if not gss.active_bot:
-                return -1
-            for bot_id in gss.active_bot:
-                BOT = gss.active_bot[bot_id]
-                bot = Bot(BOT, ev)
-                await _dispatch(bot)
+        if self.WS_BOT_ID and self.WS_BOT_ID != resolved_ws:
+            logger.info(t("log.database.subscription_ws_bot_id_invalid", p0=self.WS_BOT_ID, ws_bot_id=resolved_ws))
+        if self.WS_BOT_ID != resolved_ws and matched_ws:
+            self.WS_BOT_ID = resolved_ws
+            await self.update_data(user_id=self.user_id, bot_id=self.bot_id, WS_BOT_ID=resolved_ws)
+
+        res_bid, res_self = hm.resolve_session_identity(
+            ws_bot_id=resolved_ws, bot_id=self.bot_id, target_type=user_type, target_id=target_id
+        )
+        eff_self_id = self.bot_self_id if (self.bot_self_id and self.bot_self_id != "0") else res_self
+        eff_bot_id = res_bid if (not self.bot_id or self.bot_id == resolved_ws) and res_bid else self.bot_id
+        BOT = gss.active_bot[resolved_ws]
+        ev = Event(
+            bot_id=eff_bot_id,
+            user_id=self.user_id,
+            bot_self_id=eff_self_id,
+            user_type=user_type,
+            group_id=group_id,
+            real_bot_id=eff_bot_id,
+            msg_id=self.msg_id or "",
+            WS_BOT_ID=BOT.bot_id,
+        )
+        eff_meta: Optional[Dict[str, object]] = extra_metadata
+        if eff_meta is None and reply is not None and not option_list and user_type != "direct":
+            eff_meta = {"speech_channel": "plugin_broadcast", "source_label": self.task_name or "订阅推送"}
+        bot = Bot(BOT, ev)
+        if eff_meta is not None and not option_list and reply is not None:
+            await bot.send(reply, extra_metadata=eff_meta)
             return 0
+        await bot.send_option(
+            reply=reply,
+            option_list=option_list,
+            unsuported_platform=unsuported_platform,
+            sep=sep,
+            command_tips=command_tips,
+            command_start_text=command_start_text,
+        )
+        return 0
 
 
 class CoreTag(BaseIDModel, table=True):
@@ -280,6 +276,23 @@ class CoreUser(BaseBotIDModel, table=True):
             {"user_id": user_id, "bot_id": bot_id},
             language=language,
         )
+
+    @classmethod
+    @with_read_session
+    async def get_group_ids_for_user(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        bot_id: str = "",
+        cap: int = 50,
+    ) -> list[str]:
+        if not user_id or cap <= 0:
+            return []
+        stmt = select(col(cls.group_id)).where(col(cls.user_id) == user_id)
+        if bot_id:
+            stmt = stmt.where(col(cls.bot_id) == bot_id)
+        rows = (await session.execute(stmt.distinct().limit(cap))).all()
+        return [gid.strip() for (gid,) in rows if isinstance(gid, str) and gid.strip()]
 
     @classmethod
     @with_session
@@ -484,6 +497,10 @@ class CoreUser(BaseBotIDModel, table=True):
         return 1
 
 
+# 单批 CASE UPDATE 占 3 个绑定参数/行，250 行 = 750 参数，兼容老版本 SQLite 999 上限。
+_GROUP_COUNT_UPDATE_CHUNK = 250
+
+
 class CoreGroup(BaseBotIDModel, table=True):
     __table_args__ = (
         UniqueConstraint(
@@ -499,6 +516,74 @@ class CoreGroup(BaseBotIDModel, table=True):
     group_count: int = Field(default=0, title="群活跃人数(每天更新)")
     group_name: str = Field(default="1", title="群名")
     group_icon: str = Field(default="1", title="群头像")
+
+    @classmethod
+    @with_read_session
+    async def _load_group_count_updates(
+        cls,
+        session: AsyncSession,
+    ) -> list[tuple[int, int]]:
+        group_rows = (
+            await session.execute(
+                select(col(cls.id), col(cls.group_id), col(cls.group_count)).where(
+                    col(cls.group_id).is_not(None),
+                    col(cls.group_id) != "",
+                    col(cls.group_id) != "1",
+                )
+            )
+        ).all()
+        if not group_rows:
+            return []
+
+        count_rows = (
+            await session.execute(
+                select(col(CoreUser.group_id), func.count())
+                .where(
+                    col(CoreUser.group_id).is_not(None),
+                    col(CoreUser.group_id) != "",
+                    col(CoreUser.group_id) != "1",
+                )
+                .group_by(col(CoreUser.group_id))
+            )
+        ).all()
+        counts: dict[str, int] = {}
+        for gid, cnt in count_rows:
+            if isinstance(gid, str):
+                counts[gid] = int(cnt)
+
+        updates: list[tuple[int, int]] = []
+        for row_id, gid, current_count in group_rows:
+            target = counts[gid] if gid in counts else 0
+            if current_count != target:
+                updates.append((int(row_id), target))
+        return updates
+
+    @classmethod
+    @with_session
+    async def _apply_group_count_chunk(
+        cls,
+        session: AsyncSession,
+        chunk: Sequence[tuple[int, int]],
+    ) -> None:
+        if not chunk:
+            return
+        ids = [row_id for row_id, _ in chunk]
+        case_expr = case(
+            {row_id: count for row_id, count in chunk},
+            value=col(cls.id),
+            else_=col(cls.group_count),
+        )
+        statement = update(cls).where(col(cls.id).in_(ids)).values(group_count=case_expr)
+        await session.execute(statement)
+
+    @classmethod
+    async def update_group_counts(cls) -> None:
+        """只读聚合群用户数并按差集分批回写，避免写锁内扫描与无变更写放大。"""
+        updates = await cls._load_group_count_updates()
+        if not updates:
+            return
+        for start in range(0, len(updates), _GROUP_COUNT_UPDATE_CHUNK):
+            await cls._apply_group_count_chunk(updates[start : start + _GROUP_COUNT_UPDATE_CHUNK])
 
     @classmethod
     @with_session
@@ -582,201 +667,32 @@ class CoreGroup(BaseBotIDModel, table=True):
         return 1
 
 
-class GsBind(Bind, table=True):
-    __table_args__ = {"extend_existing": True}
-
-    uid: Optional[str] = Field(default=None, title="原神UID")
-    sr_uid: Optional[str] = Field(default=None, title="星铁UID")
-    bb_uid: Optional[str] = Field(default=None, title="崩坏二UID")
-    bbb_uid: Optional[str] = Field(default=None, title="崩坏三UID")
-    zzz_uid: Optional[str] = Field(default=None, title="绝区零UID")
-    wd_uid: Optional[str] = Field(default=None, title="未定UID")
-    mys_id: Optional[str] = Field(default=None, title="米游社通行证")
-
-
-class GsUser(User, table=True):
-    __table_args__ = {"extend_existing": True}
-    cookie: str = Field(
-        default=None,
-        title="Cookie",
-        schema_extra={"json_schema_extra": {"hint": "发送扫码登陆"}},
-    )
-    stoken: Optional[str] = Field(
-        default=None,
-        title="Stoken",
-        schema_extra={"json_schema_extra": {"hint": "发送扫码登陆"}},
-    )
-    push_switch: str = Field(
-        default="off",
-        title="全局推送开关",
-        schema_extra={"json_schema_extra": {"hint": "gs开启推送"}},
-    )
-    sign_switch: str = Field(
-        default="off",
-        title="自动签到",
-        schema_extra={"json_schema_extra": {"hint": "gs开启自动签到"}},
-    )
-    sr_sign_switch: str = Field(
-        default="off",
-        title="崩铁自动签到",
-        schema_extra={"json_schema_extra": {"hint": "sr开启自动签到"}},
-    )
-    zzz_sign_switch: str = Field(
-        default="off",
-        title="绝区零自动签到",
-        schema_extra={"json_schema_extra": {"hint": "zzz开启自动签到"}},
-    )
-    uid: Optional[str] = Field(default=None, title="原神UID")
-    sr_uid: Optional[str] = Field(default=None, title="星铁UID")
-    bb_uid: Optional[str] = Field(default=None, title="崩坏二UID")
-    bbb_uid: Optional[str] = Field(default=None, title="崩坏三UID")
-    zzz_uid: Optional[str] = Field(default=None, title="绝区零UID")
-    wd_uid: Optional[str] = Field(default=None, title="未定UID")
-    mys_id: Optional[str] = Field(default=None, title="米游社通行证")
-    region: Optional[str] = Field(default=None, title="原神地区")
-    sr_region: Optional[str] = Field(default=None, title="星铁地区")
-    zzz_region: Optional[str] = Field(default=None, title="绝区零地区")
-    bb_region: Optional[str] = Field(default=None, title="崩坏二地区")
-    bbb_region: Optional[str] = Field(default=None, title="崩坏三地区")
-    wd_region: Optional[str] = Field(default=None, title="未定地区")
-    bbs_switch: str = Field(
-        default="off",
-        title="自动米游币",
-        schema_extra={"json_schema_extra": {"hint": "gs开启自动米游币"}},
-    )
-    draw_switch: str = Field(
-        default="off",
-        title="自动留影叙佳期",
-        schema_extra={"json_schema_extra": {"hint": "gs开启自动留影叙佳期"}},
-    )
-    sr_push_switch: str = Field(default="off", title="星铁全局推送开关")
-    zzz_push_switch: str = Field(default="off", title="星铁全局推送开关")
-    fp: Optional[str] = Field(default=None, title="Fingerprint")
-    device_id: Optional[str] = Field(default=None, title="设备ID")
-    device_info: Optional[str] = Field(
-        default=None,
-        title="设备fp",
-        schema_extra={"json_schema_extra": {"hint": "mys设备登陆"}},
+if TYPE_CHECKING:
+    from ._legacy_mihoyo_models import (
+        GsUID as GsUID,
+        GsBind as GsBind,
+        GsPush as GsPush,
+        GsUser as GsUser,
+        GsCache as GsCache,
     )
 
-
-class GsCache(Cache, table=True):
-    __table_args__ = {"extend_existing": True}
-    cookie: str = Field(default=None, title="Cookie")
-    uid: Optional[str] = Field(default=None, title="原神UID")
-    sr_uid: Optional[str] = Field(default=None, title="星铁UID")
-    mys_id: Optional[str] = Field(default=None, title="米游社通行证")
+_MIHOYO_MODEL_NAMES = frozenset({"GsBind", "GsUser", "GsCache", "GsPush", "GsUID"})
 
 
-class GsPush(Push, table=True):
-    __table_args__ = {"extend_existing": True}
-    bot_id: str = Field(title="平台")
-    uid: str = Field(default=None, title="原神UID")
-    coin_push: Optional[str] = Field(
-        title="洞天宝钱推送",
-        default="off",
-        schema_extra={"json_schema_extra": {"hint": "gs开启宝钱"}},
+def __getattr__(name: str) -> object:
+    """30 天兼容代理：优先返回 core_mihoyo.api 权威表类，未装时惰性回落旧定义。"""
+    if name not in _MIHOYO_MODEL_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+    def _load_fallback() -> object:
+        from . import _legacy_mihoyo_models
+
+        return _legacy_mihoyo_models.__dict__[name]
+
+    return resolve_mihoyo_symbol(
+        __name__,
+        name,
+        f"core_mihoyo.api.{name}",
+        _load_fallback,
     )
-    coin_value: Optional[int] = Field(title="洞天宝钱阈值", default=2100)
-    coin_is_push: Optional[str] = Field(title="洞天宝钱是否已推送", default="off")
-    resin_push: Optional[str] = Field(
-        title="体力推送",
-        default="off",
-        schema_extra={"json_schema_extra": {"hint": "gs开启体力"}},
-    )
-    resin_value: Optional[int] = Field(title="体力阈值", default=140)
-    resin_is_push: Optional[str] = Field(title="体力是否已推送", default="off")
-    go_push: Optional[str] = Field(
-        title="派遣推送",
-        default="off",
-        schema_extra={"json_schema_extra": {"hint": "gs开启派遣"}},
-    )
-    go_value: Optional[int] = Field(title="派遣阈值", default=300)
-    go_is_push: Optional[str] = Field(title="派遣是否已推送", default="off")
-    transform_push: Optional[str] = Field(
-        title="质变仪推送",
-        default="off",
-        schema_extra={"json_schema_extra": {"hint": "gs开启质变仪"}},
-    )
-    transform_value: Optional[int] = Field(title="质变仪阈值", default=1000)
-    transform_is_push: Optional[str] = Field(title="质变仪是否已推送", default="off")
-
-
-class GsUID(BaseIDModel, table=True):
-    main_uid: str = Field(title="主UID")
-    game_name: Optional[str] = Field(title="游戏名称", default=None)
-    uid_1: Optional[str] = Field(title="UID1", default=None)
-    uid_2: Optional[str] = Field(title="UID2", default=None)
-    uid_3: Optional[str] = Field(title="UID3", default=None)
-    uid_4: Optional[str] = Field(title="UID4", default=None)
-
-    @classmethod
-    @with_read_session
-    async def _get_main_uid(
-        cls,
-        session: AsyncSession,
-        uid: str,
-        game_name: Optional[str] = None,
-    ) -> Optional["GsUID"]:
-        stmt = (
-            select(cls)
-            .where(
-                or_(
-                    cls.main_uid == uid,  # type: ignore
-                    cls.uid_1 == uid,  # type: ignore
-                    cls.uid_2 == uid,  # type: ignore
-                    cls.uid_3 == uid,  # type: ignore
-                    cls.uid_4 == uid,  # type: ignore
-                )
-            )
-            .where(cls.game_name == game_name)
-        )
-        results = await session.execute(stmt)
-        data = results.scalars().all()
-        if data:
-            return data[0]
-        else:
-            return None
-
-    @classmethod
-    async def get_main_uid(
-        cls,
-        uid: str,
-        game_name: Optional[str] = None,
-    ) -> str:
-        data = await cls._get_main_uid(uid, game_name)
-        if data:
-            return data.main_uid
-        else:
-            return uid
-
-    @classmethod
-    async def uid_exist(
-        cls,
-        uid: str,
-        game_name: Optional[str] = None,
-    ) -> Optional[str]:
-        data = await cls._get_main_uid(uid, game_name)
-        if data:
-            return data.main_uid
-        else:
-            return None
-
-    @classmethod
-    @with_session
-    async def update_data(
-        cls,
-        session: AsyncSession,
-        uid: str,
-        game_name: Optional[str] = None,
-        **data,
-    ):
-        sql = update(cls).where(cls.main_uid == uid)  # type: ignore
-        sql = sql.where(cls.game_name == game_name)  # type: ignore
-        if data is not None:
-            query = sql.values(**data)
-            query.execution_options(synchronize_session="fetch")
-            await session.execute(query)
-            return 0
-        return -1
-        return -1

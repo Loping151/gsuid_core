@@ -6,15 +6,22 @@
 
 from __future__ import annotations
 
+import math
+import time
+import uuid
 import asyncio
-from typing import TYPE_CHECKING, Optional, TypedDict, cast
+from typing import TYPE_CHECKING, Mapping, Optional, Protocol, TypedDict
+from datetime import datetime, timezone
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+
+from httpx import HTTPError as HttpxError
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
-from gsuid_core.ai_core.rag.base import _get_sparse_model, embed_texts_with_backoff, upsert_points_with_backoff
+from gsuid_core.ai_core.rag.base import embed_texts_with_backoff, upsert_points_with_backoff
+from gsuid_core.ai_core.rag.qhttp import UnexpectedResponse, ResponseHandlingException
 from gsuid_core.ai_core.rag.hybrid import hybrid_query
+from gsuid_core.ai_core.rag.sparse import sparse_embed_single, sparse_embed_batch_async
 from gsuid_core.ai_core.rag.qmodels import (
     Range,
     Filter,
@@ -23,34 +30,64 @@ from gsuid_core.ai_core.rag.qmodels import (
     Condition,
     MatchValue,
     PointStruct,
-    SparseVector,
     FieldCondition,
 )
 
-from .collections import (
-    MEMORY_EDGES_COLLECTION,
-    MEMORY_THREADS_COLLECTION,
-    MEMORY_ENTITIES_COLLECTION,
+_QDRANT_WRITE_ERRORS = (
+    OSError,
+    RuntimeError,
+    ValueError,
+    HttpxError,
+    UnexpectedResponse,
+    ResponseHandlingException,
+)
+
+MEMORY_EPISODES_COLLECTION = "memory_episodes"
+MEMORY_ENTITIES_COLLECTION = "memory_entities"
+MEMORY_EDGES_COLLECTION = "memory_edges"
+
+MEMORY_COLLECTIONS: tuple[str, ...] = (
     MEMORY_EPISODES_COLLECTION,
+    MEMORY_ENTITIES_COLLECTION,
+    MEMORY_EDGES_COLLECTION,
+)
+
+# 迁移时删除 + 清备份：旧集合 + 三个活跃集合与历史 memory_threads（净室重建）。
+LEGACY_MEMORY_COLLECTIONS: tuple[str, ...] = (
+    "memory_sessions",
+    "memory_gists",
+    "memory_events",
+    "memory_categories",
+    "memory_hiergraph",
+    "memory_conflicts",
+    "memory_episodes_cold",
+    "memory_episodes",
+    "memory_entities",
+    "memory_edges",
+    "memory_threads",
 )
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge
     from gsuid_core.ai_core.memory.retrieval.types import Edge, Entity, Episode
 
+EdgeVectorPayload = dict[str, str | float | None]
 
-class CandidatePoint(TypedDict):
-    """RF-Mem 回忆环 / 熟悉度探针 dense 检索返回的单个候选点。
 
-    抽成 TypedDict 替代裸 ``dict``：让 ``dense_search_episodes_with_vectors`` 的返回与
-    回忆环里 ``hits`` 的字段访问自文档化（id/vector/score/content/valid_at_ts/scope_key）。
-    """
+def _utc_ts(dt: datetime | None) -> float | None:
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)).timestamp()
 
-    id: str
-    vector: Optional[list[float]]  # 取不到 dense 向量时为 None
-    score: float
-    content: str
-    valid_at_ts: Optional[float]
-    scope_key: str
+
+class EdgeLifecycleUpdate(TypedDict):
+    """写到 Qdrant Edge payload 的生命周期状态同步项。"""
+
+    edge_id: str
+    invalid_at_ts: float | None
+    resolution_state: str
 
 
 # Qdrant 写入互斥锁：按集合隔离保护 upsert 操作，防止并发破坏索引长度同步。
@@ -58,19 +95,7 @@ _QDRANT_LOCKS: dict[str, asyncio.Lock] = {
     MEMORY_EPISODES_COLLECTION: asyncio.Lock(),
     MEMORY_ENTITIES_COLLECTION: asyncio.Lock(),
     MEMORY_EDGES_COLLECTION: asyncio.Lock(),
-    MEMORY_THREADS_COLLECTION: asyncio.Lock(),
 }
-
-# 有界线程池：用于单条 _embed_async / _sparse_embed_async 调用
-# 注意：max_workers=4 仅用于单条文本的 embedding，避免无界线程耗尽资源
-_EMBED_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mem_embed")
-
-# 批量 Embedding 执行器：ONNX Runtime 自带多线程，此处单工作线程避免线程争用。
-_EMBED_BATCH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mem_embed_batch")
-
-# Sparse Embedding 降级计数器，用于监控降级频率
-_sparse_degrade_count = 0
-_sparse_degrade_last_log = 0.0
 
 
 async def _upsert_locked(collection_name: str, points: list[PointStruct]) -> None:
@@ -89,28 +114,6 @@ async def _upsert_locked(collection_name: str, points: list[PointStruct]) -> Non
     written = await upsert_points_with_backoff(points, _do_upsert, log_tag=collection_name)
     if written != len(points):
         raise RuntimeError(f"{written}/{len(points)}")
-
-
-def _embed(text: str) -> list[float]:
-    """同步单条嵌入"""
-    from gsuid_core.ai_core.rag.base import embedding_provider
-
-    if embedding_provider is None:
-        raise RuntimeError(t("embedding_provider 未初始化，请检查 rag/base.py 的 init_embedding_model()"))
-    return embedding_provider.embed_single_sync(text)
-
-
-def _embed_batch(texts: list[str]) -> list[list[float]]:
-    """同步批量嵌入，利用底层批量接口一次处理多条文本。
-
-    相比逐条调用 _embed，批量接口可减少 Python↔C++ 上下文切换开销，
-    在 45 条文本场景下性能提升约 10-40x。
-    """
-    from gsuid_core.ai_core.rag.base import embedding_provider
-
-    if embedding_provider is None:
-        raise RuntimeError(t("embedding_provider 未初始化，请检查 rag/base.py 的 init_embedding_model()"))
-    return embedding_provider.embed_sync(texts)
 
 
 async def _embed_async(text: str) -> list[float]:
@@ -147,105 +150,6 @@ async def embed_texts_dense(texts: list[str]) -> list[list[float]]:
     return await _embed_batch_async(texts)
 
 
-def _sparse_embed(text: str) -> Optional[SparseVector]:
-    """生成 BM25 稀疏向量"""
-    global _sparse_degrade_count, _sparse_degrade_last_log
-    import time as _time
-
-    model = _get_sparse_model()
-    if model is None:
-        # Sparse Embedding 模型不可用，降级为纯 Dense 搜索
-        _sparse_degrade_count += 1
-        now = _time.time()
-        if now - _sparse_degrade_last_log > 300:  # 每 5 分钟最多记录一次
-            logger.warning(
-                t(
-                    "log.memory.sparse_embedding_unavailable_degraded",
-                    _sparse_degrade_count=_sparse_degrade_count,
-                )
-            )
-            _sparse_degrade_last_log = now
-        return None
-    try:
-        result = list(model.embed([text]))[0]
-        return SparseVector(
-            indices=[int(i) for i in result.indices],
-            values=[float(v) for v in result.values],
-        )
-    except Exception as e:
-        logger.warning(t("log.memory.fail_sparse_embedding_failed", e=e))
-        return None
-
-
-async def _sparse_embed_async(text: str) -> Optional[SparseVector]:
-    """异步包装 _sparse_embed，将同步 CPU 计算移入有界线程池"""
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_EMBED_EXECUTOR, _sparse_embed, text)
-
-
-def _sparse_embed_batch(texts: list[str]) -> list[Optional[SparseVector]]:
-    """同步批量调用 SparseTextEmbedding.embed，利用其原生批量接口一次处理多条文本。
-
-    BUG-08 修复：相比逐条调用 _sparse_embed（受限于 4 线程池），批量接口可减少
-    Python↔C++ 上下文切换开销，在大量文本场景下性能提升显著。
-    如果模型不支持批量接口，则降级为逐条调用。
-    """
-    global _sparse_degrade_count, _sparse_degrade_last_log
-    import time as _time
-
-    model = _get_sparse_model()
-    if model is None:
-        _sparse_degrade_count += 1
-        now = _time.time()
-        if now - _sparse_degrade_last_log > 300:
-            logger.warning(
-                t(
-                    "log.memory.sparse_embedding_unavailable_degraded",
-                    _sparse_degrade_count=_sparse_degrade_count,
-                )
-            )
-            _sparse_degrade_last_log = now
-        return [None] * len(texts)
-
-    try:
-        # 尝试使用批量接口
-        results = list(model.embed(texts))
-        vectors: list[Optional[SparseVector]] = [
-            SparseVector(
-                indices=[int(i) for i in result.indices],
-                values=[float(v) for v in result.values],
-            )
-            for result in results
-        ]
-        return vectors
-    except TypeError:
-        # 模型不支持批量接口，降级为逐条调用
-        _sparse_degrade_count += 1
-        now = _time.time()
-        if now - _sparse_degrade_last_log > 300:
-            logger.warning(
-                t(
-                    "log.memory.sparsetextembedding_batch_interface_degraded",
-                    _sparse_degrade_count=_sparse_degrade_count,
-                )
-            )
-            _sparse_degrade_last_log = now
-        return [_sparse_embed(text) for text in texts]
-    except Exception as e:
-        logger.warning(t("log.memory.sparse_batch_embedding", e=e))
-        return [None] * len(texts)
-
-
-async def _sparse_embed_batch_async(texts: list[str]) -> list[Optional[SparseVector]]:
-    """异步包装 _sparse_embed_batch，使用专用单线程执行器。
-
-    BUG-08 修复：使用专用单线程执行器（max_workers=1），
-    与 _embed_batch_async 保持一致，确保 Sparse Embedding 模型独占 CPU 资源。
-    """
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_EMBED_BATCH_EXECUTOR, _sparse_embed_batch, texts)
-
-
 def _scope_filter(scope_keys: str | list[str]) -> Optional[Filter]:
     """构造 scope_key 过滤器，支持单值或多值（OR）"""
 
@@ -275,7 +179,7 @@ async def upsert_episode_vector(
 
     # 1. 锁外计算 Embedding (CPU耗时操作，使用线程池避免阻塞事件循环)
     vector = await _embed_async(content)
-    sparse_vector = await _sparse_embed_async(content)
+    sparse_vector = await sparse_embed_single(content)
 
     # 2. 锁内写入 (防止并发破坏索引长度同步)
     async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
@@ -313,7 +217,7 @@ async def upsert_episode_vectors_batch(episodes_data: list[dict]):
 
     texts = [str(d["content"]) for d in episodes_data]
     dense_vectors = await _embed_batch_async(texts)
-    sparse_vectors = await _sparse_embed_batch_async(texts)
+    sparse_vectors = await sparse_embed_batch_async(texts)
 
     points = []
     for i, d in enumerate(episodes_data):
@@ -352,22 +256,194 @@ def _episode_payload(d: dict[str, object]) -> dict[str, object]:
     return payload
 
 
-async def set_episode_session_payload(items: list[tuple[str, str, int]]) -> None:
-    """回填后批量写 session_id / turn_index，失败由调用方记日志。"""
-    from gsuid_core.ai_core.rag.base import client
+def rich_entity_tags(tags: Sequence[object]) -> list[str]:
+    """过滤纯类型占位词，仅留开放上位词与归属标签。"""
+    from gsuid_core.ai_core.memory.database.models import ENTITY_KIND_PLACEHOLDERS
 
-    if client is None or not items:
-        return
-    async with _QDRANT_LOCKS[MEMORY_EPISODES_COLLECTION]:
-        for i in range(0, len(items), 64):
-            chunk = items[i : i + 64]
-            for eid, sid, turn in chunk:
-                await client.set_payload(
-                    collection_name=MEMORY_EPISODES_COLLECTION,
-                    payload={"session_id": sid, "turn_index": turn},
-                    points=[eid],
-                    wait=True,
-                )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in tags:
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()
+        key = val.casefold()
+        if not val or key in ENTITY_KIND_PLACEHOLDERS or key in seen:
+            continue
+        seen.add(key)
+        out.append(val)
+    return out
+
+
+def normalize_entity_vector_summary(summary: object, *, is_speaker: bool) -> str:
+    """Entity 向量与对账共用的摘要截断口径（说话人 ≤80，非说话人 ≤120）。"""
+    return str(summary).strip()[: (80 if is_speaker else 120)] if summary else ""
+
+
+def build_edge_index_text(
+    fact: str,
+    *,
+    target_kind: str = "",
+    target_tags: Sequence[object] = (),
+    target_summary: str = "",
+) -> str:
+    """构造 Edge 向量富化索引串（展示仍用原 fact，控长防稀释短事实主体权重）。"""
+    base = (fact or "").strip()
+    if not base or target_kind == "speaker":
+        return base
+    extras: list[str] = []
+    for tag in rich_entity_tags(target_tags)[:4]:
+        if tag not in base:
+            extras.append(tag)
+    clean_sum = (target_summary or "").strip().replace("\n", " ")[:36]
+    if clean_sum and clean_sum not in base:
+        extras.append(clean_sum)
+    if not extras:
+        return base
+    return f"{base}（{' '.join(extras)}）"
+
+
+class _AnchorEntityLike(Protocol):
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def is_speaker(self) -> bool: ...
+    @property
+    def entity_kind(self) -> str: ...
+    @property
+    def tag(self) -> list[str]: ...
+    @property
+    def summary(self) -> str: ...
+
+
+def resolve_edge_anchor(
+    fact: str,
+    source_id: str,
+    target_id: str,
+    entity_by_id: Mapping[str, _AnchorEntityLike],
+    scope_non_speakers: Sequence[_AnchorEntityLike],
+) -> tuple[str, str]:
+    """为边选定语义锚点非说话人实体，返回 ``(target_entity_kind, index_text)``。"""
+    anchor: _AnchorEntityLike | None = None
+    direct_person: _AnchorEntityLike | None = None
+    if target_id in entity_by_id and target_id != source_id:
+        cand = entity_by_id[target_id]
+        if not cand.is_speaker and cand.entity_kind != "person":
+            anchor = cand
+        elif not cand.is_speaker:
+            direct_person = cand
+    if anchor is None:
+        # 优先匹配带富标签、非人物且名称更长的实体，覆盖「甲让乙规划<地点/项目>」类关系边。
+        ranked = sorted(
+            (e for e in scope_non_speakers if not e.is_speaker and len(e.name) >= 2 and e.name in fact),
+            key=lambda e: (e.entity_kind != "person", bool(rich_entity_tags(e.tag)), len(e.name)),
+            reverse=True,
+        )
+        if ranked:
+            anchor = ranked[0]
+        elif direct_person is not None:
+            anchor = direct_person
+    if anchor is None:
+        return "", (fact or "").strip()
+    return anchor.entity_kind, build_edge_index_text(
+        fact,
+        target_kind=anchor.entity_kind,
+        target_tags=anchor.tag,
+        target_summary=anchor.summary,
+    )
+
+
+def build_edge_vector_payload(
+    *,
+    edge_id: str,
+    fact: str,
+    scope_key: str,
+    source_entity_id: str,
+    target_entity_id: str,
+    valid_at: datetime | None,
+    invalid_at: datetime | None,
+    expired_at: datetime | None,
+    resolution_state: str,
+    entity_by_id: Mapping[str, _AnchorEntityLike],
+    scope_non_speakers: Sequence[_AnchorEntityLike],
+    row_id: str | None = None,
+) -> EdgeVectorPayload:
+    """统一构造富化边向量 payload（所有写/迁移/修复/还原入口共用，防富化索引分裂）。"""
+    target_kind, index_text = resolve_edge_anchor(
+        fact,
+        source_entity_id,
+        target_entity_id,
+        entity_by_id,
+        scope_non_speakers,
+    )
+    payload: EdgeVectorPayload = {
+        "edge_id": edge_id,
+        "fact": fact,
+        "index_text": index_text,
+        "scope_key": scope_key,
+        "valid_at_ts": _utc_ts(valid_at),
+        "invalid_at_ts": _utc_ts(invalid_at),
+        "expired_at_ts": _utc_ts(expired_at),
+        "source_entity_id": source_entity_id,
+        "target_entity_id": target_entity_id,
+        "target_entity_kind": target_kind,
+        "resolution_state": resolution_state,
+    }
+    if row_id is not None:
+        payload["_row_id"] = row_id
+    return payload
+
+
+async def build_enriched_edge_payloads_for_rows(
+    session: "AsyncSession",
+    edges: Sequence["AIMemEdge"],
+    *,
+    include_row_id: bool = False,
+) -> list[EdgeVectorPayload]:
+    """按批查齐相关 scope 非说话人实体与目标实体，为一批 AIMemEdge 生成富化向量 payload。"""
+    if not edges:
+        return []
+    from sqlmodel import col, select
+    from sqlalchemy import or_, and_
+
+    from gsuid_core.ai_core.memory.database.models import AIMemEntity
+
+    scopes = sorted({e.scope_key for e in edges if e.scope_key})
+    target_ids = sorted({e.target_entity_id for e in edges if e.target_entity_id})
+    conds = []
+    if scopes:
+        conds.append(and_(col(AIMemEntity.scope_key).in_(scopes), col(AIMemEntity.is_speaker).is_(False)))
+    if target_ids:
+        conds.append(col(AIMemEntity.id).in_(target_ids))
+    ent_rows: list[AIMemEntity] = []
+    if conds:
+        ent_rows = list((await session.execute(select(AIMemEntity).where(or_(*conds)))).scalars().all())
+    ent_by_id: dict[str, _AnchorEntityLike] = {e.id: e for e in ent_rows}
+    non_spk_by_scope: dict[str, list[_AnchorEntityLike]] = {}
+    for e in ent_rows:
+        if not e.is_speaker and len(e.name) >= 2:
+            non_spk_by_scope.setdefault(e.scope_key, []).append(e)
+    out: list[EdgeVectorPayload] = []
+    for e in edges:
+        cands = non_spk_by_scope[e.scope_key] if e.scope_key in non_spk_by_scope else ()
+        out.append(
+            build_edge_vector_payload(
+                edge_id=e.qdrant_id or e.id,
+                fact=e.fact,
+                scope_key=e.scope_key,
+                source_entity_id=e.source_entity_id,
+                target_entity_id=e.target_entity_id,
+                valid_at=e.valid_at,
+                invalid_at=e.invalid_at,
+                expired_at=e.expired_at,
+                resolution_state=e.resolution_state,
+                entity_by_id=ent_by_id,
+                scope_non_speakers=cands,
+                row_id=e.id if include_row_id else None,
+            )
+        )
+    return out
 
 
 async def upsert_entity_vector(
@@ -378,53 +454,71 @@ async def upsert_entity_vector(
     is_speaker: bool,
     user_id: Optional[str],
     tag: list[str],
+    created_at_ts: float | None = None,
+    aliases: Optional[list[str]] = None,
+    entity_kind: str = "",
+    avatar_url: str = "",
 ):
-    """写入 Entity 向量到 Qdrant
-
-    3.2 修复：Entity 使用双嵌入索引（name_dense + summary_dense）分离存储，
-    支持更灵活的检索策略（可分别按 name 或 summary 检索）。
-
-    使用 Qdrant 的 named vectors：name_dense + summary_dense（共用同一个 sparse vector）
-    """
-    from gsuid_core.ai_core.rag.base import client
-
-    if client is None:
-        return
-
-    # 1. 锁外计算 Embedding (CPU耗时操作，使用线程池避免阻塞事件循环)
-    # 3.2 双嵌入：name 和 summary 分别生成向量
-    name_vector = await _embed_async(name)
-    if summary:
-        summary_vector = await _embed_async(summary)
-    else:
-        summary_vector = name_vector
-    sparse_vector = await _sparse_embed_async(name)
-
-    # 构建 named vectors（dense 与 sparse），在集合锁保护下写入 Qdrant。
-    vector_data: dict[str, Vector] = {
-        "name_dense": name_vector,
-        "summary_dense": summary_vector,
-    }
-    if sparse_vector is not None:
-        vector_data["sparse"] = sparse_vector
-
-    async with _QDRANT_LOCKS[MEMORY_ENTITIES_COLLECTION]:
-        point = PointStruct(
-            id=entity_id,
-            vector=vector_data,
-            payload={
+    """写入单个 Entity 向量到 Qdrant（复用批量接口，保证单条/批量索引一致）。"""
+    await upsert_entity_vectors_batch(
+        [
+            {
+                "entity_id": entity_id,
                 "name": name,
                 "summary": summary,
                 "scope_key": scope_key,
                 "is_speaker": is_speaker,
                 "user_id": user_id,
                 "tag": tag,
-            },
-        )
-        await client.upsert(
-            collection_name=MEMORY_ENTITIES_COLLECTION,
-            points=[point],
-        )
+                "aliases": aliases or [],
+                "entity_kind": entity_kind,
+                "avatar_url": avatar_url,
+                "created_at_ts": float(created_at_ts) if created_at_ts is not None else time.time(),
+            }
+        ]
+    )
+
+
+async def set_entity_payload(entity_id: str, payload: dict[str, object]) -> bool:
+    """局部更新 Qdrant 中单个 Entity 点的 payload，不重算向量。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not entity_id or not payload:
+        return False
+    async with _QDRANT_LOCKS[MEMORY_ENTITIES_COLLECTION]:
+        try:
+            await client.set_payload(
+                collection_name=MEMORY_ENTITIES_COLLECTION,
+                payload=payload,
+                points=[entity_id],
+            )
+            return True
+        except _QDRANT_WRITE_ERRORS as e:
+            logger.warning(t("log.memory.qdrant_batch_write_entity", e=e))
+            return False
+
+
+async def set_entity_payloads_batch(updates: list[tuple[str, dict[str, object]]]) -> int:
+    """批量局部更新 Qdrant Entity payload（用于无损迁移纠偏与控制台编辑）。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not updates:
+        return 0
+    ok = 0
+    async with _QDRANT_LOCKS[MEMORY_ENTITIES_COLLECTION]:
+        for eid, payload in updates:
+            if not eid or not payload:
+                continue
+            try:
+                await client.set_payload(
+                    collection_name=MEMORY_ENTITIES_COLLECTION,
+                    payload=payload,
+                    points=[eid],
+                )
+                ok += 1
+            except _QDRANT_WRITE_ERRORS as e:
+                logger.warning(t("log.memory.qdrant_batch_write_entity", e=e))
+    return ok
 
 
 async def upsert_edge_vector(
@@ -435,43 +529,56 @@ async def upsert_edge_vector(
     invalid_at_ts: Optional[float],
     source_entity_id: str,
     target_entity_id: str,
+    resolution_state: str = "active",
+    *,
+    index_text: str = "",
+    expired_at_ts: Optional[float] = None,
+    target_entity_kind: str = "",
 ):
-    """写入 Edge 向量到 Qdrant"""
-    from gsuid_core.ai_core.rag.base import client
-
-    if client is None:
-        return
-
-    # 1. 锁外计算 Embedding (CPU耗时操作，使用线程池避免阻塞事件循环)
-    vector = await _embed_async(fact)
-    sparse_vector = await _sparse_embed_async(fact)
-
-    # 2. 锁内写入 (防止并发破坏索引长度同步)
-    async with _QDRANT_LOCKS[MEMORY_EDGES_COLLECTION]:
-        point = PointStruct(
-            id=edge_id,
-            vector={"dense": vector} if sparse_vector is None else {"dense": vector, "sparse": sparse_vector},
-            payload={
+    """写入单条 Edge 向量到 Qdrant（复用批量接口，保证单条/批量索引一致）。"""
+    await upsert_edge_vectors_batch(
+        [
+            {
+                "edge_id": edge_id,
                 "fact": fact,
+                "index_text": index_text,
                 "scope_key": scope_key,
                 "valid_at_ts": valid_at_ts,
                 "invalid_at_ts": invalid_at_ts,
+                "expired_at_ts": expired_at_ts,
                 "source_entity_id": source_entity_id,
                 "target_entity_id": target_entity_id,
-            },
-        )
-        await client.upsert(
-            collection_name=MEMORY_EDGES_COLLECTION,
-            points=[point],
-        )
+                "target_entity_kind": target_entity_kind,
+                "resolution_state": resolution_state,
+            }
+        ]
+    )
+
+
+async def update_edge_lifecycle_payloads(updates: list[EdgeLifecycleUpdate]) -> None:
+    """把 SQLite 中边的 invalid_at_ts 与 resolution_state 同步到 Qdrant payload。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not updates:
+        return
+
+    async with _QDRANT_LOCKS[MEMORY_EDGES_COLLECTION]:
+        for item in updates:
+            try:
+                await client.set_payload(
+                    collection_name=MEMORY_EDGES_COLLECTION,
+                    payload={
+                        "invalid_at_ts": item["invalid_at_ts"],
+                        "resolution_state": item["resolution_state"],
+                    },
+                    points=[item["edge_id"]],
+                )
+            except _QDRANT_WRITE_ERRORS as e:
+                logger.warning(t("log.memory.qdrant_batch_write_edge", e=e))
 
 
 async def upsert_entity_vectors_batch(entities_data: list[dict]):
-    """批量写入 Entity 向量到 Qdrant。
-
-    Entity Collection 使用 named vectors：name_dense + summary_dense + sparse。
-    批量写入必须与单条 upsert_entity_vector 保持完全一致的向量结构。
-    """
+    """批量写入 Entity 向量到 Qdrant（name_dense + summary_dense + sparse）。"""
     from gsuid_core.ai_core.rag.base import client
 
     if client is None or not entities_data:
@@ -479,17 +586,31 @@ async def upsert_entity_vectors_batch(entities_data: list[dict]):
 
     names: list[str] = []
     summaries: list[str] = []
+    normalized_summaries: list[str] = []
     sparse_texts: list[str] = []
+    normalized_aliases: list[list[str]] = []
     for d in entities_data:
         name = str(d["name"])
-        summary = str(d.get("summary", "") or "")
+        is_spk = bool(d["is_speaker"]) if "is_speaker" in d else False
+        summary_raw = d["summary"] if "summary" in d else ""
+        summary = normalize_entity_vector_summary(summary_raw, is_speaker=is_spk)
+        normalized_summaries.append(summary)
+        raw_tags = d["tag"] if "tag" in d and isinstance(d["tag"], list) else []
+        rich_tags = [] if is_spk else rich_entity_tags(raw_tags)
+        raw_aliases = d["aliases"] if "aliases" in d and isinstance(d["aliases"], list) else []
+        aliases = [str(a).strip() for a in raw_aliases if isinstance(a, str) and a.strip()]
+        normalized_aliases.append(aliases)
         names.append(name)
-        summaries.append(summary if summary else name)
-        sparse_texts.append(f"{name}: {summary}" if summary else name)
+        embed_sum = " ".join(part for part in (summary, " ".join(rich_tags)) if part).strip()
+        summaries.append(embed_sum if embed_sum else name)
+        sparse_parts = [name, *aliases, *rich_tags]
+        if summary:
+            sparse_parts.append(summary)
+        sparse_texts.append(" ".join(sparse_parts))
 
     name_vectors = await _embed_batch_async(names)
     summary_vectors = await _embed_batch_async(summaries)
-    sparse_vectors = await _sparse_embed_batch_async(sparse_texts)
+    sparse_vectors = await sparse_embed_batch_async(sparse_texts)
 
     points = []
     for i, d in enumerate(entities_data):
@@ -500,17 +621,28 @@ async def upsert_entity_vectors_batch(entities_data: list[dict]):
         }
         if sv is not None:
             vector_data["sparse"] = sv
+        is_spk = bool(d["is_speaker"]) if "is_speaker" in d else False
+        uid = d["user_id"] if "user_id" in d else None
+        tags = d["tag"] if "tag" in d and isinstance(d["tag"], list) else []
+        ekind = d["entity_kind"] if "entity_kind" in d and isinstance(d["entity_kind"], str) else ""
+        avatar = d["avatar_url"] if "avatar_url" in d and isinstance(d["avatar_url"], str) else ""
         points.append(
             PointStruct(
                 id=d["entity_id"],
                 vector=vector_data,
                 payload={
                     "name": d["name"],
-                    "summary": d.get("summary", "") or "",
+                    "summary": normalized_summaries[i],
                     "scope_key": d["scope_key"],
-                    "is_speaker": d.get("is_speaker", False),
-                    "user_id": d.get("user_id"),
-                    "tag": d.get("tag", []),
+                    "is_speaker": is_spk,
+                    "user_id": uid,
+                    "tag": tags,
+                    "aliases": normalized_aliases[i],
+                    "entity_kind": ekind,
+                    "avatar_url": avatar,
+                    "created_at_ts": float(d["created_at_ts"])
+                    if "created_at_ts" in d and isinstance(d["created_at_ts"], (int, float))
+                    else time.time(),
                 },
             )
         )
@@ -523,7 +655,7 @@ async def upsert_entity_vectors_batch(entities_data: list[dict]):
             raise
 
 
-async def upsert_edge_vectors_batch(edges_data: list[dict]):
+async def upsert_edge_vectors_batch(edges_data: Sequence[Mapping[str, object]]):
     """批量写入 Edge 向量到 Qdrant
 
     采用"批量 Embedding + 单次加锁写入"模式，
@@ -538,30 +670,40 @@ async def upsert_edge_vectors_batch(edges_data: list[dict]):
     if client is None or not edges_data:
         return
 
-    # 1. 锁外：批量计算所有 embedding
-    texts = [d["fact"] for d in edges_data]
+    # 1. 锁外：批量计算所有 embedding（优先使用语义富化索引串，展示仍保留原 fact）
+    texts = [
+        str(d["index_text"]).strip() if ("index_text" in d and str(d["index_text"]).strip()) else str(d["fact"])
+        for d in edges_data
+    ]
 
     # 批量 Dense Embedding：一次 embed 调用处理所有文本
     dense_vectors = await _embed_batch_async(texts)
 
     # BUG-08 修复：使用批量 Sparse Embedding 接口，提升大量文本时的效率
-    sparse_vectors = await _sparse_embed_batch_async(texts)
+    sparse_vectors = await sparse_embed_batch_async(texts)
 
     # 2. 组装 PointStruct
     points = []
     for i, d in enumerate(edges_data):
+        pid = str(d["edge_id"]).strip() if "edge_id" in d and d["edge_id"] is not None else ""
+        if not pid:
+            continue
         sv = sparse_vectors[i]
         points.append(
             PointStruct(
-                id=d["edge_id"],
+                id=pid,
                 vector={"dense": dense_vectors[i]} if sv is None else {"dense": dense_vectors[i], "sparse": sv},
                 payload={
                     "fact": d["fact"],
+                    "index_text": texts[i],
                     "scope_key": d["scope_key"],
                     "valid_at_ts": d["valid_at_ts"] if "valid_at_ts" in d else None,
                     "invalid_at_ts": d["invalid_at_ts"] if "invalid_at_ts" in d else None,
+                    "expired_at_ts": d["expired_at_ts"] if "expired_at_ts" in d else None,
                     "source_entity_id": d["source_entity_id"] if "source_entity_id" in d else "",
                     "target_entity_id": d["target_entity_id"] if "target_entity_id" in d else "",
+                    "target_entity_kind": d["target_entity_kind"] if "target_entity_kind" in d else "",
+                    "resolution_state": d["resolution_state"] if "resolution_state" in d else "active",
                 },
             )
         )
@@ -581,8 +723,12 @@ async def _hybrid_search_episodes(
     ts_range: Optional[tuple[float, float]] = None,
     score_threshold: float = 0.3,
     session_ids: Optional[list[str]] = None,
+    speaker_id: str | None = None,
 ) -> list["Episode"]:
     """搜索 Episode"""
+    extra_must: list[Condition] = []
+    if speaker_id:
+        extra_must.append(FieldCondition(key="speaker_ids", match=MatchValue(value=speaker_id)))
     results = await _hybrid_search_impl(
         MEMORY_EPISODES_COLLECTION,
         query,
@@ -591,15 +737,16 @@ async def _hybrid_search_episodes(
         score_threshold=score_threshold,
         ts_range=ts_range,
         session_ids=session_ids,
+        extra_must=extra_must or None,
     )
     episodes: list["Episode"] = []
     for r in results:
         # valid_at_ts 是存储的时间戳，需要转换为字符串格式
         valid_at_ts = r["valid_at_ts"] if "valid_at_ts" in r else None
-        if valid_at_ts is not None:
+        if isinstance(valid_at_ts, (int, float)):
             from datetime import datetime, timezone
 
-            valid_at_str = datetime.fromtimestamp(valid_at_ts, tz=timezone.utc).isoformat()
+            valid_at_str = datetime.fromtimestamp(float(valid_at_ts), tz=timezone.utc).isoformat()
         else:
             valid_at_str = ""
         ep: Episode = {
@@ -609,48 +756,144 @@ async def _hybrid_search_episodes(
             "scope_key": r["scope_key"] if "scope_key" in r and isinstance(r["scope_key"], str) else "",
             "embedding": [],
         }
+        raw_score = r["score"] if "score" in r else None
+        if isinstance(raw_score, (int, float)):
+            ep["score"] = float(raw_score)
+        raw_dense = r["dense_score"] if "dense_score" in r else None
+        if isinstance(raw_dense, (int, float)):
+            ep["dense_score"] = float(raw_dense)
         sid = r["session_id"] if "session_id" in r else None
         if isinstance(sid, str) and sid:
             ep["session_id"] = sid
         turn = r["turn_index"] if "turn_index" in r else None
         if isinstance(turn, int):
             ep["turn_index"] = turn
+        spks = r["speaker_ids"] if "speaker_ids" in r else None
+        if isinstance(spks, list):
+            ep["speaker_ids"] = [str(s) for s in spks if s is not None]
         episodes.append(ep)
     return episodes
+
+
+def _r_str(data: Mapping[str, object], key: str) -> str:
+    val = data[key] if key in data else ""
+    return val if isinstance(val, str) else ""
+
+
+def _r_opt_float(data: Mapping[str, object], key: str) -> float | None:
+    val = data[key] if key in data else None
+    return float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else None
+
+
+def _entity_from_payload(
+    point_id: str,
+    payload: Mapping[str, object],
+    score: float,
+    *,
+    include_meta: bool = False,
+) -> "Entity":
+    tag = payload["tag"] if "tag" in payload else []
+    tag_text = ",".join(item for item in tag if isinstance(item, str)) if isinstance(tag, list) else str(tag)
+    ent: "Entity" = {
+        "id": point_id,
+        "name": _r_str(payload, "name"),
+        "summary": _r_str(payload, "summary"),
+        "entity_type": tag_text,
+        "layer": 0,
+        "score": score,
+    }
+    sk = _r_str(payload, "scope_key")
+    if sk:
+        ent["scope_key"] = sk
+    if include_meta:
+        ekind = _r_str(payload, "entity_kind")
+        if ekind:
+            ent["entity_kind"] = ekind
+        raw_aliases = payload["aliases"] if "aliases" in payload and isinstance(payload["aliases"], list) else []
+        if raw_aliases:
+            ent["aliases"] = [str(a) for a in raw_aliases if isinstance(a, str) and a]
+    cts = _r_opt_float(payload, "created_at_ts")
+    if cts is not None:
+        ent["created_at_ts"] = cts
+    return ent
+
+
+async def search_entities_dense_cosine(
+    query: str,
+    scope_keys: list[str],
+    top_k: int = 5,
+    score_threshold: float = 0.0,
+) -> list["Entity"]:
+    """纯稠密余弦检索 Entity（直查 ``name_dense``，返回真实余弦分用于实体去重）。"""
+    from gsuid_core.ai_core.rag.base import client
+
+    if client is None or not scope_keys or not query.strip():
+        return []
+    query_dense = await _embed_async(query)
+    points = await hybrid_query(
+        MEMORY_ENTITIES_COLLECTION,
+        query_dense,
+        None,
+        limit=top_k,
+        dense_using="name_dense",
+        query_filter=_scope_filter(scope_keys),
+        dense_score_threshold=score_threshold if score_threshold > 0 else None,
+    )
+    return [_entity_from_payload(str(p.id), p.payload or {}, float(p.score), include_meta=True) for p in points]
 
 
 async def _hybrid_search_entities(
     query: str,
     scope_keys: list[str],
     top_k: int = 20,
+    entity_kinds: Sequence[str] | None = None,
 ) -> list["Entity"]:
     """搜索 Entity"""
+    extra_must: list[Condition] = []
+    if entity_kinds:
+        kinds = [k for k in entity_kinds if k]
+        if kinds:
+            extra_must.append(FieldCondition(key="entity_kind", match=MatchAny(any=kinds)))
     results = await _hybrid_search_impl(
-        MEMORY_ENTITIES_COLLECTION, query, scope_keys, top_k, dense_vector_name="summary_dense"
+        MEMORY_ENTITIES_COLLECTION,
+        query,
+        scope_keys,
+        top_k,
+        dense_vector_name="summary_dense",
+        extra_must=extra_must or None,
     )
-    entities: list["Entity"] = []
-    for r in results:
-        tag = r["tag"] if "tag" in r else []
-        entities.append(
-            {
-                "id": r["id"],
-                "name": r["name"] if "name" in r else "",
-                "summary": r["summary"] if "summary" in r else "",
-                "entity_type": ",".join(tag) if isinstance(tag, list) else str(tag),
-                "layer": 0,
-                "score": r["score"] if "score" in r else 0.0,
-            }
-        )
-    return entities
+    return [_entity_from_payload(str(r["id"]), r, _r_opt_float(r, "score") or 0.0) for r in results]
 
 
 async def _hybrid_search_edges(
     query: str,
     scope_keys: list[str],
     top_k: int = 20,
+    entity_ids_any: Sequence[str] | None = None,
+    target_entity_kinds: Sequence[str] | None = None,
 ) -> list["Edge"]:
     """搜索 Edge，并批量回填 source_name / target_name"""
-    results = await _hybrid_search_impl(MEMORY_EDGES_COLLECTION, query, scope_keys, top_k)
+    extra_must: list[Condition] = []
+    if target_entity_kinds:
+        kinds = [k for k in target_entity_kinds if k]
+        if kinds:
+            extra_must.append(FieldCondition(key="target_entity_kind", match=MatchAny(any=kinds)))
+    extra_should: list[Condition] | None = None
+    if entity_ids_any:
+        eids = [eid for eid in entity_ids_any if eid]
+        if eids:
+            extra_should = [
+                FieldCondition(key="source_entity_id", match=MatchAny(any=eids)),
+                FieldCondition(key="target_entity_id", match=MatchAny(any=eids)),
+            ]
+    results = await _hybrid_search_impl(
+        MEMORY_EDGES_COLLECTION,
+        query,
+        scope_keys,
+        top_k,
+        extra_must=extra_must or None,
+        extra_should=extra_should,
+    )
 
     # Qdrant payload 字段可能因迁移或 patch 缺失。
     # 依 §1.4 使用 in 与 isinstance 守卫直接访问。
@@ -682,52 +925,54 @@ async def _hybrid_search_edges(
 
     edges: list["Edge"] = []
     for r in results:
-        # 按 AGENTS.md §1.4：所有 payload 字段显式 `in` + isinstance 守卫后直接访问
-        source_id: str = ""
-        if "source_entity_id" in r and isinstance(r["source_entity_id"], str):
-            source_id = r["source_entity_id"]
-        target_id: str = ""
-        if "target_entity_id" in r and isinstance(r["target_entity_id"], str):
-            target_id = r["target_entity_id"]
-        fact: str = ""
-        if "fact" in r and isinstance(r["fact"], str):
-            fact = r["fact"]
-        score: float = 0.0
-        if "score" in r and isinstance(r["score"], (int, float)):
-            score = float(r["score"])
-        invalid_at_ts: float | None = None
-        if "invalid_at_ts" in r:
-            value = r["invalid_at_ts"]
-            if isinstance(value, (int, float)) or value is None:
-                invalid_at_ts = value
-        valid_at_ts: float | None = None
-        if "valid_at_ts" in r:
-            value = r["valid_at_ts"]
-            if isinstance(value, (int, float)) or value is None:
-                valid_at_ts = value
-        # 按 AGENTS.md §1.4：dict lookup 也走显式分支，不写 `d[k] if k in d else ""` 兜底
-        source_name: str = ""
-        if source_id in id_to_name:
-            source_name = id_to_name[source_id]
-        target_name: str = ""
-        if target_id in id_to_name:
-            target_name = id_to_name[target_id]
-
-        edges.append(
-            {
-                "id": r["id"],
-                "source_id": source_id,
-                "target_id": target_id,
-                "source_name": source_name,
-                "target_name": target_name,
-                "fact": fact,
-                "weight": 0.0,  # 占位：检索期 dual_route 据 mention_count/decay_score 富集
-                "score": score,
-                "valid_at_ts": valid_at_ts,
-                "invalid_at_ts": invalid_at_ts,
-            }
-        )
+        invalid_at_ts = _r_opt_float(r, "invalid_at_ts")
+        resolution_state = _r_str(r, "resolution_state")
+        if invalid_at_ts is not None or resolution_state in ("superseded", "retracted"):
+            continue
+        source_id = _r_str(r, "source_entity_id")
+        target_id = _r_str(r, "target_entity_id")
+        edge_item: "Edge" = {
+            "id": str(r["id"]),
+            "source_id": source_id,
+            "target_id": target_id,
+            "source_name": id_to_name[source_id] if source_id in id_to_name else "",
+            "target_name": id_to_name[target_id] if target_id in id_to_name else "",
+            "fact": _r_str(r, "fact"),
+            "weight": 0.0,  # 占位：检索期 dual_route 据 mention_count/decay_score 富集
+            "score": _r_opt_float(r, "score") or 0.0,
+            "valid_at_ts": _r_opt_float(r, "valid_at_ts"),
+            "invalid_at_ts": invalid_at_ts,
+        }
+        if resolution_state:
+            edge_item["resolution_state"] = resolution_state
+        idx_text = _r_str(r, "index_text")
+        if idx_text:
+            edge_item["index_text"] = idx_text
+        expired_at_ts = _r_opt_float(r, "expired_at_ts")
+        if expired_at_ts is not None:
+            edge_item["expired_at_ts"] = expired_at_ts
+        scope_key = _r_str(r, "scope_key")
+        if scope_key:
+            edge_item["scope_key"] = scope_key
+        raw_dense = _r_opt_float(r, "dense_score")
+        if raw_dense is not None:
+            edge_item["dense_score"] = raw_dense
+        edges.append(edge_item)
     return edges
+
+
+def _cosine_sim(a: Sequence[float], b: Sequence[float]) -> float:
+    if not a or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    denom = math.sqrt(na) * math.sqrt(nb)
+    return (dot / denom) if denom > 0.0 else 0.0
 
 
 async def _hybrid_search_impl(
@@ -739,7 +984,9 @@ async def _hybrid_search_impl(
     dense_vector_name: str = "dense",
     ts_range: Optional[tuple[float, float]] = None,
     session_ids: Optional[list[str]] = None,
-) -> list[dict]:
+    extra_must: Sequence[Condition] | None = None,
+    extra_should: Sequence[Condition] | None = None,
+) -> list[dict[str, object]]:
     """Qdrant Hybrid Search 实现：Dense + Sparse(BM25) 原生 RRF 融合
 
     检索机制（RRF 融合 / 稀疏降级纯 dense / 结构异常·索引崩溃降级空结果）统一走
@@ -758,29 +1005,28 @@ async def _hybrid_search_impl(
         return []
 
     query_dense = await _embed_async(query)
-    query_sparse = await _sparse_embed_async(query)
+    query_sparse = await sparse_embed_single(query)
 
     scope_filter = _scope_filter(scope_keys)
 
-    # 时间范围过滤（valid_at_ts payload Range）：时间分桶语义检索用，
-    # 把"相关"和"落在指定时段"两个条件同时下推到 Qdrant。
+    # 时间范围与私聊属主过滤下推到 Qdrant，避免大群全员检索把本人条目挤出 top_k。
     extra_conds: list[Condition] = []
     if ts_range is not None:
         extra_conds.append(FieldCondition(key="valid_at_ts", range=Range(gte=ts_range[0], lte=ts_range[1])))
     if session_ids:
         extra_conds.append(FieldCondition(key="session_id", match=MatchAny(any=session_ids)))
-    if extra_conds:
-        if scope_filter is None:
-            scope_filter = Filter(must=extra_conds)
-        else:
-            raw_must = scope_filter.must
-            must: list[Condition] = []
-            if raw_must is not None:
-                must.extend(raw_must)
-            scope_filter = Filter(must=must + extra_conds)
+    if extra_must:
+        extra_conds.extend(extra_must)
+    should_conds: list[Condition] | None = list(extra_should) if extra_should else None
+    if extra_conds or should_conds:
+        must: list[Condition] = []
+        if scope_filter is not None and scope_filter.must is not None:
+            must.extend(scope_filter.must)
+        must.extend(extra_conds)
+        scope_filter = Filter(must=must or None, should=should_conds)
 
-    # 余弦门仅下推至 dense 分支；混合检索 RRF 名次分不能作余弦硬筛。
-    # 融合精排交由上层 dual_route 的 Reranker 处理。
+    # 混合 RRF 时顺带取回 dense 向量以还原原始余弦分，避免 RRF 名次分污染相关度门。
+    use_pure_dense = query_sparse is None
     points = await hybrid_query(
         collection_name,
         query_dense,
@@ -789,8 +1035,18 @@ async def _hybrid_search_impl(
         dense_using=dense_vector_name,
         query_filter=scope_filter,
         dense_score_threshold=score_threshold if score_threshold > 0 else None,
+        with_vectors=False if use_pure_dense else [dense_vector_name],
     )
-    results = [{"id": r.id, "score": r.score, **(r.payload or {})} for r in points]
+    results: list[dict[str, object]] = []
+    for r in points:
+        row: dict[str, object] = {"id": r.id, "score": r.score, **(r.payload or {})}
+        if use_pure_dense:
+            row["dense_score"] = float(r.score)
+        else:
+            vec = _dense_from_point_vector(r.vector, dense_vector_name)
+            if vec:
+                row["dense_score"] = round(_cosine_sim(query_dense, vec), 6)
+        results.append(row)
     return results
 
 
@@ -800,20 +1056,41 @@ async def search_episodes(
     top_k: int = 10,
     score_threshold: float = 0.3,
     session_ids: Optional[list[str]] = None,
+    speaker_id: str | None = None,
 ) -> list["Episode"]:
     return await _hybrid_search_episodes(
-        query, scope_keys, top_k, score_threshold=score_threshold, session_ids=session_ids
+        query,
+        scope_keys,
+        top_k,
+        score_threshold=score_threshold,
+        session_ids=session_ids,
+        speaker_id=speaker_id,
     )
 
 
-def _dense_from_point_vector(vector: object) -> list[float]:
-    if isinstance(vector, dict) and "dense" in vector:
-        raw = vector["dense"]
-        if isinstance(raw, list):
-            return [float(x) for x in raw if isinstance(x, (int, float))]
+def _dense_from_point_vector(vector: object, vector_name: str = "dense") -> list[float]:
+    if isinstance(vector, dict):
+        if vector_name in vector and isinstance(vector[vector_name], list):
+            return [float(x) for x in vector[vector_name] if isinstance(x, (int, float))]
+        if "dense" in vector and isinstance(vector["dense"], list):
+            return [float(x) for x in vector["dense"] if isinstance(x, (int, float))]
     if isinstance(vector, list):
         return [float(x) for x in vector if isinstance(x, (int, float))]
     return []
+
+
+def _is_valid_qdrant_point_id(raw_id: str) -> bool:
+    """Qdrant 仅接受 UUID 或无符号整数；过滤 pending:* 等内存临时 ID 避免整批 400。"""
+    s = (raw_id or "").strip()
+    if not s or s.startswith("pending:"):
+        return False
+    if s.isdigit():
+        return True
+    try:
+        uuid.UUID(s)
+        return True
+    except ValueError:
+        return False
 
 
 async def retrieve_episode_dense_vectors(episode_ids: list[str]) -> dict[str, list[float]]:
@@ -822,10 +1099,13 @@ async def retrieve_episode_dense_vectors(episode_ids: list[str]) -> dict[str, li
 
     if client is None or not episode_ids:
         return {}
+    valid_ids = [eid for eid in episode_ids if _is_valid_qdrant_point_id(eid)]
+    if not valid_ids:
+        return {}
     out: dict[str, list[float]] = {}
     chunk = 256
-    for i in range(0, len(episode_ids), chunk):
-        batch = episode_ids[i : i + chunk]
+    for i in range(0, len(valid_ids), chunk):
+        batch = valid_ids[i : i + chunk]
         try:
             records = await client.retrieve(
                 collection_name=MEMORY_EPISODES_COLLECTION,
@@ -854,71 +1134,30 @@ async def search_episodes_in_range(
     return await _hybrid_search_episodes(query, scope_keys, top_k, ts_range=(start_ts, end_ts))
 
 
-async def search_entities(query: str, scope_keys: list[str], top_k: int = 20) -> list["Entity"]:
-    return await _hybrid_search_entities(query, scope_keys, top_k)
+async def search_entities(
+    query: str,
+    scope_keys: list[str],
+    top_k: int = 20,
+    entity_kinds: Sequence[str] | None = None,
+) -> list["Entity"]:
+    return await _hybrid_search_entities(query, scope_keys, top_k, entity_kinds=entity_kinds)
 
 
-async def search_edges(query: str, scope_keys: list[str], top_k: int = 20) -> list["Edge"]:
+async def search_edges(
+    query: str,
+    scope_keys: list[str],
+    top_k: int = 20,
+    entity_ids_any: Sequence[str] | None = None,
+    target_entity_kinds: Sequence[str] | None = None,
+) -> list["Edge"]:
     """在 Edge Collection 中搜索相似向量"""
-    return await _hybrid_search_edges(query, scope_keys, top_k)
-
-
-async def search_categorized_neighbors(
-    entity_ids: list[str],
-    scope_key: str,
-    top_k: int = 5,
-) -> dict[str, list[tuple[str, float]]]:
-    """复用各 Entity 在 Qdrant 中已存的 summary_dense 向量（不重新嵌入），
-    检索同 scope 内最相似的近邻。
-
-    返回 ``{entity_id: [(neighbor_id, cosine_score), ...]}``：已剔除自身、按相似度降序。
-    供分层图 Layer-1 向量预分配（把新实体并入近邻所在 Category）使用。
-    """
-    from gsuid_core.ai_core.rag.base import client
-
-    if client is None or not entity_ids:
-        return {}
-
-    scope_filter = _scope_filter(scope_key)
-
-    try:
-        retrieved = await client.retrieve(
-            collection_name=MEMORY_ENTITIES_COLLECTION,
-            ids=list(entity_ids),
-            with_payload=False,
-            with_vectors=["summary_dense"],
-        )
-    except Exception as e:
-        logger.warning(t("log.memory.qdrant_batch_fetch_entity_fail", e=e))
-        return {}
-
-    id_to_vector: dict[str, list[float]] = {}
-    for point in retrieved:
-        vector = point.vector
-        if isinstance(vector, dict) and "summary_dense" in vector:
-            dense = vector["summary_dense"]
-            if isinstance(dense, list):
-                # summary_dense 恒为一维 dense；过滤出数值元素，排除多向量分支以对齐 list[float]
-                id_to_vector[str(point.id)] = [float(x) for x in dense if isinstance(x, (int, float))]
-
-    neighbors: dict[str, list[tuple[str, float]]] = {}
-    for entity_id, dense in id_to_vector.items():
-        try:
-            response = await client.query_points(
-                collection_name=MEMORY_ENTITIES_COLLECTION,
-                query=dense,
-                using="summary_dense",
-                query_filter=scope_filter,
-                limit=top_k + 1,
-                with_payload=False,
-            )
-        except Exception as e:
-            logger.warning(t("log.memory.qdrant_entity_nearest_neighbor_fail", entity_id=entity_id, e=e))
-            continue
-        pairs = [(str(p.id), p.score) for p in response.points if str(p.id) != entity_id]
-        if pairs:
-            neighbors[entity_id] = pairs[:top_k]
-    return neighbors
+    return await _hybrid_search_edges(
+        query,
+        scope_keys,
+        top_k,
+        entity_ids_any=entity_ids_any,
+        target_entity_kinds=target_entity_kinds,
+    )
 
 
 async def get_entities_by_ids(entity_ids: list[str], scope_keys: list[str]) -> list["Entity"]:
@@ -935,14 +1174,17 @@ async def get_entities_by_ids(entity_ids: list[str], scope_keys: list[str]) -> l
         return []
 
     from gsuid_core.ai_core.rag.base import client as qdrant_client
-    from gsuid_core.ai_core.memory.vector.collections import MEMORY_ENTITIES_COLLECTION
 
     if qdrant_client is None:
         return []
 
+    valid_ids = [eid for eid in entity_ids if _is_valid_qdrant_point_id(eid)]
+    if not valid_ids:
+        return []
+
     results = await qdrant_client.retrieve(
         collection_name=MEMORY_ENTITIES_COLLECTION,
-        ids=entity_ids,
+        ids=valid_ids,
         with_payload=True,
         with_vectors=False,
     )
@@ -950,157 +1192,11 @@ async def get_entities_by_ids(entity_ids: list[str], scope_keys: list[str]) -> l
     entities: list["Entity"] = []
     for r in results:
         payload = r.payload
-        if payload is None:
+        if payload is None or _r_str(payload, "scope_key") not in scope_keys:
             continue
-        # 过滤不在指定 scope_keys 中的 entity
-        entity_scope_key = payload["scope_key"] if "scope_key" in payload else ""
-        if not isinstance(entity_scope_key, str) or entity_scope_key not in scope_keys:
-            continue
-
-        tag = payload["tag"] if "tag" in payload else []
-        tag_text = ",".join(item for item in tag if isinstance(item, str)) if isinstance(tag, list) else ""
-        name = payload["name"] if "name" in payload else ""
-        summary = payload["summary"] if "summary" in payload else ""
-        entities.append(
-            {
-                "id": str(r.id),
-                "name": name if isinstance(name, str) else "",
-                "summary": summary if isinstance(summary, str) else "",
-                "entity_type": tag_text,
-                "layer": 0,
-                "score": 0.0,  # One-hop 邻居无相关性分数
-            }
-        )
+        entities.append(_entity_from_payload(str(r.id), payload, 0.0))
 
     return entities
-
-
-# RF-Mem 双过程检索：熟悉度探针 + 回忆环用向量操作
-# 设计：plans/rf_mem_dual_process_retrieval_assessment_20260614.md
-
-
-async def embed_query(text: str) -> list[float]:
-    """对查询文本做一次 dense 嵌入（供回忆环 α-mix 的 query 残差使用）。"""
-    return await _embed_async(text)
-
-
-async def probe_episode_scores(
-    query: str,
-    scope_keys: list[str],
-    k: int = 15,
-    query_vector: Optional[list[float]] = None,
-) -> list[float]:
-    """RF-Mem 熟悉度探针：对 memory_episodes（必要时含冷集 memory_episodes_cold）发一次
-    **纯 dense** 查询，取真实余弦分。
-
-    关键（评估 §5.1/§5.2）：现混合检索 `_hybrid_search_impl` 返回的是 RRF 融合分
-    （量级 ~1/(60+rank)≈0.016），与论文 θ 阈值的**余弦语义不可比**；且其默认
-    `score_threshold=0.3` 会先砍掉低分候选、扭曲"低熟悉度查询"的 s̄/熵。故探针走专用
-    纯 dense 查询、**score_threshold=0、不复用 RRF 那条线**。返回降序余弦分列表（可能短于 k）。
-
-    冷集补查：热集命中不足 k 时（用户有大量冷归档记忆、熟悉度被低估 → 过度路由 Recollection），
-    追加查询冷集补足候选，让 s̄/熵 基于更全的语义邻居计算。两集合并后按余弦降序取前 k。
-
-    ``query_vector``：已算好的 query dense 向量（回忆环复用探针时传入，省一次嵌入）；缺省则现算。
-    """
-    from gsuid_core.ai_core.rag.base import client
-
-    if client is None or not scope_keys:
-        return []
-
-    scope_filter = _scope_filter(scope_keys)
-    try:
-        # embedding 也放入 try：provider 未就绪等异常时降级为"无信号"，由路由保守走 Familiarity，
-        # 绝不让探针把异常冒泡到检索主链路。
-        query_dense = query_vector if query_vector else await _embed_async(query)
-        response = await client.query_points(
-            collection_name=MEMORY_EPISODES_COLLECTION,
-            query=query_dense,
-            using="dense",
-            query_filter=scope_filter,
-            limit=k,
-            with_payload=False,
-        )
-        scores = [p.score for p in response.points]
-        scores.sort(reverse=True)
-        return scores[:k]
-    except Exception as e:
-        logger.debug(t("log.memory.qdrant_familiarity_probe_query", e=e))
-        return []
-
-
-async def dense_search_episodes_with_vectors(
-    query_vector: list[float],
-    scope_keys: list[str],
-    top_n: int,
-    exclude_ids: Optional[set[str]] = None,
-) -> list[CandidatePoint]:
-    """以给定 dense 向量检索 memory_episodes，返回候选的 id / dense 向量 / 余弦分 / 内容。
-
-    供回忆环（KMeans 聚类需要候选向量、α-mix 需要质心）使用。score_threshold=0 取全谱。
-    返回元素形如 ``{"id", "vector", "score", "content", "valid_at_ts", "scope_key"}``；
-    取不到 dense 向量的候选其 ``vector`` 为 None（调用方据此跳过聚类，但仍可作为命中）。
-
-    ``exclude_ids``：检索侧去重——已命中的 Episode 经 ``must_not`` HasId 排除，避免每轮回忆把
-    top-N 槽位浪费在已见 Episode 上、稀释新覆盖（论文在检索侧排除 Seen）。
-    """
-    from gsuid_core.ai_core.rag.base import client
-
-    if client is None or not scope_keys or not query_vector:
-        return []
-
-    scope_filter = _scope_filter(scope_keys)
-    # 将已见 Episode 作为 must_not HasId 叠加到过滤条件，保证空 scope 时依然生效。
-    if exclude_ids:
-        from gsuid_core.ai_core.rag.qmodels import HasIdCondition, ExtendedPointId
-
-        # str id 是合法的 ExtendedPointId，但 qdrant stub 中 list 不变性令直传报错；
-        # must_not 的输出元素类型(含 tuple)亦宽于其入参所需的 List[Condition]——均用 cast 收口。
-        capped = cast("list[ExtendedPointId]", list(exclude_ids)[:1024])
-        existing_must = scope_filter.must if scope_filter is not None else []
-        existing_must_not = (
-            cast("list[Condition]", list(scope_filter.must_not))
-            if scope_filter is not None and scope_filter.must_not
-            else []
-        )
-        existing_must_not.append(HasIdCondition(has_id=capped))
-        scope_filter = Filter(must=existing_must, must_not=existing_must_not)
-    try:
-        response = await client.query_points(
-            collection_name=MEMORY_EPISODES_COLLECTION,
-            query=list(query_vector),
-            using="dense",
-            query_filter=scope_filter,
-            limit=top_n,
-            with_payload=True,
-            with_vectors=["dense"],
-        )
-    except Exception as e:
-        logger.debug(t("log.memory.qdrant_recall_loop_dense_fail", e=e))
-        return []
-
-    out: list[CandidatePoint] = []
-    for p in response.points:
-        vec: Optional[list[float]] = None
-        if isinstance(p.vector, dict) and "dense" in p.vector and isinstance(p.vector["dense"], list):
-            # dense 恒为一维；过滤出数值元素，排除多向量分支以对齐 list[float]
-            vec = [float(x) for x in p.vector["dense"] if isinstance(x, (int, float))]
-        payload = p.payload if p.payload is not None else {}
-        content = payload["content"] if "content" in payload else ""
-        scope_key = payload["scope_key"] if "scope_key" in payload else ""
-        raw_ts = payload["valid_at_ts"] if "valid_at_ts" in payload else None
-        valid_at = float(raw_ts) if isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool) else None
-        out.append(
-            {
-                "id": str(p.id),
-                "vector": vec,
-                "score": p.score,
-                "content": content if isinstance(content, str) else "",
-                "valid_at_ts": valid_at,
-                "scope_key": scope_key if isinstance(scope_key, str) else "",
-            }
-        )
-    return out
 
 
 # --- 生命周期裁剪 / 对账用向量操作（§3.2①、§2） ---

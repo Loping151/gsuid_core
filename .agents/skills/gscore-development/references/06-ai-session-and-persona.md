@@ -50,7 +50,7 @@ async def get_ai_session(event: Event) -> GsCoreAIAgent:
 
 > **身份不变量（system_prompt 内，`persona/prompts.py::SYSTEM_CONSTRAINTS`）**：
 > **用户ID 仅供内部认人**。对外只放在 `<@用户ID>` 或 `<@昵称>` 里。群聊靠 ID 区分发言人——历史经
-> `format_history_for_agent` 渲染成 `id(昵称)`、当前轮经 `_build_relationship_description`
+> `thread_view` 线程视图渲染成 `昵称(用户ID:…)`、当前轮经 `_build_relationship_description`
 > 也带 `用户名(用户ID:…)`——但**回复对外只用昵称或已记的别名**（【群成员称呼】），
 > 既无昵称也无别名时用角色化泛称带过。ID 唯一允许出现在输出的场合是 `<@用户ID>` 或 `<@昵称>`
 > （由 `send_chat_result` 解析成真正的 @，裸 `@` 不解析，见 [§04](./04-event-trigger-flow.md)）。原
@@ -147,23 +147,22 @@ RESOURCE_PATH/persona/{persona_name}/
 | 25–74（默认 50） | 2 | 60 | 默认一整段；层次确实不同才用空行分两条 |
 | 75–100 | 4 | 90 | 可连发多条：**每条之间用一个空行分隔**，每条独立完整 |
 
-档位另有开场接任务应的长度上限（80 / 150 / 200）。它不写进系统提示，控制台也不能改。
-终局正文没有按字数硬拦。
+终局正文与接话都没有按字数硬拦。
 
 - 契约句只讲**结构**，不含业务垂直词与角色口癖，框架层人格中性（AGENTS.md §1.9）。
 - 建 session 时经 `processor.build_persona_prompt` 进 **system 稳定前缀**，会话内不改串
   （§1.7）。改说话强度、建议字数或提示词组后，用这张人格的每一路会话都会重建。
-- 气泡数与 `ai_config.main_channel_visible_limit` 是**两把相乘的闸**，只调一把没反应。
+- 气泡数与 `speech_policy.MAIN_CHANNEL_VISIBLE_LIMIT`（固定为 2）是**两把相乘的闸**。
 - ⚠️ 边界对齐 `options=[0, 25, 50, 75, 100]`，**默认 50 必须落在「默认」档**——
   改分档时别让默认值掉进 terse，否则升级即静默把「最多 2 条」降成 1 条。
-  锁在 `tests/test_send_chat_result_bubbles.py`。
+  锁在 `tests/test_bot_and_models.py::test_chat_style_contract`。
 
 ### 工具三层来源（`enabled_tools` 只管中间一层）
 
 | 层 | 内容 | 受 `enabled_tools` 收放 |
 |----|------|----------------------|
 | 常驻直装 | `MAIN_AGENT_CORE_TOOLS`（`send_message_by_ai` / `find_tools` / `create_subagent` …）+ persona `tool_names` | ❌ 框架能力，恒在场 |
-| 向量检索 | L3 语义召回 + `find_tools` 域检索 + `RetrievableToolset` 动态暴露 | ✅ 唯一受管辖的一层 |
+| 向量检索 | L3 语义召回产当轮 user 侧种子 + `find_tools` 域检索 + `call_tool` 按需执行 | ✅ 唯一受管辖的一层 |
 | 能力族静态挂载 | 仅能力代理节点仍可显式声明静态族（`task_basics` 等）；persona 侧已固定 `dynamic`，不再开放配置 | ❌ |
 
 判定口是 `ai_core/agent_node/tool_scope.py` 的 `ToolScope`（一次装配取一次快照，
@@ -181,9 +180,9 @@ RESOURCE_PATH/persona/{persona_name}/
 - **自主行动**（默认关）：`active_hours` 与 `timezone` 同时挡住定时巡检。
   间隔、步数、模型、关心温区、兴趣和每小时/每天主动上限只给自主行动用。
   见 [§8.4](./08-heartbeat-scheduled-planning.md)。
-- **命令补充**（默认关）：命令回复发出后写入当前会话；`aside_image_probability` /
-  `aside_text_probability` / `aside_mixed_probability` 为 0 到 1 的点评概率；
-  `aside_allow_tools` 控制点评能不能用工具。概率未中也保留回执。见 [§04](./04-event-trigger-flow.md)。
+- **命令补充**（默认关）：命令回复发出后以 `receipt` 进收件箱；`aside_image_probability` /
+  `aside_text_probability` / `aside_mixed_probability` 为 0 到 1 的点评概率（对应形态 `> 0` 时失败/用法报错回执直接触发，设为 `0` 完全关闭）；
+  `aside_allow_tools` 控制正常回执点评是否可用工具与插件只读源码，失败回执默认解锁并由人格自主决策。见 [§04](./04-event-trigger-flow.md)。
 - **scope**：`disabled`（不启用）/ `global`（全部群聊+私聊）/ `global_group`（仅全部群聊）/
   `global_private`（仅全部私聊）/ `specific`（仅 `target_groups`）
 
@@ -219,13 +218,14 @@ RESOURCE_PATH/persona/{persona_name}/
 | `error_content_policy` | `这条消息触发了内容安全策略，我没法处理` | 内容安全 |
 
 > **出戏拦截没有罐头文案**（2026-09 起）：`fallback_ooc` / `fallback_machine` 两个键与
-> `output_firewall.fallback_ooc_text` / `fallback_machine_text` 访问器已删除。命中闸门一律
+> 旧 `output_firewall` 兜底访问器已删除（OOC 规则表已迁至 `control/outbound_detectors.py`）。命中闸门一律
 > 让当前人格自己重说一句（`gs_agent._ooc_recover_persona_voice`，两次机会），两次都不干净时
 > 人格/一致性类**原样发送**、`fund_claim` / `machine_dump` 与模型主动沉默才丢弃；没有 run 的
 > 出口（主动播报 / `send_chat_result` 末端）直接丢弃正文。
 > 剩下的 `error_*` 全是**供应商侧**失败（超时 / 套餐打满 / 内容审核），那不是「角色在说话」。
-> 长任务开场句同理（2026-10）：`task_ack` 键已删除。开场句由模型在委派的同一次回复里写，
-> `create_subagent` 派发成功后代发；没写就由回执允许当前人格补一句（见 07 §「委派开场句」）。
+> 后台任务接话同理（2026-11）：`task_ack` 键与 Python 开场句代发机制已删除。后台派发后若发起人
+> 本轮尚未收到回复，由后置注入的 `ASYNC_DISPATCH_ACK_NUDGE` 提示当前人格自己简短应一声
+> （见 07 §「一轮只说一句与后台派发后置接话」）。
 
 ### Persona 配置热重载特殊处理
 
@@ -271,7 +271,7 @@ TTL，须接受画像刷新会改串打掉前缀。
 - `at_list` 渲染为「@了用户: id(昵称)（@的是这位用户，不是你）」——前提是入库层
   （`handler.msg_process`）已把 @Bot 转成 `is_tome`、不进 at_list（该比较已做 str 归一化，
   改适配器时保持 at 段 data 可 str 化）。
-- 同一用户在合并窗口（`ai_config.history_merge_window`，默认 120s）内的连发合并为一个
+- 同一用户在合并窗口（`const.HISTORY_MERGE_WINDOW_S`，120s）内的连发合并为一个
   发言块；窗口**锚定组内首条**而非相邻两条——链式相邻比较会让长独白无限合并成只有首条
   时间戳的巨块，heartbeat 的时效判断（"你刚刚才说过话"）会被带偏。改合并逻辑时保持
   "块跨度有上限"这个不变式。

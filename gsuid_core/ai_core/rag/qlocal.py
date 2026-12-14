@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Mapping, TypeVar, Protocol, Sequence, Awaitable, runtime_checkable
+from typing import Mapping, TypeVar, Sequence, Awaitable
 from pathlib import Path
 
 from qdrant_client import models as qm
@@ -83,7 +83,7 @@ def _match(value: MatchValue | MatchAny | None) -> qm.MatchValue | qm.MatchAny |
         if isinstance(value.value, str):
             return qm.MatchValue(value=value.value)
         if isinstance(value.value, bool):
-            return qm.MatchValue(value=int(value.value))
+            return qm.MatchValue(value=value.value)
         if isinstance(value.value, int):
             return qm.MatchValue(value=value.value)
         return qm.MatchValue(value=str(value.value))
@@ -188,40 +188,6 @@ def _with_names(value: bool | Sequence[str]) -> bool | list[str]:
     if isinstance(value, bool):
         return value
     return [item for item in value if isinstance(item, str)]
-
-
-class _PointLike(Protocol):
-    id: object
-    version: object
-    score: object
-    payload: object
-    vector: object
-
-
-class _VectorObj(Protocol):
-    size: object
-    distance: object
-    on_disk: object
-
-
-class _ParamsObj(Protocol):
-    vectors: object
-    sparse_vectors: object
-    on_disk_payload: object
-
-
-class _ConfigObj(Protocol):
-    params: _ParamsObj
-
-
-class _InfoObj(Protocol):
-    config: _ConfigObj
-    payload_schema: object
-
-
-@runtime_checkable
-class _SchemaObj(Protocol):
-    data_type: object
 
 
 _T = TypeVar("_T")
@@ -446,6 +412,19 @@ class LocalQdrant:
                 collection_name=collection_name,
                 field_name=field_name,
                 field_schema=_schema(field_schema),
+            )
+        )
+
+    async def delete_payload_index(
+        self,
+        *,
+        collection_name: str,
+        field_name: str,
+    ) -> None:
+        await self._run(
+            self._inner.delete_payload_index(
+                collection_name=collection_name,
+                field_name=field_name,
             )
         )
 

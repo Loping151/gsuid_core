@@ -13,6 +13,8 @@ from typing import Optional
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.configs.task_kinds import TASK_RELATIONSHIP_DISTILL
+from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 
 _TRIGGER_MIN_SCORE = 35
 _TRIGGER_MIN_NEW_INTERACTIONS = 15
@@ -34,8 +36,12 @@ _PROMPT = """下面是你和「{user_name}」最近的直接对话，以及你�
 
 请用你自己的口吻，更新你对你们相处方式的印象。只输出一个 JSON 对象，不要输出别的内容：
 {{"interaction_vibe": "一句第一人称的话，50 字以内，写你和 TA 平时怎么相处",
-"shared_callbacks": ["你们之间专属的共同梗或约定，每条 35 字以内，最多 3 条"]}}
-只写对话里真的出现过的事，不要编造。不要写成以后说话要遵守的规矩。"""
+"shared_callbacks": ["你们之间专属的共同老梗、玩笑外号或私人约定，每条 35 字以内，最多 3 条；没有则输出空数组 []"]}}
+要求：
+1. shared_callbacks 只收真正反复提起的玩笑、默契梗、互怼暗号或私人小约定；
+2. 严禁把一次性的排障细节、代码/配置改动、工具查询、正经业务或问答结论写成「共同梗」；
+3. 若最近对话没有新的真正老梗，只保留旧列表里仍属玩笑/约定的条目，清理误混入的排障或业务项；没有则填 []；
+4. 只写对话里真的出现过的事，不要编造，也不要写成以后说话要遵守的规矩。"""
 
 
 async def maybe_schedule_dyadic_distill(
@@ -48,7 +54,7 @@ async def maybe_schedule_dyadic_distill(
     score_after: int,
 ) -> None:
     """结算后钩子：满足阈值且同键无在途任务时，后台蒸馏一轮。"""
-    if not persona_name or score_after < _TRIGGER_MIN_SCORE:
+    if not persona_name or score_after < _TRIGGER_MIN_SCORE or is_persona_frozen(persona_name):
         return
     from gsuid_core.ai_core.database.models import UserFavorability
 
@@ -110,8 +116,9 @@ async def _run_dyadic_distill(
 
     new_count = row.interaction_count
     try:
-        from gsuid_core.ai_core.utils import is_agent_error_text, extract_json_from_text
+        from gsuid_core.ai_core.utils import extract_json_from_text
         from gsuid_core.ai_core.gs_agent import create_agent
+        from gsuid_core.ai_core.agent_errors import is_agent_error_text
         from gsuid_core.ai_core.persona.resource import load_persona, extract_compact_persona
         from gsuid_core.ai_core.autonomy.micro_arc import strip_markup
         from gsuid_core.ai_core.interaction_scaffold import is_persistent_style_rule
@@ -127,6 +134,7 @@ async def _run_dyadic_distill(
         agent = create_agent(
             system_prompt=card,
             create_by="Dyadic_Distill",
+            task_kind=TASK_RELATIONSHIP_DISTILL,
             persona_name=persona_name,
             session_id=f"dyadic_{persona_name}_{user_id}_{int(time.time())}",
             is_subagent=True,

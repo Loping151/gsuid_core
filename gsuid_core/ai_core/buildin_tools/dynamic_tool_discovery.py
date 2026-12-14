@@ -5,7 +5,7 @@
 当AI发现自己缺乏某个能力时，可以调用此工具来发现可用的工具。
 """
 
-from typing import Any, Optional, Sequence
+from typing import Any, Sequence
 from dataclasses import replace
 
 from pydantic_ai import RunContext
@@ -15,12 +15,12 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
-from gsuid_core.ai_core.rag.tools import search_tools, search_tools_by_domain
+from gsuid_core.ai_core.rag.tools import search_tools_by_domain
 from gsuid_core.ai_core.control.lines import FIND_TOOLS_GAP_NOTE
 from gsuid_core.ai_core.buildin_tools.visibility import (
-    check_sched_create,
-    check_sched_mutate,
     mark_find_tools_recalled,
+    exit_call_tool_direct_invoke,
+    enter_call_tool_direct_invoke,
 )
 from gsuid_core.ai_core.buildin_tools.find_tools_rank import (
     RankedHit,
@@ -119,7 +119,7 @@ def _prepend_tools(
 
 def _record_find_tools_round(extra: dict[str, Any], loaded: list[str]) -> bool:
     """记下本轮暴露名。返回 True 表示相对上一轮没有新名字。"""
-    from gsuid_core.ai_core.output_firewall import EXPOSED_TOOLS_EXTRA_KEY
+    from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
 
     had_prev = FIND_TOOLS_LOADED_KEY in extra
     prev_raw = extra[FIND_TOOLS_LOADED_KEY] if had_prev else None
@@ -291,6 +291,25 @@ async def _matched_capability_node_ids(need: str, *, limit: int = 5) -> list[str
     return ids
 
 
+_CORE_PINNABLE_MEMORY_DOMAINS: frozenset[str] = frozenset({"记忆概览", "记忆时间线", "用户档案"})
+_TIMELINE_RECALL_TOOLS: frozenset[str] = frozenset({"search_turns", "read_session", "recall_session"})
+
+
+def _pin_core_state_tools(generic_tools: Sequence[RankedHit]) -> list[str]:
+    """未锁定业务插件时，保底已词面命中的核心状态/记忆域工具，避免被弱相关插件误吞。"""
+    from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.tool_health import STATE_DRIVEN_FAMILY_DOMAINS
+
+    pinnable_domains = STATE_DRIVEN_FAMILY_DOMAINS | _CORE_PINNABLE_MEMORY_DOMAINS
+    matched = [
+        hit
+        for hit in generic_tools
+        if (tb := find_tool_base(hit.name)) is not None and tb.capability_domain in pinnable_domains
+    ]
+    matched.sort(key=lambda h: h.score, reverse=True)
+    return [h.name for h in matched[:3]]
+
+
 def _apply_mcp_tool_quota(hits: list[RankedHit]) -> tuple[list[RankedHit], list[str]]:
     """同一 MCP server 直调工具最多 2 个；命中时返回其能力节点 id（必入专用档）。"""
     from gsuid_core.ai_core.register import find_tool_base
@@ -358,7 +377,6 @@ def _offered_dedicated_hits(
 async def visible_offered_names(ctx: RunContext[ToolContext], names: Sequence[str]) -> list[str]:
     """已加载名单去掉本步 visible_when 隐藏的（否则会诱导调用 Unknown tool）。"""
     from gsuid_core.ai_core.register import find_tool_base
-    from gsuid_core.ai_core.agent_run.tools import _SCHED_CREATE_NAMES, _SCHED_MUTATE_NAMES
 
     out: list[str] = []
     for name in names:
@@ -375,10 +393,6 @@ async def visible_offered_names(ctx: RunContext[ToolContext], names: Sequence[st
             logger.debug(t("log.ai.find_tools_prepare_treated_unavailable_fail", p0=name, e=e))
             tool_def = tb.tool
         if not tool_def:
-            continue
-        if name in _SCHED_CREATE_NAMES and not check_sched_create(ctx.deps)[0]:
-            continue
-        if name in _SCHED_MUTATE_NAMES and not check_sched_mutate(ctx.deps)[0]:
             continue
         out.append(name)
     return out
@@ -408,35 +422,39 @@ async def find_tools(
     ctx: RunContext[ToolContext],
     need: str,
 ) -> str:
-    """列表没有的能力必须先调：用一句话描述所缺能力。未调用前禁止说做不到/没装。
-
-    每次都会检索，不因列表里已有工具而跳过。已暴露且真正对口的专用工具并入回执。
-    need 等于已注册工具名，或等于插件名（工具名前缀）时，直接挂上该工具。
-    一次返回专用能力 / 专用工具 / 通用能力 / 通用工具；有专用项时禁止改用通用项。
-    专用工具下一步可直接调；专用能力用 create_subagent(agent_profile=node_id)。
+    """查找非核心工具或能力代理（未查前禁说做不到）。
 
     Args:
-        ctx: 工具执行上下文。
-        need: 所缺能力的一句话描述。
-
-    Returns:
-        分档清单；对不上当此刻没这项能力（≠「资料不存在」）。
+        ctx: 上下文
+        need: 需求简述、工具名或插件名
     """
     try:
         from gsuid_core.ai_core.register import find_tool_base
-        from gsuid_core.ai_core.output_firewall import EXPOSED_TOOLS_EXTRA_KEY
+        from gsuid_core.ai_core.rag.tools import effective_caller_pm, tool_allowed_for_user_pm
         from gsuid_core.ai_core.agent_node.registry import owning_nodes_of_tools
+        from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
+
+        caller_pm = effective_caller_pm(ctx.deps.ev, ctx.deps.events_by_seq)
+
+        def _pm_ok(tname: str) -> bool:
+            if caller_pm is None:
+                return True
+            tb_chk = find_tool_base(tname)
+            return tb_chk is None or tool_allowed_for_user_pm(tb_chk, caller_pm)
 
         exclusive = set(ctx.deps.blocked_tool_names)
         offered_raw = ctx.deps.extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in ctx.deps.extra else None
         offered: list[str] = [n for n in offered_raw if isinstance(n, str)] if isinstance(offered_raw, list) else []
         offered_set = set(offered)
+        # dynamic_tool_names 不进线缆表，同轮二次检索不得排除已查过的长尾工具
+        search_exclude = offered_set - ctx.deps.dynamic_tool_names
 
         # 已加载命中不短路：短 cover 会误把列表里的工具当对口，真正缺的就搜不到。
         offered_hits = _offered_dedicated_hits(names=offered, need=need, exclusive=exclusive)
         _scope = ctx.deps.tool_scope
         if _scope is not None and not _scope.is_open:
             offered_hits = [h for h in offered_hits if _scope.tool_enabled(h.name)]
+        offered_hits = [h for h in offered_hits if _pm_ok(h.name)]
         visible_offered = await visible_offered_names(ctx, [h.name for h in offered_hits])
         visible_offered_set = set(visible_offered)
         offered_hits = [h for h in offered_hits if h.name in visible_offered_set]
@@ -444,6 +462,7 @@ async def find_tools(
         pinned = _identity_tools(need)
         if _scope is not None and not _scope.is_open:
             pinned = [tool for tool in pinned if _scope.tool_enabled(tool.name)]
+        pinned = [tool for tool in pinned if _pm_ok(tool.name)]
         video_tool = _read_video_tool(need)
         if video_tool is not None:
             # 未声明 video 时通道核里的 schema 是藏着的，召回后本轮要真正可调。
@@ -456,8 +475,9 @@ async def find_tools(
                 query=need,
                 domain_limit=3,
                 per_domain_limit=6,
-                exclude_names=offered_set,
+                exclude_names=search_exclude,
                 scope=ctx.deps.tool_scope,
+                user_pm=caller_pm,
             )
         except RuntimeError as e:
             if not pinned:
@@ -489,11 +509,16 @@ async def find_tools(
         merged = _prepend_tools(pinned, family_tools)
         if _alias_plugin:
             merged = await align_seeds_to_context_plugin(
-                merged, _alias_plugin, _route, ctx.deps.tool_scope, hard=_alias_hard
+                merged,
+                _alias_plugin,
+                _route,
+                ctx.deps.tool_scope,
+                hard=_alias_hard,
+                user_pm=caller_pm,
             )
         if _scope is not None and not _scope.is_open:
             merged = [tool for tool in merged if _scope.tool_enabled(tool.name)]
-        family_tools = merged
+        family_tools = [tool for tool in merged if _pm_ok(tool.name)]
         dedicated_tools: list[RankedHit] = list(offered_hits)
         generic_tools: list[RankedHit] = []
         fold_names: list[str] = []
@@ -527,11 +552,16 @@ async def find_tools(
                 )
             except TypeError:
                 run_ctx = ctx
+            # 时间线工具仅在探活时临时绕过 visible_when，真正入 plan 后再解锁，避免误暴露。
+            probe_token = enter_call_tool_direct_invoke() if tool.name in _TIMELINE_RECALL_TOOLS else None
             try:
                 tool_def = await tool.prepare_tool_def(run_ctx)
             except Exception as e:
                 logger.debug(t("log.ai.find_tools_prepare_treated_unavailable_fail", p0=tool.name, e=e))
                 tool_def = None
+            finally:
+                if probe_token is not None:
+                    exit_call_tool_direct_invoke(probe_token)
             if not tool_def:
                 hidden_names.append(tool.name)
                 continue
@@ -546,7 +576,7 @@ async def find_tools(
                 continue
             if tier == "dedicated":
                 dedicated_tools.append(hit)
-            elif tool.name not in offered_set:
+            elif tool.name not in search_exclude:
                 generic_tools.append(hit)
 
         if hidden_names:
@@ -635,12 +665,15 @@ async def find_tools(
             if hit is not None:
                 dedicated_agents.append(hit)
 
+        pinned_names = list(identity_names)
+        if not _alias_plugin and (dedicated_tools or dedicated_agents) and generic_tools:
+            pinned_names.extend(_pin_core_state_tools(generic_tools))
         plan = build_find_tools_plan(
             dedicated_agents=dedicated_agents,
             dedicated_tools=dedicated_tools,
             generic_agents=generic_agents,
             generic_tools=generic_tools,
-            pinned_names=tuple(identity_names),
+            pinned_names=tuple(pinned_names),
         )
         if plan.is_empty():
             _record_capability_gap(need)
@@ -651,6 +684,9 @@ async def find_tools(
             return miss
 
         loaded_names = plan.loadable_tool_names()
+        for lname in loaded_names:
+            if lname in _TIMELINE_RECALL_TOOLS:
+                mark_find_tools_recalled(ctx.deps, lname)
         ctx.deps.dynamic_tool_names.update(loaded_names)
         stale = _record_find_tools_round(ctx.deps.extra, plan.fingerprint())
         logger.info(
@@ -661,7 +697,15 @@ async def find_tools(
                 loaded_names=loaded_names,
             )
         )
-        msg = format_find_tools_plan(plan)
+        from gsuid_core.ai_core.register import find_tool_base as _find_tb
+        from gsuid_core.ai_core.buildin_tools.call_tool import format_compact_tool_schema
+
+        schemas: dict[str, str] = {}
+        for lname in loaded_names:
+            ltb = _find_tb(lname)
+            if ltb is not None:
+                schemas[lname] = format_compact_tool_schema(ltb)
+        msg = format_find_tools_plan(plan, schemas=schemas)
         if stale:
             return f"{msg}\n{FIND_TOOLS_GAP_NOTE}"
         return msg
@@ -674,7 +718,11 @@ async def find_tools(
         return f"⚠️ 工具加载失败: {str(e)}"
 
 
-@ai_tools(category="meta")
+@ai_tools(
+    category="common",
+    capability_domain="能力目录",
+    covers=["查看能力目录", "列出已挂载的功能模块与可委派代理"],
+)
 async def capability_map(
     ctx: RunContext[ToolContext],
     scope: str = "all",
@@ -749,132 +797,3 @@ async def capability_map(
         lines = lines[:60]
         lines.append("（超出 60 行，请用 scope=domain/plugin 加 filter 再查）")
     return "\n".join(lines)
-
-
-# @ai_tools(category="buildin")
-async def discover_tools(
-    ctx: RunContext[ToolContext],
-    task: str,
-    limit: int = 5,
-) -> str:
-    """
-    动态工具发现工具
-
-    当AI发现自己无法直接完成某个任务，需要调用特定工具时，
-    可以使用此工具来发现当前可用的相关工具。
-
-    这对于扩展AI能力边界、发现隐藏功能特别有用。
-    例如：当用户询问需要数据库操作、文件处理、Web搜索、网页渲染、编写代码等能力时。
-
-    Args:
-        ctx: 工具执行上下文
-        task: 任务描述，需要什么能力或想完成什么任务
-        limit: 最大返回工具数量，默认5个
-
-    Returns:
-        发现的工具列表和使用建议
-
-    Example:
-        >>> result = await discover_tools(ctx, "需要读取某个文件的内容")
-        >>> result = await discover_tools(ctx, "需要查询用户的好友列表")
-        >>> result = await discover_tools(ctx, "需要发送消息通知用户")
-    """
-    try:
-        # 搜索相关工具，排除self类别（避免递归调用）
-        discovered_tools = await search_tools(
-            query=task,
-            limit=limit,
-            non_category="self",
-            scope=ctx.deps.tool_scope,
-        )
-
-        if not discovered_tools:
-            return "⚠️ 没有发现与该任务相关的工具。请尝试用更具体的描述。"
-
-        # 构建结果描述
-        result_parts = ["🔧 发现以下可能有帮助的工具：\n"]
-
-        for i, tool in enumerate(discovered_tools, 1):
-            tool_name = getattr(tool, "name", str(tool))
-            tool_desc = getattr(tool, "description", "无描述")
-            result_parts.append(f"{i}. **{tool_name}**")
-            if tool_desc and tool_desc != "无描述":
-                result_parts.append(f"   描述: {tool_desc}")
-            result_parts.append("")
-
-        result_parts.append("\n提示: 如果需要使用上述工具，请调整回答，说明该任务需要调用特定工具才能完成。")
-
-        logger.info(t("log.ai.tooldisc_found_tools_task", p0=len(discovered_tools), p1=task[:50]))
-        return "\n".join(result_parts)
-
-    except RuntimeError as e:
-        # AI功能未启用
-        logger.warning(t("log.ai.tooldisc_feature_enabled", e=e))
-        return "⚠️ AI工具搜索功能未启用，无法发现新工具。"
-    except Exception as e:
-        logger.error(t("log.ai.tooldisc_discovery", e=e))
-        return f"⚠️ 工具发现失败: {str(e)}"
-
-
-# @ai_tools(category="buildin")
-async def list_available_tools(
-    ctx: RunContext[ToolContext],
-    category: Optional[str] = None,
-) -> str:
-    """
-    列出可用工具
-
-    获取当前系统中所有可用的AI工具，可以按分类查看。
-    这对于了解系统能力边界很有帮助。
-
-    Args:
-        ctx: 工具执行上下文
-        category: 可选，按分类筛选，如"buildin"、"common"、"default"
-
-    Returns:
-        可用工具列表
-
-    Example:
-        >>> result = await list_available_tools(ctx)
-        >>> result = await list_available_tools(ctx, category="buildin")
-    """
-    try:
-        from gsuid_core.ai_core.register import get_registered_tools
-
-        all_tools_cag = get_registered_tools()
-
-        if category:
-            # 指定分类
-            if category in all_tools_cag:
-                tools_dict = all_tools_cag[category]
-            else:
-                return f"⚠️ 未知的工具分类: {category}，可用分类: {list(all_tools_cag.keys())}"
-        else:
-            # 返回所有分类
-            tools_dict = {}
-            for cat_tools in all_tools_cag.values():
-                tools_dict.update(cat_tools)
-
-        _scope = ctx.deps.tool_scope
-        if _scope is not None and not _scope.is_open:
-            tools_dict = {name: tb for name, tb in tools_dict.items() if _scope.tool_enabled(name)}
-
-        if not tools_dict:
-            return "⚠️ 当前没有可用的工具。"
-
-        result_parts = ["🛠️ 可用工具列表：\n"]
-
-        if category:
-            result_parts.append(f"分类: {category}\n")
-
-        for tool_name, tool_base in tools_dict.items():
-            desc = getattr(tool_base, "description", "无描述") or "无描述"
-            result_parts.append(f"- **{tool_name}**: {desc}")
-
-        result_parts.append(f"\n共 {len(tools_dict)} 个工具")
-
-        return "\n".join(result_parts)
-
-    except Exception as e:
-        logger.error(t("log.ai.listavailabletools_get_list", e=e))
-        return f"⚠️ 获取工具列表失败: {str(e)}"

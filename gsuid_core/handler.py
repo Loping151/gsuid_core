@@ -3,7 +3,6 @@ import asyncio
 from copy import deepcopy
 from uuid import uuid4
 from typing import Dict, List, Tuple, Optional
-from dataclasses import dataclass
 
 from msgspec import DecodeError, ValidationError, json as msgjson
 
@@ -28,18 +27,16 @@ from gsuid_core.global_val import get_platform_val, mark_command_dirty
 from gsuid_core.trigger_index import get_trigger_index
 from gsuid_core.utils.cooldown import cooldown_tracker
 from gsuid_core.message_history import (
+    MessageRecord,
     segments_preview,
     get_history_manager,
+    register_node_media,
     segments_from_event,
     node_items_to_history,
 )
 from gsuid_core.utils.database.models import CoreUser, CoreGroup, Subscribe
 from gsuid_core.utils.resource_manager import RM
-from gsuid_core.ai_core.followup_window import (
-    note_hard_trigger,
-    in_followup_window,
-    merge_followup_burst,
-)
+from gsuid_core.ai_core.followup_window import in_followup_window
 from gsuid_core.utils.image.image_tools import normalize_image_for_history
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.utils.plugins_config.gs_config import (
@@ -47,19 +44,6 @@ from gsuid_core.utils.plugins_config.gs_config import (
     log_config,
 )
 from gsuid_core.utils.database.global_val_models import DataType
-
-
-@dataclass
-class _SoftDebounceItem:
-    ws: _Bot
-    event: Event
-    events: list[Event]
-    enqueue_ts: float
-    trigger_type: str
-    task: asyncio.Task[None] | None = None
-
-
-_soft_debounce_map: dict[str, _SoftDebounceItem] = {}
 
 # hooks / persona.config / approval / handle_ai / startup 都在 enable_ai 分支内导入。
 # 提到模块顶层会让 import handler 在关 AI 时仍拉起工具注册与审批栈。
@@ -452,14 +436,132 @@ _RICH_SEGMENT_TYPES = frozenset(
 )
 
 
-def _record_inbound_history(event: Event) -> None:
+def _norm_node_media_key(data: object) -> str | bytes | None:
+    if isinstance(data, str):
+        norm = data.strip().removeprefix("link://")
+        return norm if norm else None
+    if isinstance(data, bytes) and data:
+        return data
+    return None
+
+
+def _dedup_quoted_node_top_images(
+    event: Event,
+    reply_candidate_ids: set[str],
+    image_content_indices: List[int],
+) -> None:
+    """兼容旧式适配器：引用转发时若把 node 内图同时报为顶层 image，去重避免重复登记与归属错乱。"""
+    if not event.node or not event.image_id_list:
+        return
+    node_img_counts: Dict[str | bytes, int] = {}
+    for item in event.node:
+        if item.type != "image":
+            continue
+        key = _norm_node_media_key(item.data)
+        if key is not None:
+            node_img_counts[key] = (node_img_counts[key] + 1) if key in node_img_counts else 1
+    if not node_img_counts:
+        return
+
+    drop_img_indices: set[int] = set()
+
+    def _try_drop(idx: int) -> None:
+        if idx in drop_img_indices or idx >= len(event.image_list):
+            return
+        key = _norm_node_media_key(event.image_list[idx])
+        if key is not None and key in node_img_counts and node_img_counts[key] > 0:
+            node_img_counts[key] -= 1
+            drop_img_indices.add(idx)
+
+    # 先扣减 reply 之后的候选图，再仅在引用转发语义下兜底前置重复图
+    for i, rid in enumerate(event.image_id_list):
+        if rid in reply_candidate_ids:
+            _try_drop(i)
+    if not event.reply or NODE_MARK in str(event.reply):
+        for i in range(len(event.image_id_list)):
+            _try_drop(i)
+    if not drop_img_indices:
+        return
+
+    dropped_rids: set[str] = set()
+    dropped_content_indices: set[int] = set()
+    for i in drop_img_indices:
+        rid = event.image_id_list[i]
+        dropped_rids.add(rid)
+        RM.unregister(rid)
+        if i < len(image_content_indices):
+            dropped_content_indices.add(image_content_indices[i])
+    event.image_list = [img for i, img in enumerate(event.image_list) if i not in drop_img_indices]
+    event.image_id_list = [rid for i, rid in enumerate(event.image_id_list) if i not in drop_img_indices]
+    event.reply_image_id_list = [rid for rid in event.reply_image_id_list if rid not in dropped_rids]
+    event.image = event.image_list[-1] if event.image_list else None
+    event.image_id = event.image_id_list[-1] if event.image_id_list else None
+    if dropped_content_indices and event.content:
+        event.content = [seg for idx, seg in enumerate(event.content) if idx not in dropped_content_indices]
+
+
+def _reuse_quoted_node_media_ids(event: Event, quoted: MessageRecord) -> None:
+    """引用历史合并转发时，对同源媒体复用已有 RM 句柄，避免同一批媒体出现两套 ID。"""
+    if not event.node or not event.node_media_ids:
+        return
+    q_meta = quoted.metadata
+    q_node = q_meta["node"] if "node" in q_meta else None
+    if not isinstance(q_node, list):
+        return
+    gid = str(event.group_id or "")
+    pools: Dict[Tuple[str, str | bytes], List[str]] = {}
+    for q_item in q_node:
+        if not isinstance(q_item, dict):
+            continue
+        q_type = q_item["type"] if "type" in q_item else None
+        q_data = q_item["data"] if "data" in q_item else None
+        q_rid = q_item["resource_id"] if "resource_id" in q_item else None
+        if not (isinstance(q_type, str) and isinstance(q_data, str) and isinstance(q_rid, str) and q_rid):
+            continue
+        if not RM.has(q_rid, group_id=gid):
+            continue
+        match_val: str | bytes | None = _norm_node_media_key(q_data)
+        if q_data.startswith("/api/history/resource/") and RM.has(q_rid):
+            peeked = _norm_node_media_key(RM.peek(q_rid))
+            if peeked is not None:
+                match_val = peeked
+        if match_val is not None:
+            pools.setdefault((q_type, match_val), []).append(q_rid)
+    if not pools:
+        return
+    replaced: Dict[str, str] = {}
+    for idx, new_rid in list(event.node_media_ids.items()):
+        if idx >= len(event.node):
+            continue
+        item = event.node[idx]
+        if not item.type:
+            continue
+        raw = _norm_node_media_key(item.data)
+        if raw is None:
+            continue
+        key = (item.type, raw)
+        if key not in pools or not pools[key]:
+            continue
+        old_rid = pools[key].pop(0)
+        if old_rid != new_rid:
+            event.node_media_ids[idx] = old_rid
+            RM.unregister(new_rid)
+            replaced[new_rid] = old_rid
+    if replaced and isinstance(event.reply, str):
+        updated_reply = event.reply
+        for old_tmp, kept_id in replaced.items():
+            updated_reply = updated_reply.replace(old_tmp, kept_id)
+        event.reply = updated_reply
+
+
+def _record_inbound_history(event: Event) -> Optional["MessageRecord"]:
     """入站写入 HistoryManager。无配文纯图也记，后面的轮次才能看见上一张。"""
     has_text = bool(event.raw_text and event.raw_text.strip())
     has_image = bool(event.image_id or event.image_id_list)
     has_node = event.node is not None
     has_rich = any(isinstance(item, Message) and item.type in _RICH_SEGMENT_TYPES for item in (event.content or []))
     if not (has_text or event.at_list or has_image or has_node or has_rich or event.is_tome):
-        return
+        return None
 
     user_name = None
     if event.sender and "nickname" in event.sender:
@@ -475,24 +577,60 @@ def _record_inbound_history(event: Event) -> None:
         "user_type": event.user_type,
         "sender": _sender_snapshot(event),
     }
-    if event.image_id_list:
-        metadata["image_id_list"] = event.image_id_list
-    elif event.image_id:
-        metadata["image_id"] = event.image_id
+    had_post_reply_imgs = bool(
+        event.reply_image_id_list
+        and event.image_id_list
+        and event.reply_image_id_list == event.image_id_list[-len(event.reply_image_id_list) :]
+        and event.reply_image_id_list != event.image_id_list[: len(event.reply_image_id_list)]
+    )
+    quoted: Optional[MessageRecord] = None
+    if event.reply_id and (event.image_id_list or event.node is not None):
+        hm = get_history_manager()
+        quoted = hm.find_by_msg_id(hm._get_storage_event(event), str(event.reply_id))
+    if quoted is not None and event.node and event.node_media_ids:
+        _reuse_quoted_node_media_ids(event, quoted)
+    if quoted is not None and event.image_id_list:
+        q_meta = quoted.metadata
+        if "image_id_list" in q_meta and isinstance(q_meta["image_id_list"], list):
+            q_count = len(q_meta["image_id_list"])
+        elif "images" in q_meta and isinstance(q_meta["images"], list):
+            q_count = len(q_meta["images"])
+        elif quoted.role == "assistant" and "[图片" in quoted.content:
+            q_count = 1
+        else:
+            q_count = 0
+        if q_count <= 0:
+            event.reply_image_id_list = []
+        elif len(event.image_id_list) <= q_count:
+            event.reply_image_id_list = list(event.image_id_list)
+        elif had_post_reply_imgs:
+            event.reply_image_id_list = list(event.image_id_list[-q_count:])
+        else:
+            event.reply_image_id_list = list(event.image_id_list[:q_count])
 
-    # 提取图片直链或资源接口路由
+    own_image_ids = [i for i in event.image_id_list if i not in event.reply_image_id_list]
+    if own_image_ids:
+        metadata["image_id_list"] = own_image_ids
+    elif event.image_id and event.image_id not in event.reply_image_id_list:
+        metadata["image_id"] = event.image_id
+    if event.reply_image_id_list:
+        metadata["reply_image_id_list"] = list(event.reply_image_id_list)
+
+    # 提取当前发言人自己上传的图片直链（排除被引用历史图片，防二次引用链污染）
     inbound_images: list[str] = []
     if event.image_list:
         for idx, img in enumerate(event.image_list):
             if img:
                 try:
                     res_id = event.image_id_list[idx] if idx < len(event.image_id_list) else event.image_id
+                    if res_id and res_id in event.reply_image_id_list:
+                        continue
                     norm = normalize_image_for_history(img, res_id)
                     if norm:
                         inbound_images.append(norm)
                 except Exception:
                     pass
-    elif event.image:
+    elif event.image and event.image_id not in event.reply_image_id_list:
         try:
             norm = normalize_image_for_history(event.image, event.image_id)
             if norm:
@@ -507,6 +645,8 @@ def _record_inbound_history(event: Event) -> None:
         metadata["at_list"] = event.at_list
     if event.at_bot:
         metadata["at_bot"] = True
+    if event.quote_auto_at:
+        metadata["quote_auto_at"] = True
     if event.reply_id:
         metadata["reply_id"] = event.reply_id
     if event.reply:
@@ -526,17 +666,22 @@ def _record_inbound_history(event: Event) -> None:
         metadata["file_id"] = file_desc
 
     content = event.raw_text.strip()
-    if has_node:
-        metadata["node"] = node_items_to_history(event.node or [])
-        # 纯转发消息没有 raw_text，用摘要兜底，文本视图和 AI 上下文才不会是空串
-        if not content:
-            content = format_node_preview(event.node or [])
+    if event.node is not None:
+        metadata["node"] = node_items_to_history(event.node, media_ids=event.node_media_ids)
+        # 无论真假均落库 node_from_quote，避免「回复普通消息+自发转发+正文」退回旧启发式误判
+        node_from_quote = bool(event.reply_id) and not (quoted is not None and "node" not in quoted.metadata)
+        metadata["node_from_quote"] = node_from_quote
+        if node_from_quote:
+            if not content:
+                content = segments_preview(segments)
+        elif not content:
+            content = format_node_preview(event.node, media_ids=event.node_media_ids or None)
     elif not content:
         # 纯图 / 纯 at / 纯表情也没有 raw_text，不兜底摘要的话内存里 record.content
         # 是空串，控制台从内存还原时只能显示「空消息」
         content = segments_preview(segments)
 
-    get_history_manager().add_message(
+    return get_history_manager().add_message(
         event=event,
         role="user",
         content=content,
@@ -576,6 +721,9 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
 
         ai_scope_banned = is_scope_banned(event.session_id)
 
+    # 先入 A 轨历史生成 EventLink，再派 H00 观察与后续链路共享单一事实源。
+    inbound_record = _record_inbound_history(event)
+
     # ====== H00 入站观察扇出（记忆 / 表情 / 图片记忆）======
     # 只观察，**不挡**命令/AI 分流；要拦 AI 走 H01。失败 fail-open。
     if enable_ai and not ai_scope_banned:
@@ -589,17 +737,18 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
         from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, fire_hooks, should_fire
 
         if inbound_allowed and should_fire(AgentHookPoint.ON_INBOUND):
+            from gsuid_core.ai_core.persona.settings import persona_name_from_event
+
             inbound_ctx = AgentHookContext(
                 point=AgentHookPoint.ON_INBOUND,
                 ev=event,
                 session_id=event.session_id,
+                persona_name=persona_name_from_event(event),
                 create_by="Chat",
+                inbound_link=inbound_record.link if inbound_record is not None else None,
                 query=event.raw_text or "",
             )
             ws._add_bg_task(asyncio.create_task(fire_hooks(AgentHookPoint.ON_INBOUND, inbound_ctx)))
-
-    # 图片观察在 H00 按 event 自己判。历史入库：正文、纯 @、无配文纯图都记。
-    _record_inbound_history(event)
 
     # 记忆 / 表情 / 图片记忆的入站观察已迁至 H00（``kits/memory``、``kits/meme``）：
     # 关 memory 槽就该不观察，观察与检索不该分处两地各判一次开关。
@@ -758,7 +907,7 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
             if is_http:
                 _event.task_event = asyncio.Event()
 
-            bot = Bot(ws, _event)
+            bot = Bot(ws, _event, is_command=True)
 
             await count_data(event, trigger)
 
@@ -768,8 +917,16 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
             )
             logger.info(t("log.handler.cmd_triggered"), command=message)
 
-            from gsuid_core.ai_core.command_aside.runner import command_with_aside
+            from gsuid_core.ai_core.command_aside.runner import command_with_aside, trigger_command_key
 
+            cmd_key = trigger_command_key(trigger)
+            if inbound_record is not None:
+                meta = inbound_record.metadata
+                raw_keys = meta["command_keys"] if "command_keys" in meta else None
+                cmd_keys: list[str] = raw_keys if isinstance(raw_keys, list) else []
+                if cmd_key not in cmd_keys:
+                    cmd_keys.append(cmd_key)
+                meta["command_keys"] = cmd_keys
             coro = command_with_aside(trigger.func(bot, message), bot, _event, trigger)
             func_name = getattr(coro, "__qualname__", str(coro))
             trace_ctx = TraceContext(
@@ -837,50 +994,15 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
         keywords = persona_config.get_config("keywords").data
 
         if "提及应答" in ai_mode:
-            # 确定响应与触发类型：is_tome 记为 mention，关键词命中记为 keyword。
-            should_respond = event.is_tome
-            trigger_type = "mention" if should_respond else ""
-            if not should_respond and keywords:
-                # 检查消息内容是否包含关键词
-                msg_text = getattr(event, "raw_text", "") or ""
-                should_respond = any(kw in msg_text for kw in keywords)
-                if should_respond:
-                    trigger_type = "keyword"
-
-            # 免唤醒续聊窗口：硬触发登记起点，窗口期内的普通发言作为软触发放行。
-            soft_triggered = False
-            _fw = ai_config.get_config("follow_up_window").data
-            _fmax = ai_config.get_config("follow_up_max_total").data
-            _fmax_rep = (
-                ai_config.get_config("follow_up_max_replies").data if "follow_up_max_replies" in ai_config.config else 2
-            )
-            if should_respond:
-                k = f"{session_id}::{event.user_id}"
-                pending = _soft_debounce_map.pop(k, None)
-                if pending is not None and pending.task is not None and not pending.task.done():
-                    pending.task.cancel()
-                note_hard_trigger(session_id, event.user_id, _fw, _fmax)
-            elif _fw and event.group_id and not event.at_list:
-                if in_followup_window(session_id, event.user_id, _fw, _fmax, max_replies=_fmax_rep):
-                    should_respond = True
-                    soft_triggered = True
-                    trigger_type = "followup"
-
-            if not should_respond:
-                msg_text = event.raw_text or ""
-                aliases = core_config.get_config("framework_aliases")
-                alias_list = [str(a) for a in aliases] if isinstance(aliases, list) else []
-                if alias_list and any(a and a in msg_text for a in alias_list):
-                    should_respond = True
-                    soft_triggered = True
-                    trigger_type = "followup"
-
-            if not should_respond:
-                return
-
             from gsuid_core.ai_core.startup import is_ai_core_ready, is_ai_core_initializing
-            from gsuid_core.ai_core.handle_ai import handle_ai_chat
             from gsuid_core.ai_core.statistics import statistics_manager
+            from gsuid_core.ai_core.inbox.state import (
+                WAKE_STRENGTH,
+                WakeItem,
+                PendingEntry,
+                classify_wake,
+            )
+            from gsuid_core.ai_core.inbox.scheduler import get_inbox_scheduler
 
             if not is_ai_core_ready():
                 if is_ai_core_initializing():
@@ -889,72 +1011,95 @@ async def handle_event(ws: _Bot, msg: MessageReceive, is_http: bool = False):
                     logger.warning(t("log.handler.ai_init_incomplete"))
                 return
 
-            _debounce = (
-                float(ai_config.get_config("follow_up_debounce_seconds").data)
-                if "follow_up_debounce_seconds" in ai_config.config
-                else 0.0
-            )
-            if soft_triggered and _debounce > 0:
-                k = f"{session_id}::{event.user_id}"
-                existing = _soft_debounce_map[k] if k in _soft_debounce_map else None
-                if existing is not None:
-                    if existing.task is not None and not existing.task.done():
-                        existing.task.cancel()
-                    existing.events.append(event)
-                    existing.event = event
-                else:
-                    existing = _SoftDebounceItem(
-                        ws=ws,
-                        event=event,
-                        events=[event],
-                        enqueue_ts=time.time(),
-                        trigger_type=trigger_type,
-                    )
-                    _soft_debounce_map[k] = existing
-
-                async def _flush_debounce(debounce_key: str, wait_s: float) -> None:
-                    try:
-                        await asyncio.sleep(wait_s)
-                    except asyncio.CancelledError:
-                        return
-                    item = _soft_debounce_map.pop(debounce_key, None)
-                    if item is None:
-                        return
-                    merged = merge_followup_burst(item.events)
-                    if merged is None:
-                        return
-                    statistics_manager.record_trigger(trigger_type=item.trigger_type or "followup")
-                    task_ctx = TaskContext(
-                        coro=handle_ai_chat(
-                            Bot(item.ws, merged),
-                            merged,
-                            enqueue_ts=item.enqueue_ts,
-                            soft_triggered=True,
-                        ),
-                        name="handle_ai_chat",
-                        priority=merged.user_pm,
-                    )
-                    item.ws.queue.put_nowait(task_ctx)
-
-                existing.task = asyncio.create_task(_flush_debounce(k, _debounce))
+            link = inbound_record.link if inbound_record is not None else None
+            if link is None:
                 return
+            _speaker_uid = str(event.user_id or "")
+            _gid_str = str(event.group_id or "")
+            from gsuid_core.ai_core.peer_bot import is_dyadic_soft_cooled, observe_group_message
+            from gsuid_core.ai_core.memory.observer import is_external_bot_speaker
 
-            # 记录触发方式统计（trigger_type 已在上方按 mention/keyword 定型，
-            # 此处不再覆盖，保证关键词触发能正确计入 keyword 分布）
-            statistics_manager.record_trigger(trigger_type=trigger_type or "mention")
-
-            # 将AI处理逻辑放入队列异步执行，避免阻塞
-            task_ctx = TaskContext(
-                coro=handle_ai_chat(
-                    Bot(ws, event),
-                    event,
-                    enqueue_ts=time.time(),
-                    soft_triggered=soft_triggered,
-                ),
-                name="handle_ai_chat",
-                priority=event.user_pm,
+            if _gid_str:
+                observe_group_message(
+                    _gid_str,
+                    _speaker_uid,
+                    bot_self_id=str(event.bot_self_id or ""),
+                    explicit_at=link.at_self,
+                )
+                # 同群外部机器人发言仅留作短期历史背景，不入收件箱唤醒本 Bot。
+                if is_external_bot_speaker(_speaker_uid, _gid_str):
+                    return
+            aliases = core_config.get_config("framework_aliases")
+            alias_list = [str(a) for a in aliases] if isinstance(aliases, list) else []
+            wake_names = [persona_name, *[str(k) for k in keywords], *alias_list]
+            _fw = ai_config.get_config("follow_up_window").data
+            _fmax = ai_config.get_config("follow_up_max_total").data
+            _fmax_rep = (
+                ai_config.get_config("follow_up_max_replies").data if "follow_up_max_replies" in ai_config.config else 2
             )
-            ws.queue.put_nowait(task_ctx)
+            _busy_rpm = 12  # 高活跃群抑制无 @ 续聊软唤醒阈值（条/分）
+            has_at_others = any(uid != str(event.bot_self_id) for uid in link.at_targets)
+            # 群聊纯图/纯系统表情不触发免唤醒续聊（防日常表情包误唤醒）；同批补图仍走 in_settle_continuation
+            _has_followup_payload = bool(
+                (event.raw_text or "").strip()
+                or event.audio_id
+                or event.audio_id_list
+                or event.video_id_list
+                or event.file
+                or event.node
+            )
+            in_followup = bool(
+                _fw
+                and event.group_id
+                and not event.at_list
+                and _has_followup_payload
+                and in_followup_window(session_id, event.user_id, _fw, _fmax, max_replies=_fmax_rep)
+            )
+            if in_followup and _busy_rpm > 0:
+                from gsuid_core.ai_core.followup_window import group_is_too_busy_for_followup
+
+                if group_is_too_busy_for_followup(
+                    get_history_manager().get_history(event),
+                    speaker_uid=str(event.user_id or ""),
+                    now=time.time(),
+                    busy_per_min=_busy_rpm,
+                ):
+                    in_followup = False
+            scheduler = get_inbox_scheduler()
+            in_settle_continuation = bool(
+                event.group_id
+                and not has_at_others
+                and scheduler.is_awaiting_speaker(session_id, persona_name, str(event.user_id or ""))
+            )
+            kind = classify_wake(
+                user_type=event.user_type or "group",
+                at_self=link.at_self,
+                reply_to_author=link.reply_to_author,
+                raw_text=event.raw_text or "",
+                wake_names=wake_names,
+                in_followup=in_followup or in_settle_continuation,
+                has_at_others=has_at_others,
+            )
+            if kind is None:
+                return
+            if _gid_str and kind in ("followup", "quote_self") and is_dyadic_soft_cooled(_gid_str, _speaker_uid):
+                return
+            if not (kind == "followup" and in_settle_continuation and not in_followup):
+                statistics_manager.record_trigger(trigger_type=kind)
+            scheduler.submit(
+                ws,
+                PendingEntry(
+                    item=WakeItem(
+                        seq=link.seq,
+                        user_id=str(event.user_id),
+                        kind=kind,
+                        strength=WAKE_STRENGTH[kind],
+                        created_at=time.time(),
+                    ),
+                    event=event,
+                    persona_name=persona_name,
+                ),
+            )
 
 
 async def get_user_pml(msg: MessageReceive) -> int:
@@ -991,11 +1136,22 @@ async def msg_process(msg: MessageReceive) -> Event:
     if msg.user_type == "direct":
         event.is_tome = True
 
+    saw_body = False
+    saw_text = False
+    saw_reply = False
+    at_bot_count = 0
+    at_bot_after_text = False
+    pre_body_reply_imgs: List[str] = []
+    post_reply_imgs: List[str] = []
+    image_content_indices: List[int] = []
     for _msg in msg.content:
         if _msg.type == "text":
             if not _msg.data:
                 continue
             text_part = str(_msg.data).strip()
+            if text_part:
+                saw_body = True
+                saw_text = True
             event.raw_text += text_part  # type:ignore
             event.text += text_part  # type:ignore
             """
@@ -1004,11 +1160,15 @@ async def msg_process(msg: MessageReceive) -> Event:
                 event.is_tome = True
             """
         elif _msg.type == "at":
+            saw_body = True
             # str 归一化：适配器可能给 int 型 at 目标，不归一会让 @Bot 落进 at_list，
             # 下游"@的不是你"标注（history_format/utils）就会反向压制真正的 @Bot 消息
             if str(_msg.data) == str(event.bot_self_id):
                 event.is_tome = True
                 event.at_bot = True
+                at_bot_count += 1
+                if saw_text:
+                    at_bot_after_text = True
                 continue
             else:
                 event.at = str(_msg.data)
@@ -1016,23 +1176,40 @@ async def msg_process(msg: MessageReceive) -> Event:
         elif _msg.type == "image":
             event.image = _msg.data
             if _msg.data:
+                image_content_indices.append(len(_content))
                 event.image_list.append(_msg.data)
                 event.image_id = RM.register(_msg.data)
                 event.image_id_list.append(event.image_id)
+                if saw_body and saw_reply:
+                    post_reply_imgs.append(event.image_id)
+                elif saw_reply and not saw_body:
+                    pre_body_reply_imgs.append(event.image_id)
+                else:
+                    saw_body = True
         elif _msg.type == "record":
+            saw_body = True
             if _msg.data:
                 event.audio_id = RM.register_audio(_msg.data)
                 event.audio_id_list.append(event.audio_id)
         elif _msg.type == "video":
+            saw_body = True
             if _msg.data:
                 event.video_id = RM.register_video(_msg.data)
                 event.video_id_list.append(event.video_id)
         elif _msg.type == "reply":
+            saw_reply = True
             event.reply = _msg.data
         elif _msg.type == "reply_id" and _msg.data is not None:
+            saw_reply = True
             event.reply_id = str(_msg.data)
         elif _msg.type == "node":
+            if event.node and event.node_media_ids:
+                for prev_idx, prev_rid in event.node_media_ids.items():
+                    prev_data = event.node[prev_idx].data if prev_idx < len(event.node) else None
+                    if not (isinstance(prev_data, str) and prev_data.strip() == prev_rid):
+                        RM.unregister(prev_rid)
             event.node = normalize_node_items(_msg.data)
+            event.node_media_ids = register_node_media(event.node, group_id=str(event.group_id or ""))
         elif _msg.type == "file" and _msg.data:
             data = _msg.data.split("|")
             event.file_name = data[0]
@@ -1052,8 +1229,21 @@ async def msg_process(msg: MessageReceive) -> Event:
                     event.group_id = str(_msg.data["group_id"])
         _content.append(_msg)
     event.content = _content
+    # 引用附带单次前置 @Bot 且未 @ 他人时，标记为疑似引用自动 @，供下游消歧
+    event.quote_auto_at = bool(
+        event.at_bot
+        and (event.reply_id or event.reply)
+        and at_bot_count == 1
+        and not at_bot_after_text
+        and not event.at_list
+    )
+    if post_reply_imgs:
+        event.reply_image_id_list = post_reply_imgs
+    elif pre_body_reply_imgs and saw_body:
+        event.reply_image_id_list = pre_body_reply_imgs
     if event.node is not None and (event.reply is not None or event.reply_id):
-        preview = format_node_preview(event.node)
+        _dedup_quoted_node_top_images(event, set(post_reply_imgs) | set(pre_body_reply_imgs), image_content_indices)
+        preview = format_node_preview(event.node, media_ids=event.node_media_ids or None)
         if not event.reply:
             event.reply = preview
         elif NODE_MARK not in str(event.reply):
@@ -1075,7 +1265,7 @@ async def count_data(event: Event, trigger: Trigger):
             local_val["group"][event.group_id][trigger.keyword] = 1
         else:
             local_val["group"][event.group_id][trigger.keyword] += 1
-        local_val["group_count"] = len(local_val["group"])
+        local_val["group_count"] = max(local_val["group_count"], len(local_val["group"]))
 
     if event.user_id:
         if event.user_id not in local_val["user"]:
@@ -1085,7 +1275,7 @@ async def count_data(event: Event, trigger: Trigger):
         else:
             local_val["user"][event.user_id][trigger.keyword] += 1
 
-        local_val["user_count"] = len(local_val["user"])
+        local_val["user_count"] = max(local_val["user_count"], len(local_val["user"]))
 
     bot_id = event.real_bot_id
     bot_self_id = event.bot_self_id

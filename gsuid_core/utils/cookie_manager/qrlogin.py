@@ -1,9 +1,12 @@
+"""二维码图片生成（常驻通用工具）与米游社扫码登录 30 天兼容代理。"""
+
+from __future__ import annotations
+
 import io
 import base64
 import asyncio
-from typing import Any, Tuple, Union, Literal
+from typing import TYPE_CHECKING, Any, Tuple, Union, Literal
 from pathlib import Path
-from http.cookies import SimpleCookie
 
 import aiofiles
 
@@ -12,55 +15,41 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.segment import MessageSegment
-from gsuid_core.utils.api.mys_api import mys_api
 
 
-async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes:
-    # qrcode(+约2.7MB, 连带 PIL) 仅扫码登录时用到, 按需导入避免常驻启动内存。
-    import qrcode
-    from qrcode.constants import ERROR_CORRECT_L
-    from qrcode.image.pil import PilImage
+async def get_qrcode_base64(url: str, path: Path, bot_id: str) -> bytes | str:
+    from gsuid_core.utils.image.qrcode import make_qrcode
 
-    qr = qrcode.QRCode(  # type: ignore
-        version=1,
-        error_correction=ERROR_CORRECT_L,
-        box_size=10,
-        border=4,
-    )
-    qr.add_data(url)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color=(255, 134, 36), back_color="white")
-    assert isinstance(img, PilImage)
+    img = make_qrcode(url, fill_color=(255, 134, 36), back_color="white", error_correction="L")
 
     if bot_id == "onebot":
-        img = img.resize((700, 700))  # type: ignore
-        img.save(  # type: ignore
+        resized = img.resize((700, 700))
+        resized.save(
             path,
             format="PNG",
             save_all=True,
-            append_images=[img],
+            append_images=[resized],
             duration=100,
             loop=0,
         )
         async with aiofiles.open(path, "rb") as fp:
-            img = await fp.read()
-    elif bot_id == "onebot_v12":
+            return await fp.read()
+    if bot_id == "onebot_v12":
         img_byte = io.BytesIO()
-        img.save(img_byte, format="PNG")  # type: ignore
-        img_byte = img_byte.getvalue()
-        img = f"base64://{base64.b64encode(img_byte).decode()}"
-        return img  # type: ignore
-    else:
-        img_byte = io.BytesIO()
-        img.save(img_byte, format="PNG")  # type: ignore
-        img = img_byte.getvalue()
+        img.save(img_byte, format="PNG")
+        img_bytes = img_byte.getvalue()
+        return f"base64://{base64.b64encode(img_bytes).decode()}"
 
-    return img
+    img_byte = io.BytesIO()
+    img.save(img_byte, format="PNG")
+    return img_byte.getvalue()
 
 
-async def refresh(
+async def _legacy_refresh(
     code_data: dict,
 ) -> Union[Tuple[Literal[False], None], Tuple[Literal[True], Any]]:
+    from gsuid_core.utils.api.mys_api import mys_api
+
     scanned = False
     while True:
         await asyncio.sleep(2)
@@ -86,7 +75,9 @@ async def refresh(
     return True, status_data
 
 
-async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
+async def _legacy_qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
+    from gsuid_core.utils.api.mys_api import mys_api
+
     async def send_msg(msg: str):
         await bot.send(msg)
         return ""
@@ -113,7 +104,7 @@ async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
     if path.exists():
         path.unlink()
 
-    status, login_data = await refresh(code_data)
+    status, login_data = await _legacy_refresh(code_data)
     if status:
         assert login_data is not None  # 骗过 pyright
         tokens = login_data.get("tokens", [])
@@ -134,22 +125,51 @@ async def qrcode_login(bot: Bot, ev: Event, user_id: str) -> str:
             stoken = tokens[0]["token"]
         mid = user_info["mid"]
         app_cookie = f"stuid={account_id};stoken={stoken};mid={mid}"
+        # HYP 扫码签发的 stoken 会被社区 sapi/signIn 拒签 -100，升级为米游社 App 作用域
+        bbs_sk = await mys_api.exchange_hyp_stoken_to_bbs_stoken(
+            stoken,
+            account_id,
+            app_cookie,
+            device_id=code_data["device_id"],
+        )
+        if isinstance(bbs_sk, dict):
+            stoken = bbs_sk["stoken"]
+            account_id = bbs_sk["uid"]
+            mid = bbs_sk["mid"]
+            app_cookie = bbs_sk["app_cookie"]
+        else:
+            logger.warning(t("log.cookie.bbs_stoken_upgrade_fail", retcode=bbs_sk))
         logger.info(t("log.cookie.stoken_ok"))
 
         ck = await mys_api.get_cookie_token_by_stoken(stoken, account_id, app_cookie)
         if isinstance(ck, int):
-            return await send_msg("[登录]获取CK失败...")
+            return await send_msg(f"[登录]获取CK失败(retcode={ck})...")
 
-        return SimpleCookie(
-            {
-                "stoken_v2": stoken,
-                "stuid": account_id,
-                "mid": mid,
-                "cookie_token": ck["cookie_token"],
-            }
-        ).output(header="", sep=";")
+        cookie_fields: dict[str, str] = {
+            "stoken_v2": stoken,
+            "stuid": account_id,
+            "mid": mid,
+            "cookie_token": ck["cookie_token"],
+        }
+        if "cookies" in ck:
+            cookie_fields.update(ck["cookies"])
+        return ";".join(f"{key}={value}" for key, value in cookie_fields.items() if value)
     else:
         logger.warning(t("log.cookie.stoken_fail"))
         im = "[登录]stoken获取失败: 二维码已过期"
 
     return await send_msg(im)
+
+
+if TYPE_CHECKING:
+    refresh = _legacy_refresh
+    qrcode_login = _legacy_qrcode_login
+
+
+def __getattr__(name: str) -> object:
+    if name not in ("qrcode_login", "refresh"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+    fallback: object = _legacy_qrcode_login if name == "qrcode_login" else _legacy_refresh
+    return resolve_mihoyo_symbol(__name__, name, f"core_mihoyo.api.{name}", lambda: fallback)

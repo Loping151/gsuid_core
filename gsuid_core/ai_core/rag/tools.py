@@ -2,7 +2,7 @@
 
 import uuid
 import asyncio
-from typing import TYPE_CHECKING, Any, Set, Dict, List, Tuple, Union, Optional, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Set, Dict, List, Tuple, Union, Mapping, Optional, Protocol, Sequence
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
@@ -18,6 +18,7 @@ from gsuid_core.ai_core.rag.qmodels import (
 if TYPE_CHECKING:
     from pydantic_ai.tools import Tool
 
+    from gsuid_core.models import Event
     from gsuid_core.ai_core.agent_node.tool_scope import ToolScope
 from .base import (
     TOOLS_COLLECTION_NAME,
@@ -49,7 +50,7 @@ else:
 
 
 # 敏感能力工具不通过向量检索暴露，仅允许专职代理显式按名称装配。
-NON_SEARCHABLE_TOOL_CATEGORIES: frozenset[str] = frozenset({"plugin_dev", "meta"})
+NON_SEARCHABLE_TOOL_CATEGORIES: frozenset[str] = frozenset({"meta"})
 
 # 工具检索接 Reranker 时的"召回池"大小：向量先粗召回这么多候选，再交叉编码精排，
 # 最后裁到调用方要求的 limit。召回池越大、精排上限越准，但精排耗时随之上升。
@@ -312,7 +313,7 @@ async def _upsert_tool_points(points: list[PointStruct], batch_size: int | None 
     async def _do_upsert(batch):
         c = client
         if c is None:
-            raise RuntimeError(i18n_t("Qdrant client 不可用"))
+            raise RuntimeError(i18n_t("log.rag.qdrant_client"))
         await c.upsert(collection_name=TOOLS_COLLECTION_NAME, points=batch)
 
     try:
@@ -330,7 +331,7 @@ async def _upsert_tool_points(points: list[PointStruct], batch_size: int | None 
         from gsuid_core.ai_core.rag.base import client as refreshed_client
 
         if refreshed_client is None:
-            raise RuntimeError(i18n_t("Qdrant client 重建后不可用"))
+            raise RuntimeError(i18n_t("log.meme.qdrant_client"))
 
         async def _do_upsert_after_recreate(batch):
             await refreshed_client.upsert(collection_name=TOOLS_COLLECTION_NAME, points=batch)
@@ -338,18 +339,8 @@ async def _upsert_tool_points(points: list[PointStruct], batch_size: int | None 
         await upsert_points_with_backoff(points, _do_upsert_after_recreate, initial_batch_size=bs, log_tag="Tools")
 
 
-# 历史分类名：self/buildin 曾整类进保底。现通道核是 MAIN_AGENT_CORE_TOOLS 名单，
-# 本常量只给注释/诊断对照，装配不再按它全量加载。
+# 历史分类名：保留公开常量以兼容外部插件 import；装配已改为 MAIN_AGENT_CORE_TOOLS。
 GUARANTEED_TOOL_CATEGORIES: List[str] = ["self", "buildin"]
-
-# 允许进入通道核的 self 工具。调度整族仍是 self（仅主人格），但不进核、走检索。
-# 插件滥用 category="self" 的不进核；检索按「本轮未暴露」召回，不再按分类一刀切。
-_SELF_CATEGORY_WHITELIST: Set[str] = {
-    "send_message_by_ai",
-    "record_meme",
-    "add_once_task",
-    "add_interval_task",
-}
 
 
 # 族展开后，最多为"落选的种子"补多少个兜底席位（见 expand_tools_to_families）。
@@ -404,6 +395,28 @@ async def _plugins_from_scope_ambiguity(route_text: str, scope_key: str) -> List
 _LOCKED_PLUGIN_FILL = 4
 
 
+def effective_caller_pm(
+    ev: Optional["Event"],
+    events_by_seq: Optional[Mapping[int, "Event"]] = None,
+) -> Optional[int]:
+    """群聊合批取批内最高权限（最小 user_pm）作召回上界，执行期仍按 source_seq 逐人严审。"""
+    pms = [item.user_pm for item in events_by_seq.values()] if events_by_seq else []
+    if ev is not None:
+        pms.append(ev.user_pm)
+    return min(pms) if pms else None
+
+
+def tool_allowed_for_user_pm(tb: ToolBase, user_pm: Optional[int]) -> bool:
+    """按用户权限等级前置过滤高权限工具，避免管理员工具挤占普通用户召回名额。"""
+    if user_pm is None:
+        return True
+    from gsuid_core.ai_core.tool_risk import HIGH_RISK_TOOL_NAMES
+
+    if tb.name in HIGH_RISK_TOOL_NAMES and user_pm > 0:
+        return False
+    return user_pm <= tb.effective_pm()
+
+
 async def align_seeds_to_context_plugin(
     found: ToolList,
     plugin: str,
@@ -411,6 +424,7 @@ async def align_seeds_to_context_plugin(
     scope: Optional["ToolScope"] = None,
     *,
     hard: bool = True,
+    user_pm: Optional[int] = None,
 ) -> ToolList:
     """锁定插件时按 hard 收敛种子，并补到至多 4 个该插件工具。
 
@@ -439,6 +453,7 @@ async def align_seeds_to_context_plugin(
             threshold=0.0,
             exclude_names=have,
             scope=scope,
+            user_pm=user_pm,
         )
     else:
         # 背景猜测只是先验：不撤阈值，只把语义对口的插件工具补进来。
@@ -447,6 +462,7 @@ async def align_seeds_to_context_plugin(
             limit=_ENTITY_ROUTE_DEEP_RECALL,
             exclude_names=have,
             scope=scope,
+            user_pm=user_pm,
         )
     for tool in deep:
         if _tool_plugin(tool.name) != plugin or tool.name in have:
@@ -469,6 +485,7 @@ async def search_tools_with_entity_routing(
     ignore_surfaces: Sequence[str] = (),
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
 ) -> ToolList:
     """两级召回：实体身份**确定性**定插件，向量检索在插件内做细选（L0）。
 
@@ -496,6 +513,7 @@ async def search_tools_with_entity_routing(
             threshold=threshold,
             exclude_names=exclude_names,
             scope=scope,
+            user_pm=user_pm,
         )
 
     wide = await search_tools(
@@ -505,6 +523,7 @@ async def search_tools_with_entity_routing(
         threshold=threshold,
         exclude_names=exclude_names,
         scope=scope,
+        user_pm=user_pm,
     )
     hits = [t for t in wide if _tool_plugin(t.name) in routed]
 
@@ -518,6 +537,7 @@ async def search_tools_with_entity_routing(
             threshold=0.0,
             exclude_names=exclude_names,
             scope=scope,
+            user_pm=user_pm,
         )
         hits = [t for t in deep if _tool_plugin(t.name) in routed]
 
@@ -554,7 +574,7 @@ def expand_tools_to_families(
     """把召回到的"种子"工具按能力族（capability_domain）整族展开（L4）。
 
     召回某工具时，把它所属的整个能力族一并纳入，使"能创建就能改/删"——
-    例如检索命中 add_once_task，则 modify/cancel/query_scheduled_task 等同族工具一起加载，
+    例如检索命中 schedule_task，则 modify/cancel/query_scheduled_task 等同族工具一起加载，
     解决"单条消息语义召回只能捞到一个工具、后续追问改不了"的问题。
 
     规则：
@@ -634,53 +654,43 @@ def _longest_cover_in_text(covers: Sequence[str], text: str) -> int:
 
 
 _PIN_CATEGORIES = frozenset({"by_trigger", "common"})
+_FIND_PIN_CATEGORIES = frozenset({"by_trigger", "common", "self", "buildin"})
 
 
-def trigger_keyword_hits(text: str, *, limit: int = 4) -> list[ToolBase]:
-    """by_trigger / common 的 covers 整段出现在原话里则钉住。更长的命令词排前面。"""
+def trigger_keyword_hits(
+    text: str,
+    *,
+    limit: int = 4,
+    include_builtin: bool = False,
+    scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
+    exclude_names: Optional[Set[str]] = None,
+) -> list[ToolBase]:
+    """covers 整段出现在原话里则钉住（find_tools 含非核心 self/buildin）；先过权限/作用域再截断。"""
     utterance = text.strip()
     if not utterance or limit < 1:
         return []
+    allowed_cats = _FIND_PIN_CATEGORIES if include_builtin else _PIN_CATEGORIES
     registered = get_registered_tools()
     scored: list[tuple[int, str, ToolBase]] = []
     for category, bucket in registered.items():
-        if category not in _PIN_CATEGORIES:
+        if category not in allowed_cats:
             continue
         for name, tb in bucket.items():
             if tb.hide_from_main:
                 continue
-            hit = _longest_cover_in_text(tb.covers, utterance)
+            if exclude_names and name in exclude_names:
+                continue
+            if scope is not None and not scope.tool_enabled(name):
+                continue
+            if not tool_allowed_for_user_pm(tb, user_pm):
+                continue
+            hit = _longest_cover_in_text((*tb.covers, *tb.aliases), utterance)
             if hit <= 0:
                 continue
             scored.append((hit, name, tb))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [tb for _, _, tb in scored[:limit]]
-
-
-_COVER_NOISE = frozenset(" \t\r\n，。！？、,.!?;；:：~～…（）()【】\"“”‘’'吧啊呀呢嘛哦哈")
-
-
-def cover_dominates_utterance(text: str) -> bool:
-    """去掉命中的 cover 和标点后几乎没剩内容，才算本轮就是这条命令。"""
-    utterance = text.strip()
-    if not utterance:
-        return False
-    hits = trigger_keyword_hits(utterance, limit=4)
-    if not hits:
-        return False
-    leftover = utterance
-    for tb in hits:
-        best = ""
-        for raw in tb.covers:
-            cover = raw.strip()
-            if len(cover) < _COVER_HIT_MIN or cover not in leftover:
-                continue
-            if len(cover) > len(best):
-                best = cover
-        if best:
-            leftover = leftover.replace(best, "", 1)
-    compact = "".join(ch for ch in leftover if ch not in _COVER_NOISE)
-    return len(compact) <= 6
 
 
 def pin_trigger_keyword_hits(
@@ -689,15 +699,13 @@ def pin_trigger_keyword_hits(
     *,
     limit: int = 4,
     scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
 ) -> ToolList:
     """触发词命中插到种子队列最前，已在队列里的不重复。"""
     out: ToolList = []
     seen: set[str] = set()
-    for tb in trigger_keyword_hits(utterance, limit=limit):
+    for tb in trigger_keyword_hits(utterance, limit=limit, scope=scope, user_pm=user_pm):
         if tb.name in seen:
-            continue
-        # by_trigger 直查注册表、绕过 search_tools，须在此单独收口
-        if scope is not None and not scope.tool_enabled(tb.name):
             continue
         seen.add(tb.name)
         out.append(tb.tool)
@@ -733,6 +741,7 @@ def collect_domain_tools(
     per_domain_limit: int = 6,
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
 ) -> tuple[list[_NamedTool], int]:
     """触发词钉扎不占名额；无域种子共用 1 个名额；有域族按匹配分排序后截断。"""
     from gsuid_core.ai_core.register import find_tool_base
@@ -741,10 +750,19 @@ def collect_domain_tools(
     if scope is not None and not scope.is_open:
         # by_trigger 直连注册表、绕过 search_tools，须在此单独收口
         skip |= {name for name, tb in get_all_tools().items() if not scope.tool_enabled(name)}
+    if user_pm is not None:
+        skip |= {name for name, tb in get_all_tools().items() if not tool_allowed_for_user_pm(tb, user_pm)}
     out: list[_NamedTool] = []
     seen: set[str] = set()
-    for tb in trigger_keyword_hits(query, limit=per_domain_limit):
-        if tb.name in skip or tb.name in seen:
+    for tb in trigger_keyword_hits(
+        query,
+        limit=per_domain_limit,
+        include_builtin=True,
+        scope=scope,
+        user_pm=user_pm,
+        exclude_names=skip,
+    ):
+        if tb.name in seen:
             continue
         seen.add(tb.name)
         out.append(tb.tool)
@@ -765,10 +783,10 @@ def collect_domain_tools(
                 break
             selected_domains.add(dom)
             slots_used += 1
-            ordered = _ordered_domain_members(dom, seed.name, query)
+            ordered = [
+                m for m in _ordered_domain_members(dom, seed.name, query) if m.name not in seen and m.name not in skip
+            ]
             for member in ordered[:per_domain_limit]:
-                if member.name in seen or member.name in skip:
-                    continue
                 seen.add(member.name)
                 out.append(member.tool)
             continue
@@ -794,6 +812,7 @@ async def search_tools_by_domain(
     recall: int = 12,
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
 ) -> ToolList:
     """两段式·domain 粒度工具检索。
 
@@ -803,7 +822,13 @@ async def search_tools_by_domain(
     """
     from pydantic_ai.tools import Tool
 
-    seeds = await search_tools(query=query, limit=recall, exclude_names=exclude_names, scope=scope)
+    seeds = await search_tools(
+        query=query,
+        limit=recall,
+        exclude_names=exclude_names,
+        scope=scope,
+        user_pm=user_pm,
+    )
     collected, slots_used = collect_domain_tools(
         query,
         seeds,
@@ -811,6 +836,7 @@ async def search_tools_by_domain(
         per_domain_limit=per_domain_limit,
         exclude_names=exclude_names,
         scope=scope,
+        user_pm=user_pm,
     )
     out: ToolList = [item for item in collected if isinstance(item, Tool)]
     logger.info(
@@ -822,35 +848,6 @@ async def search_tools_by_domain(
         )
     )
     return out
-
-
-def get_tools_by_context_tags(tags: List[str], max_count: int = 8) -> ToolList:
-    """根据语境标签匹配工具（语境工具池）。
-
-    工具在注册时可通过 @ai_tools(context_tags=[...]) 声明适用语境，
-    当当前会话语境（群组画像标签）与之匹配时，自动加载该工具集。
-
-    Args:
-        tags: 当前会话的语境标签，如 ["游戏", "资讯"]
-        max_count: 返回工具数量上限
-
-    Returns:
-        匹配到的 Tool 对象列表（按匹配标签数降序）
-    """
-    if not tags:
-        return []
-
-    tag_set = {t.lower() for t in tags if t}
-    scored: List[tuple[int, Any]] = []
-    for tool_base in get_all_tools().values():
-        if not tool_base.context_tags:
-            continue
-        overlap = len({t.lower() for t in tool_base.context_tags} & tag_set)
-        if overlap > 0:
-            scored.append((overlap, tool_base.tool))
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [tool for _, tool in scored[:max_count]]
 
 
 async def get_scope_context_tags(scope_key: str) -> List[str]:
@@ -907,6 +904,7 @@ async def search_tools(
     rerank: bool = True,
     exclude_names: Optional[Set[str]] = None,
     scope: Optional["ToolScope"] = None,
+    user_pm: Optional[int] = None,
 ) -> ToolList:
     """根据自然语言意图检索关联工具
 
@@ -943,6 +941,8 @@ async def search_tools(
     recall_limit = max(limit, _RERANK_RECALL_LIMIT) if do_rerank else limit
     if exclude_names:
         recall_limit = max(recall_limit, limit + len(exclude_names) + 8)
+    if user_pm is not None and user_pm > 0:
+        recall_limit = max(recall_limit, limit * 2 + 8)
 
     logger.info(
         i18n_t(
@@ -955,10 +955,11 @@ async def search_tools(
             debug=debug,
         )
     )
-    query_vec = await embedding_model.aembed_query(query)
-    if not query_vec:
-        logger.warning(i18n_t("log.rag.tools_embedding_empty_result_skip"))
-        return []
+    query_vec: Sequence[float] = []
+    try:
+        query_vec = await embedding_model.aembed_query(query)
+    except Exception as e:
+        logger.warning(i18n_t("log.rag.tools_vector_retrieval_skipping", e=e))
 
     async def _query_tools():
         # 如果启用 debug，使用大 limit 获取所有工具以便查看分数
@@ -975,33 +976,37 @@ async def search_tools(
             score_threshold=threshold if threshold > 0 else None,
         )
 
-    try:
-        response = await _query_tools()
-    except Exception as e:
-        from .collection_migration import is_vector_structure_error
+    response_points = []
+    if query_vec:
+        try:
+            response = await _query_tools()
+            response_points = list(response.points)
+        except Exception as e:
+            from .collection_migration import is_vector_structure_error
 
-        if is_vector_structure_error(str(e)):
-            logger.warning(i18n_t("log.rag.tools_collection_vector_dimension_fail", e=e))
-            try:
-                await client.delete_collection(collection_name=TOOLS_COLLECTION_NAME)
-            except Exception:
-                pass
-            await init_tools_collection()
-            await sync_tools(get_all_tools())
-            try:
-                response = await _query_tools()
-            except Exception as retry_e:
-                logger.warning(i18n_t("log.rag.tools_collection_fails_query_fail", retry_e=retry_e))
-                return []
-        else:
-            logger.warning(i18n_t("log.rag.tools_vector_retrieval_skipping", e=e))
-            return []
+            if is_vector_structure_error(str(e)):
+                logger.warning(i18n_t("log.rag.tools_collection_vector_dimension_fail", e=e))
+                try:
+                    await client.delete_collection(collection_name=TOOLS_COLLECTION_NAME)
+                except Exception:
+                    pass
+                await init_tools_collection()
+                await sync_tools(get_all_tools())
+                try:
+                    response = await _query_tools()
+                    response_points = list(response.points)
+                except Exception as retry_e:
+                    logger.warning(i18n_t("log.rag.tools_collection_fails_query_fail", retry_e=retry_e))
+            else:
+                logger.warning(i18n_t("log.rag.tools_vector_retrieval_skipping", e=e))
+    else:
+        logger.warning(i18n_t("log.rag.tools_embedding_empty_result_skip"))
 
     tool_names: List[str] = []
     score_map: Dict[str, float] = {}
     all_scores_info: List[str] = []
 
-    for point in response.points:
+    for point in response_points:
         if point.payload is None or "name" not in point.payload:
             continue
         name = point.payload["name"]
@@ -1035,7 +1040,7 @@ async def search_tools(
                 continue
             all_tools_dict.update(all_tools_cag[cat])
     elif category == "all":
-        all_tools_dict = get_all_tools()
+        all_tools_dict = dict(get_all_tools())
     else:
         if isinstance(category, str):
             category = [category]
@@ -1058,11 +1063,18 @@ async def search_tools(
             if hidden_name in exclude_names:
                 del all_tools_dict[hidden_name]
 
-    # 人格作用域：被 enabled_tools 排除的插件，其工具不进候选池
+    # 人格作用域与调用方权限过滤：被排除插件或超出 user_pm 的工具不进候选池
     if scope is not None and not scope.is_open:
         for hidden_name in list(all_tools_dict.keys()):
             if not scope.tool_enabled(hidden_name):
                 del all_tools_dict[hidden_name]
+    if user_pm is not None:
+        for hidden_name in list(all_tools_dict.keys()):
+            if not tool_allowed_for_user_pm(all_tools_dict[hidden_name], user_pm):
+                del all_tools_dict[hidden_name]
+
+    # 先按权限/作用域裁剪向量命中，避免全部被筛空时误判为「向量已有命中」而阻断词法兜底
+    tool_names = [name for name in tool_names if name in all_tools_dict]
 
     # 词法兜底：中文查询在纯英文嵌入下会退化为 [UNK]，用 CJK-2gram BM25 与
     # Dense 名次做 RRF 融合，词面强命中可跨过 Dense 阈值进入候选。
@@ -1073,8 +1085,24 @@ async def search_tools(
         lexical_scores,
     )
 
-    ensure_index(all_tools_dict)
-    lexical = lexical_scores(query, set(all_tools_dict)) if has_cjk(query) else {}
+    ensure_index(get_all_tools())
+    # 向量离线时（tool_names 为空）无论中英文都启用内存 BM25 词法降级，避免返回空池
+    lexical = lexical_scores(query, set(all_tools_dict)) if (has_cjk(query) or not tool_names) else {}
+    if lexical and tool_names and threshold > 0:
+        # 向量已有命中时仅保留相对高分且有上限的词法补充，防止大量 0.0000 弱词面工具淹没候选池
+        lex_cap = min(max(limit, 4), 8)
+        top_lex = sorted(lexical.items(), key=lambda item: item[1], reverse=True)
+        max_lex = top_lex[0][1]
+        min_lex = max_lex * 0.45
+        strong_lex: dict[str, float] = {}
+        extra_added = 0
+        for lname, lscore in top_lex:
+            if lname in score_map:
+                strong_lex[lname] = lscore
+            elif lscore >= min_lex and extra_added < lex_cap:
+                strong_lex[lname] = lscore
+                extra_added += 1
+        lexical = strong_lex
     if lexical:
         fused_names = rrf_fuse(tool_names, lexical)
     else:

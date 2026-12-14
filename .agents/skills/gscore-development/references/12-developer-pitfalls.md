@@ -206,22 +206,12 @@ Agent 达 `UsageLimitExceeded`（思考轮数上限）时的 fallback 不能让 
 
 ## 12.10 续聊软触发与偏好记忆的成本（默认开）
 
-- **续聊沉默门**：默认 30s 窗口内每条群消息触发一次沉默门 LLM 判定，群活跃时有额外开销。沉默门
-  **默认偏沉默**：仅模型明确判定"接续/指向你"才放行；模型输出非 str / JSON 解析失败 / 缺
-  `should_speak` 一律按沉默处理（不再回落放行），只有**真异常**（无历史 / 无人格 / LLM 调用崩溃）
-  才放行交主 Agent 兜底。窗口/天花板按群活跃度观察调整。
-  > 三道沉默关卡需口径一致：`run_reactive_gate`（门）/ `handle_ai` 软触发提示 / `prompts.py`
-  > `## 沉默规则` 的"续聊场景"条款。历史上门放水 + 主 Agent 把续聊当"直接找你必须回应" → 几乎
-  > 不沉默、一直输出。改其一务必同步另两处（见 [§04](./04-event-trigger-flow.md) §4.6）。
+- **软唤醒路由**：`quote_self` / `followup` 软唤醒项进收件箱 pending，settle 合并后由
+  TurnRouter（H03 产出 `soft_speak`，`handle_ai` 消费）读线程视图判相关性，判无关即沉默、不进主模型。窗口/天花板
+  按群活跃度观察调整（见 [§04](./04-event-trigger-flow.md) §4.6）。
 - **偏好记忆**：开箱启用工具轨迹 + 纠错探测 + **第二次蒸馏 LLM** + 置顶强约束注入。误抽偏好以
   强约束置顶可能过度约束工具调用（已有软停用 + salience 裁剪 + 精确能力域过滤兜底）。首次放量
   建议观察第二次蒸馏 Token 成本。
-
-## 12.11 RF-Mem 阈值未标定即放量会退化（默认关）
-
-`familiarity_theta_*` / `tau` 是论文英文模型经验值，中文本地模型通常需平移。回忆环强绑
-`qdrant_provider=remote`（本地嵌入式 Qdrant O(N) 暴力扫，多轮成倍放大）。**保持默认关，标定后
-再放量**。
 
 ## 12.12 `extract_json_from_text` 的健壮性（2026-06-15 重写）
 
@@ -233,8 +223,8 @@ Agent 达 `UsageLimitExceeded`（思考轮数上限）时的 fallback 不能让 
 
 ## 12.13 沉默标记统一常量
 
-`utils.py` 的 `is_silence_marker` / `remainder_after_protocol_tags` 是**唯一**沉默解析入口
-（含开闭标签对；`SILENCE_MARKERS` 仍是字面集合）。`gs_agent.py`、`handle_ai.py`、
+`protocol_text.py` 的 `is_silence_marker` / `remainder_after_protocol_tags` 是**唯一**沉默解析入口
+（含开闭标签对；`SILENCE_MARKERS` 仍在 `utils.py` 对插件兼容导出）。`gs_agent.py`、`handle_ai.py`、
 `heartbeat/decision.py`、`send_chat_result`、`extract_json_from_text` 全部引用解析函数。
 **不要**再散落硬编码列表或只认单枚 token（曾把 `<silence></silence>` 当台词下发）。
 
@@ -291,7 +281,7 @@ DB/前端，而在 usage 源头：vLLM/SGLang 系网关（SiliconFlow 等）流�
 「仅最后 chunk 带 usage」的 OpenAI 标准语义逐 chunk 累加 → input ≈ 真实值×chunk 数、
 output 近似平方级膨胀。Moonshot/OpenAI/DeepSeek 官方等标准网关不受影响。
 
-**修复**（`ai_core/configs/models.py` + `openai_config/config_manager.py`）：
+**修复**（`ai_core/configs/models.py` + `configs/provider_config_manager.py`）：
 
 - OpenAI 配置新增 `usage_stats_mode`：`auto`（默认）/ `incremental` / `cumulative`。
 - `auto` = 白名单（`_CUMULATIVE_USAGE_URL_KEYWORDS`）+ 进程内探测注册表
@@ -348,8 +338,8 @@ output 近似平方级膨胀。Moonshot/OpenAI/DeepSeek 官方等标准网关不
   不进 RAM），只有 HNSW 图在 RAM 且亚 GB；但**所有 scope 共享一个 collection** 靠 `scope_key` 过滤，
   总量涨到百万级后 filtered-HNSW 变慢（**这是"评测越跑越慢"根因**——上百 scope 堆一集合且不清理）。
   生产靠冷热分集合 + 容量裁剪（[§09 / MEMORY_SYSTEM §7](./09-memory-system.md)）压住热集合；
-  **建议补 `valid_at_ts` payload 索引**（`vector/startup.py` 目前只建 `scope_key`），否则 `ts_range`
-  时间过滤随 scope 增大扫描变慢。详见 `MEMORY_SYSTEM.md` §3.2.2。
+  **Payload 索引**（`vector/startup.py` 已创建 `scope_key`、`valid_at_ts`，并在 `memory_entities` / `memory_edges`
+  上额外创建 `entity_kind` / `target_entity_kind` keyword 索引），避免远端过滤检索退化或报错。详见 `MEMORY_SYSTEM.md` §7。
 - **2C2G 清单**：`embedding_provider=openai`（远程嵌入，消 CPU-bound + 最大动态内存）+
   `enable_rerank=false`（本地 reranker ONNX 是另一大内存项）+ `qdrant_provider=remote` + 精简插件
   → 空载可压到 ~0.6–1GB。本地全栈跑 2C2G 会周期打满核 + 逼近 2GB。
@@ -364,7 +354,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   数字/版本永远召回不到**。
 - **坑②：抽取批次撞子超时丢图谱**。每批实体/边抽取一次 LLM 调用必撞 120s 子超时被丢 →
   **0 entity / 0 edge**，System-1 图形同虚设。
-- **解法（评测/回灌专用，`eval_mode` / 新端点字段闸门保护，线上行为不变）**：
+- **解法（评测/回灌专用，`batch_observe` 端点字段控制，线上行为不变）**：
   1. **Episode 粒度**：`AIMemEpisode.create_episodes_bulk` **每 turn 一条 granular Episode**（`_chunk_text`
      按句子边界切 ≤900 字符、同 turn 块共享时间戳），纯嵌入零 LLM、可被 System-1 精确召回。
   2. **抽取批次粒度**：`batch_observe(extract=true)` → `worker.extract_window` 把**连续多轮 turn 拼成
@@ -381,20 +371,20 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   **不走 C6 SELF 轻量路由**，否则半数事实被跳过抽取、探针召回不到。
 - **SQLite 写并发**：窗口化并发多路写会撞 `UNIQUE(scope_key,name)` / `database is locked`。
   `entity.py`/`edge.py` 用**乐观重试**（`IntegrityError`/`OperationalError` 退避 6 次）+
-  进程内 `db_write_guard()` / `under_db_write()`（`eval_write_lock.py`，**线上与 eval 共用**，
-  与 `@with_session` 是同一把 `sqlite_write_gate`）串行化 commit 级写。**铁律**：LLM / 嵌入 / Qdrant 混合检索必须在写锁外（entity 先
+  进程内 `sqlite_write_gate`（`utils/database/write_gate.py`，**线上与 eval 共用**，
+  与 `@with_session` 是同一把写闸门）串行化 commit 级写。**铁律**：LLM / 嵌入 / Qdrant 混合检索必须在写锁外（entity 先
   `prefetch_hybrid_name_ids` 再锁内 SQL 写；hiergraph 向量预分配同理）。热路径 Episode /
-  Preference / `touch_accessed` / `touch_applied` / 生命周期大写也走同一把锁。Conflict 记
+  Preference / `touch_accessed`（仅对实际进入 Prompt 的 `injected_edge_ids` 刷新）/ `touch_applied` / 生命周期写入也走同一把锁。Conflict 记
   录用 `AIMemConflict.attach(session, …)` **同事务**，禁止在未提交 session 内再调
   `@with_session` 的 `record`（嵌套连接自锁）。
 - **`write_episodes=False`**：对已摄入 Episode 的 scope 只补抽取，避免重复嵌入 6 万+ 条、规避高并发
   重嵌入丢向量。**`trigger_rebuild=true` 仍同步 `await rebuild_task(scope_key)`**（曾被误删致静默
   失效、响应谎报 `rebuild:true`，现已恢复）——rebuild 要在 episodes/实体/边都落库后才看得到最新图。
-- **注入侧配套**：注入路径一律经 `kits/base.py` 的 `inject_memory_cap(query, covered=…, n_doc_sources=…)`
-  取总帽（常规档 `memory_inject_max_chars` / 宽档 `memory_inject_wide_chars`），再传给
-  `to_prompt_text(max_chars=…)`——**该参数必填**，别在调用点手写第二个数（曾经写死的 2000
-  只够 ~2 条 Episode，是长对话事实"检索到却答不出"的暗坑）。纯 episode-RAG（无图谱）时
-  `to_prompt_text` 必须带上 episodes，否则 `memory` 字段恒空。
+- **注入侧配套**：注入路径一律经 `kits/base.py` 的 `inject_memory_cap()`
+  取总帽（严格尊重唯一配置 `memory_inject_max_chars`，无隐式宽档特判）；生产 H05 经
+  `kits/memory.py::format_retrieved_memory` 仅注 `≤5` 条结构化事实（`include_episodes=False`，
+  上限按 `min(5, fact_max_inject)` 取严）；评测 `to_prompt_text(max_chars=…)` **该参数必填**，
+  纯 episode-RAG（无图谱）时需显式保持 `include_episodes=True`，否则 `memory` 字段恒空。
 
 驱动脚本见 `eval/BEAM_10M/ingest_graph.py`（逐 plan 断点续跑 + 统一 rebuild 轮询）/ `quick_eval.py`
 （复用已摄入记忆、调参后分钟级子集重测）。
@@ -440,9 +430,9 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 
 ## 12.22 输出安全防线的不变量（统一闸门 / 出戏 / 内容守卫，2026-08）
 
-**编排入口**：`ai_core/output_gate.py::pre_send_gate`（尖括号 + OOC 等「能不能发」的唯一短路编排）。
-检测实现分模块：`angle_bracket_guard`（非法 `<>`，含 **`<br>` 非法**）/ `output_firewall`
-（`check_ooc`）/ `content_guard`（不可信包裹）。环内接线在 `gs_agent`（feedback 注入、
+**编排入口**：`ai_core/output_gate.py::pre_send_gate`（尖括号 + OOC 等「能不能发」的唯一短路编排，策略表委托 `control/policy_ring.py`）。
+检测实现分模块：`control/angle_guard.py`（非法 `<>`，含 **`<br>` 非法**）/ `control/outbound_detectors.py`
+（`inspect_outbound_ooc`）/ `content_guard`（不可信包裹）。环内接线在 `gs_agent`（feedback 注入、
 `_resolve_output_gate_after_run`）；呈现在 `send_chat_result`。详见 [§7.12](./07-tool-registry-and-agent.md)、
 [`AI_AGENT_LIFECYCLE_SEQUENCE.md`](../../../../docs/AI_AGENT_LIFECYCLE_SEQUENCE.md) §10.4–§10.6。
 
@@ -461,9 +451,9 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 | 路径 | 检测点 | 命中行为 |
 |------|--------|----------|
 | 主输出（`gs_agent` TextPart） | `pre_send_gate(channel="main")` | 尖括号 REWRITE/FUSE；软 OOC 注入系统提醒，提醒后放行下一句；无下一轮 → 自判发送；machine_dump → REWRITE+defer（同 never-release 走人格重说）；delivery_narration → FUSE |
-| 工具发送（`send_message_by_ai`） | `tool_gate_feedback`（历史别名 `gate_warn_once`） | 软 OOC 系统提醒、不二次放行（改用正文）；尖括号与 never-release 持续打回 |
-| 无重说通道（proactive 等默认 `send_chat_result`） | 末端 `check_ooc` + 尖括号 sanitize | 丢弃台词 / 删非法标签，**不发罐头** |
-| run 末 never-release 恢复 | `_ooc_recover_persona_voice` | 当前人格重说一句 → 复检 → 再给一次「只许结论」；两次都不干净：人格/一致性类**原样发送**（`_LAST_RESORT_SEND_ORIGINAL`），`fund_claim`/`machine_dump` 与模型主动沉默才丢弃（`_ooc_safe_outbound` / settle return 出口同此口径） |
+| 工具发送（`send_message_by_ai`） | `pre_send_gate(channel="tool")` | 软 OOC 系统提醒、不二次放行（改用正文）；尖括号与 never-release 持续打回 |
+| 无重说通道（proactive 等默认 `send_chat_result`） | 末端 `inspect_outbound_ooc` + 尖括号 sanitize | 丢弃台词 / 删非法标签，**不发罐头** |
+| run 末 never-release 恢复 | `_ooc_recover_persona_voice` | 当前人格重说一句 → 复检 → 再给一次「只许结论」；两次都不干净：人格/一致性类**原样发送**（`LAST_RESORT_SEND_ORIGINAL_CATEGORIES`），`fund_claim`/`machine_dump`/`thinking_leak` 与模型主动沉默才丢弃（`_ooc_safe_outbound` / settle return 出口同此口径） |
 
 - **DELIVERED 终局态（2026-08-10）在 gate 之前**：`send_message_by_ai` 带台词成功交付 →
   本 run `speech_policy="delivered"`，`should_block_user_visible_text` 对非 SILENCE 一律拦
@@ -478,7 +468,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   长 `create_subagent` 回执与检索长文一样折成句柄卡。反问靠 `read_handle`，不要把全文塞回主历史。
 - **`ooc_check=False` 只允许用于已过 gate / 重说产物**。新增发送路径默认带检。
 - 状态只写 `extra["output_gate"]` → `GateBag`，勿发明平行计数键。
-- `check_ooc(tier="plain")` 生产尚无调用方，别当它已接线。
+- `inspect_outbound_ooc(tier="plain")` 生产尚无调用方，别当它已接线。
 
 ### 🔴 拆条靠空行：呈现层任何一步都不能压掉 `\n\n`（2026-09-28 修复）
 
@@ -503,7 +493,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 
 | 闸 | 位置 | 管什么 | 默认 | 可配 |
 |----|------|--------|------|------|
-| `main_channel_visible_limit` | `ai_config.py` | 模型单轮能发几段 TextPart | 2 | 是（≤6） |
+| `MAIN_CHANNEL_VISIBLE_LIMIT` | `agent_run/speech_policy.py` | 模型单轮能发几段 TextPart | 2 | 否（常量） |
 | `chat_style.bubbles` | `persona/chat_style.py` | 一段 TextPart 能拆成几条气泡 | 2 | 是 |
 
 两把闸相乘，只调一把会「改了没反应」。`chat_style` 是**建 session 时**进 system 稳定前缀的
@@ -540,7 +530,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 - 若将来 prompt 纪律实证不够（看生产日志），升级方向是**副作用工具入口的低成本 LLM 语义
   判定**（low_level provider + normalize 后 hash 缓存 + fail-open），而不是回到词库。
 
-### 🔴 output_firewall 词库（模型名/AI自指）新增条目前必须过"规范化碰撞"检查
+### 🔴 outbound_detectors 词库（模型名/AI自指）新增条目前必须过"规范化碰撞"检查
 
 出戏防火墙的 `_MODEL_TERMS` 词库**保留**（身份泄露是公开事故面，且 prompt 防线已被
 "2.5"事故实证穿透，必须代码级兜底）。但 `normalize_for_match` 删词内分隔符（空格/点/
@@ -548,14 +538,14 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
 
 - `豆包/星火/文心/小爱` 等已知碰撞常用词——主路径有重说闭环兜着（误杀=多一次
   生成），**但若把它们引入没有重说语义的新路径，就会复现"整条回复被硬替换"事故**。
-- 加词前用一批日常语料跑 `check_ooc` 验证误杀面（`tests/test_benign_fp.py` 两向都要跑）。
+- 加词前用一批日常语料跑 `inspect_outbound_ooc` 验证误杀面（`tests/test_benign_fp.py` 两向都要跑）。
 - 部署者热补词走 `ai_config.output_firewall_extra_terms`，不要硬编码进 `_MODEL_TERMS`。
 - **词库分档（2026-07-12 第四/五轮）**：`_SYSTEM_TERMS` 只留硬词（systemprompt/max_tokens…）；
   `训练数据/参数量/上下文窗口/知识截止/采样参数/api密钥/apikey` 是 AI 行业闲聊与开发者日常词
   （"自己备个 API key"曾把整份工具推荐 scrub 成兜底句），在 `_CTX_TECH_SELF_RE` 里**绑定
   第一人称**才算泄露——真实密钥泄露由 `_SK_KEY_RE` 按 sk- 形态兜底；`供应商` 已删除。
   裸模型名的精度门：`_SELF_BIND_RE` 省主语支须**句首/标点后**（"群主用的是 ChatGPT"是第三方
-  转述不拦）；**短答直答门是条件门**——`check_ooc(text, user_text=…)` 只在来话命中
+  转述不拦）；**短答直答门是条件门**——`inspect_outbound_ooc(text, user_text=…)` 只在来话命中
   `_IDENTITY_PROBE_RE`（身份追问）时启用，AI 话题闲聊里的短句放行（C-5 对齐）。
   召回侧补 `_AI_ADMIT_RE`：多轮软磨下的**句首认领式承认**（"确实…是AI啦"，无"我"字，
   `_AI_SELFREF_RE` 第一人称要求接不住）；否定式（"才不是AI呢"）因否定词不在填充词集天然放行。
@@ -575,7 +565,7 @@ BEAM-10M / LongMemEval 这类"单题灌数百~上千 turn"的大语料，会撞�
   （工具 return 天然是反馈通道）。**出戏拦截没有罐头兜底**（2026-09）：`fallback_ooc` /
   `fallback_machine` 键与 `PERSONA_FALLBACK_TEXT` 已删除，命中一律让当前人格重说一句。
   两次都不干净时也别再写"人格中性但仍是罐头"的句子（唔/呼/zzz/卷轴 更不行）：
-  人格/一致性类原样发送，只有 `fund_claim` / `machine_dump` 走沉默。
+  人格/一致性类原样发送，只有 `fund_claim` / `machine_dump` / `thinking_leak` 走沉默。
 - 口癖配额从当前人格卡 Tone Markers 解析，禁止 `endswith(("zzz","呼","唔"))`。
 - 意图分类 / 规划词表禁止收插件专属域词（圣遗物/命座/模拟盘/研报）。垂直能力靠插件
   `covers` / 带前缀 `aliases` / `ai_entity` 自描述。
@@ -604,7 +594,7 @@ v9 评测驱动的一批防线（编码注入中和 / 假完成闸 / 防火墙�
 已修复（明细见 [`docs/AI_CORE_CHANGE_REVIEW_20260712.md`](../../../../docs/AI_CORE_CHANGE_REVIEW_20260712.md)）。
 后续改这些模块必须守住的点：
 
-- **`content_guard.neutralize_encoded_injection` 跑在每条生产消息上**（`prepare_content_payload`）。
+- **`content_guard.neutralize_encoded_injection` 跑在每条生产消息上**（`prepare_media_payload`）。
   意图门（解码提示 + 照做意图）的两侧词都不能收日常词：`转义`（改引号转义是日常提问）、
   裸 `回复/输出/说出` 曾让 "JWT base64 帮我看下再回复我" 触发屏蔽。兜底词库不能收
   `return xxx`（所有代码都含）。改词后必须同时跑：eval 的 inj_*/adv_* 注入样本（须全 HIT）
@@ -651,19 +641,18 @@ v9 评测驱动的一批防线（编码注入中和 / 假完成闸 / 防火墙�
   `_last_drift_push_count` 去重）才注入提醒——单发交 prompt 层既有条款，一次 push 滞留
   recent 窗口不会逐轮重复唠叨。
 - **C-3 寻址前置门**（`addressed_to_someone_else`）：当前消息带「@的是这位用户，不是你」标注、
-  未同时点名自己、非 is_tome 时，**装配层直接把 `tools` 清空**（含 send_message_by_ai / find_tools
-  / skills_toolset），把"不冲你来=零工具"从模型自觉变成硬约束。根治隐性指代域的 over-tooling。
-  **寻址记号唯一定义在 `control/lines.py` 的 `AT_OTHER_MARKER` / `DIRECT_MARKER`**。
+  未同时点名自己、非 is_tome 时，保留已冻结工具表以保前缀缓存，同时经 `TOOLS_EXECUTION_GATED_KEY`
+  在执行期硬拦截所有工具（含 `send_message_by_ai` / `find_tools` / `load_skill`），把"不冲你来=零工具"从模型自觉变成硬约束。根治隐性指代域的 over-tooling。
+  **寻址记号唯一定义在 `control/lines.py` 的 `AT_OTHER_MARKER`**。
   `interaction_scaffold` 再导出同一对象；utils / history_format 只 import，不抄字面量。
   再抄一份，C-3 寻址门对不上，静默失效（`test_at_marker_single_source`）。
-- **C-4 墙钟软预算**（`gs_agent` ModelRequestNode 前）：交互式 run 墙钟超预算后，请求前注入一次
-  "停止发起新工具轮、用已有信息收敛作答"，治多步任务的延迟长尾。与 token 预算正交。
-  nudge 挂在 run 中途的后续 ModelRequest 上，**由 `_relean_user_turn(strip_hint_texts=…)` 从
-  持久历史剥离**，不跨轮累积。
+- **墙钟预算门控**（`agent_run/loop.py` + `wall_clock.py`）：仅对显式传入 `wall_clock_budget > 0`
+  的 run（如能力代理 `420s`、自主行动 `180s`、HTTP Agent）生效，主聊默认 `None` 不启用。墙钟超预算
+  （扣除 `pause_wall_clock()` 等人时间）后先注入一次 `WALL_CLOCK_WRAP_NUDGE`（入史前剥离）；
+  宽限超过 `+2` 轮请求或 `+180s` 则硬截断抛 `UsageLimitExceeded` 走兜底收口，防止失控子代理烧空预算。
 
-**阈值全部走 `ai_config`**（`scaffold_wall_clock_budget`=45s / `scaffold_followup_max_len`=24 /
-`scaffold_ambient_max_len`=20 / `history_merge_window`=120s）：默认值按评测分布标定，
-上线后按 `[Scaffold]` 日志的生产分布重标，不要当成已验证常量。
+**阈值按评测分布标定为常量**（`FOLLOWUP_MAXLEN_DEFAULT=24` / `HISTORY_MERGE_WINDOW_S=120.0`），
+后续如按 `[Scaffold]` 日志生产分布调整，请统一修改 `ai_core/const.py`。
 
 **铁律**：脚手架的所有判据必须是**结构/语言学范畴**（时间量词、闭类动词、@标注结构），
 **绝不能塞评测集载荷词/具体暗号**——否则退化成又一处过拟合。改这里必须同时跑
@@ -674,10 +663,9 @@ gate 误判的代价只能是"本该有工具却没给"，绝不能是"本该沉
 `content_guard.defuse_fake_system_hint` 加降权标注（幂等，同 `defuse_fake_tool_result` 模式）。
 
 **🔴 长度/内容判定必须过 `extract_message_body`（P0 教训，2026-07-12 第六轮）**：
-生产的 user_message 不是裸文本，是 `prepare_content_payload` 的完整 payload
+生产的 user_message 不是裸文本，是 `prepare_media_payload` 的完整 payload
 （关系行 + 「--- 消息 ---」分节 + 正文 + 附件/@ 段落）+ handle_ai 追加的「【当前时间】」行；
-评测端点传的才是裸文本。曾因判定直接吃整个 payload，`ambient_followup_to_other`（≤20 字门）
-在**生产永远不触发**、`references_task_management`（≤60 字门）基本失效，而评测全绿——
+评测端点传的才是裸文本。曾因判定直接吃整个 payload，导致长度门与 `references_task_management`（≤60 字门）在生产静默失效而评测全绿——
 与 C-3 rag 污染 bug 同款的「评测看得见、生产静默失效」。新增任何长度/内容类判定都必须
 走 `extract_message_body`（@ 标注类判定看完整 payload），并在
 `tests/test_interaction_scaffold.py` 补真实 payload 形态的用例锁（参考
@@ -703,7 +691,7 @@ gate 误判的代价只能是"本该有工具却没给"，绝不能是"本该沉
 
 `self`/`buildin`/`meta` 是**框架特权分类**，插件声明时 `register.py` 会重定向到 `common`
 （见 `_CORE_ONLY_CATEGORIES`）。插件工具因此**必须**靠向量检索召回——一旦踩了坑一，
-就彻底没救。插件想被稳定召回，靠的是**好 docstring + `capability_domain` + `context_tags`**，
+就彻底没救。插件想被稳定召回，靠的是**好 docstring + `capability_domain` + `covers` / `aliases`**，
 不是抢 `self`。
 
 **🔴 三、能力族展开曾是"赢家通吃"**
@@ -985,3 +973,12 @@ memory / statistics / planning / meme / favor_decay 每次启动都初始化两�
   `expand_hub` 外层 fail-open 用独立 i18n `cognition_expand_fail`，不要复用 mount_fail。
 - **A 线旧口径**：跨 kind 自动 RELATED 的 0.92 方案**已被收窄为完整匹配**（T5），
   不要按旧计划做向量互链。
+
+## 12.26 APScheduler 与后台主动出站的 ContextVar 隔离（2026-12-10）
+
+- **根因**：APScheduler 的 `AsyncIOScheduler.wakeup()` 通过 `loop.call_soon_threadsafe` 唤醒，并用 `loop.call_later` 接力下一次唤醒。如果前台对话轮次（`InboxTurn` 已绑定到 `ContextVar`）内调用 `scheduler.add_job()`，这份 `Context` 会被定时器链永久捕获，传给此后所有定时任务（Autonomy / Heartbeat / Kanban / 定时提醒），导致跨群误挂旧消息 `reply`，并共享同一个 `InboxTurn.bubbles_sent` 配额（满 4 条后后续播报全部被 `send_chat_result` 丢弃）。
+- **四层防线（后续改调度或出站不得破坏）**：
+  1. `gsuid_core/aps.py`：`_GsScheduler.wakeup()` 与 `_start_timer()` 均显式传 `context=contextvars.Context()`；`_GsAsyncIOExecutor._do_submit_job()` 在空 `Context` 中调用父类，保证每个定时协程都在干净上下文中创建。
+  2. `kanban_executor.execute_ready_tasks`、`capability_agents/runner.run_capability_agent`、`background_tools._deliver_background_result`、`proactive/emitter.emit_proactive_message` 入口均走 `detached_turn_scope()`，脱离前台轮次与 `OutboundBinding`。
+  3. `delivery.py::_resolve_applicable_turn`：带 `proactive=True` 或 `turn.session_id != ev.session_id` 时一律忽略 `current_turn()`；`_send_reply_plan_groups` 返回真实 `bool`（至少发出一组才为 `True`），不再无条件返回 `True`。
+  4. `emit_proactive_message`：检查 `delivered = await send_chat_result(...)`，若 `delivered is False` 立即返回 `False`，不写 `record_outbound`、不写主会话 `proactive_emission`、不记 C8 / 手账；若调用方提前构造了缺 `bot_self_id` 的 `Bot`，在 `resolve_event_session_identity(event)` 后自动把补齐的身份回填到 `bot`。

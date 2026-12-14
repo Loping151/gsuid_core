@@ -31,7 +31,7 @@ def _pack_name_ok(name: str) -> bool:
     return 1 <= len(name) <= 64 and is_safe_filename(name)
 
 
-def _repo_pack_block(pack_name: str) -> dict[str, object] | None:
+def repo_pack_block(pack_name: str) -> dict[str, object] | None:
     """仓库拥有的包名：内容随仓库同步，手动改会在下次同步时被还原或产生重复包。"""
     from gsuid_core.ai_core.persona.store import is_repo_pack
 
@@ -46,6 +46,8 @@ def _repo_pack_block(pack_name: str) -> dict[str, object] | None:
 
 @app.get("/api/meme/packs", summary="列出表情包", tags=MEME)
 async def list_meme_packs(_user: SessionRecord = Depends(require_auth)) -> dict[str, object]:
+    from gsuid_core.ai_core.persona.store import is_repo_pack
+
     rows = await PackStore.list_summaries()
     data = [
         {
@@ -54,6 +56,7 @@ async def list_meme_packs(_user: SessionRecord = Depends(require_auth)) -> dict[
             "member_count": row.member_count,
             "tagged_count": row.tagged_count,
             "bound_personas": row.bound_personas,
+            "is_repo_pack": is_repo_pack(row.name),
         }
         for row in rows
     ]
@@ -62,14 +65,15 @@ async def list_meme_packs(_user: SessionRecord = Depends(require_auth)) -> dict[
 
 @app.post("/api/meme/packs", summary="创建空表情包", tags=MEME)
 async def create_meme_pack(body: PackNameBody, _user: SessionRecord = Depends(require_auth)) -> dict[str, object]:
-    if not _pack_name_ok(body.name):
+    name = body.name.strip()
+    if not _pack_name_ok(name):
         return {"status": 1, "msg": "包名无效或已被占用", "data": None}
-    if await PackStore.get_by_name(body.name) is not None:
+    if await PackStore.get_by_name(name) is not None:
         return {"status": 1, "msg": "包名无效或已被占用", "data": None}
-    blocked = _repo_pack_block(body.name)
+    blocked = repo_pack_block(name)
     if blocked is not None:
         return blocked
-    created = await PackStore.create_pack(body.name)
+    created = await PackStore.create_pack(name)
     return {"status": 0, "msg": "ok", "data": {"pack_id": created.pack_id, "name": created.name}}
 
 
@@ -88,19 +92,20 @@ async def rename_meme_pack(
     pack = await PackStore.get_pack(pack_id)
     if pack is None:
         return {"status": 1, "msg": "表情包不存在", "data": None}
-    blocked = _repo_pack_block(pack.name)
+    blocked = repo_pack_block(pack.name)
     if blocked is not None:
         return blocked
-    if not _pack_name_ok(body.name):
+    name = body.name.strip()
+    if not _pack_name_ok(name):
         return {"status": 1, "msg": "包名无效或已被占用", "data": None}
-    occupied = await PackStore.get_by_name(body.name)
+    occupied = await PackStore.get_by_name(name)
     if occupied is not None and occupied.pack_id != pack_id:
         return {"status": 1, "msg": "包名无效或已被占用", "data": None}
-    blocked = _repo_pack_block(body.name)
+    blocked = repo_pack_block(name)
     if blocked is not None:
         return blocked
-    await PackStore.rename_pack(pack_id, body.name)
-    return {"status": 0, "msg": "ok", "data": {"pack_id": pack_id, "name": body.name}}
+    await PackStore.rename_pack(pack_id, name)
+    return {"status": 0, "msg": "ok", "data": {"pack_id": pack_id, "name": name}}
 
 
 @app.delete("/api/meme/packs/{pack_id}", summary="删除表情包", tags=MEME)
@@ -108,7 +113,7 @@ async def delete_meme_pack(pack_id: str, _user: SessionRecord = Depends(require_
     pack = await PackStore.get_pack(pack_id)
     if pack is None:
         return {"status": 1, "msg": "表情包不存在", "data": None}
-    blocked = _repo_pack_block(pack.name)
+    blocked = repo_pack_block(pack.name)
     if blocked is not None:
         return blocked
     result = await PackStore.delete_pack(pack_id)
@@ -134,7 +139,14 @@ async def list_pack_members(
     if await PackStore.get_pack(pack_id) is None:
         return {"status": 1, "msg": "表情包不存在", "data": None}
     if q:
-        found = await MemeLibrary.search_by_text(q, pack_ids=(pack_id,), top_k=max(page * page_size, page_size))
+        found = await MemeLibrary.search_by_text(
+            q,
+            pack_ids=(pack_id,),
+            top_k=max(page * page_size, page_size),
+            include_disabled=True,
+        )
+        if status:
+            found = [r for r in found if r.status == status]
         start = (page - 1) * page_size
         page_rows = list(found)[start : start + page_size]
         total = len(found)
@@ -146,11 +158,14 @@ async def list_pack_members(
             page=page,
             page_size=page_size,
         )
+    pack_map = await PackStore.pack_ids_by_memes([row.meme_id for row in page_rows])
     return {
         "status": 0,
         "msg": "ok",
         "data": {
-            "records": [_member_dict(row) for row in page_rows],
+            "records": [
+                _member_dict(row, pack_map[row.meme_id] if row.meme_id in pack_map else ()) for row in page_rows
+            ],
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -158,18 +173,37 @@ async def list_pack_members(
     }
 
 
-def _member_dict(record: AiMemeRecord) -> dict[str, object]:
+def _member_dict(record: AiMemeRecord, pack_ids: tuple[str, ...] | list[str] = ()) -> dict[str, object]:
+    packs = list(pack_ids)
+    if record.pending_pack_id and record.pending_pack_id not in packs:
+        packs.append(record.pending_pack_id)
     return {
         "meme_id": record.meme_id,
         "file_path": record.file_path,
+        "file_size": record.file_size,
+        "file_mime": record.file_mime,
+        "width": record.width,
+        "height": record.height,
+        "source_group": record.source_group,
+        "folder": record.folder,
+        "persona_hint": record.persona_hint,
+        "title": record.title,
+        "ocr_text": record.ocr_text,
+        "usage_hint": record.usage_hint,
         "description": record.description,
         "emotion_tags": record.emotion_tags,
         "scene_tags": record.scene_tags,
         "custom_tags": record.custom_tags,
         "status": record.status,
-        "persona_hint": record.persona_hint,
-        "folder": record.folder,
+        "enabled": record.enabled,
+        "nsfw_score": record.nsfw_score,
         "use_count": record.use_count,
+        "last_used_at": str(record.last_used_at) if record.last_used_at else None,
+        "last_used_group": record.last_used_group,
+        "created_at": str(record.created_at),
+        "tagged_at": str(record.tagged_at) if record.tagged_at else None,
+        "updated_at": str(record.updated_at),
+        "pack_ids": packs,
     }
 
 
@@ -182,7 +216,7 @@ async def add_pack_members(
     pack = await PackStore.get_pack(pack_id)
     if pack is None:
         return {"status": 1, "msg": "表情包不存在", "data": None}
-    blocked = _repo_pack_block(pack.name)
+    blocked = repo_pack_block(pack.name)
     if blocked is not None:
         return blocked
     added: list[str] = []
@@ -204,7 +238,7 @@ async def remove_pack_members(
     pack = await PackStore.get_pack(pack_id)
     if pack is None:
         return {"status": 1, "msg": "表情包不存在", "data": None}
-    blocked = _repo_pack_block(pack.name)
+    blocked = repo_pack_block(pack.name)
     if blocked is not None:
         return blocked
     removed = await PackStore.remove_members(pack_id, body.meme_ids)

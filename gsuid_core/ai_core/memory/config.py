@@ -109,28 +109,18 @@ class MemoryConfig:
 
     @property
     def memory_inject_max_chars(self) -> int:
-        """单次注入对话上下文的记忆文本最大字符数（Token 预算）"""
+        """单次注入对话上下文的记忆文本严格最大字符数（唯一真值源）"""
         return mrc.get_config("memory_inject_max_chars").data
 
     @property
-    def memory_inject_wide_chars(self) -> int:
-        """逐份材料覆盖 / 长时序题的记忆总帽（``inject_memory_cap`` 的宽档）。"""
-        return self._eo_int("memory_inject_wide_chars", 48000, stored=True)
+    def memory_relevance_floor(self) -> float:
+        """记忆检索相关度门下限（Reranker 分或原始稠密余弦分）。"""
+        return float(mrc.get_config("memory_relevance_floor").data)
 
     @property
     def session_gap_seconds(self) -> int:
         """相邻 Episode 超过此时长则切新 session（秒）。"""
         return mrc.get_config("session_gap_seconds").data
-
-    @property
-    def abstention_score_threshold(self) -> float:
-        """熟悉度探针 s̄ 低于此值时，span/点查注入头提示证据不足。"""
-        return 0.22
-
-    @property
-    def predict_calibrate_threshold(self) -> float:
-        """Phase 7：近邻余弦 ≥ 此值视为已知，HIGH 降为 LOW。"""
-        return 0.92
 
     @property
     def sleep_extract_batch(self) -> int:
@@ -139,18 +129,13 @@ class MemoryConfig:
 
     @property
     def fact_max_inject(self) -> int:
-        """单次注入的核心事实条数上限（与字符预算双限取严）。"""
+        """核心事实条数上限（H05 自动注入另按 5 条封顶取严，并与字符预算双限取严）。"""
         return mrc.get_config("fact_max_inject").data
 
     @property
     def enable_system2(self) -> bool:
         """兼容保留（schema_v2 已无分层图遍历，固定返回 False）。"""
         return False
-
-    @property
-    def eval_mode(self) -> bool:
-        """评测模式：启用后摄入不触发线程整理，由评测脚本统一触发。"""
-        return mrc.get_config("eval_mode").data
 
     def _eo_int(self, key: str, default: int, *, stored: bool = False) -> int:
         import os
@@ -211,6 +196,32 @@ class MemoryConfig:
         指定被动感知的范围
         """
         return mrc.get_config("memory_session").data
+
+    @property
+    def external_bot_ids(self) -> list[str]:
+        """同群外部第三方机器人账号列表（不进长期记忆与图片记忆）。"""
+        raw = mrc.get_config("external_bot_ids").data
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    @property
+    def window_max_messages(self) -> int:
+        """单窗最大聚合消息条数（默认 50）。"""
+        val = self._eo_int("window_max_messages", 50, stored=True)
+        return max(10, val)
+
+    @property
+    def window_idle_seconds(self) -> int:
+        """窗口空闲刷盘等待秒数（默认 480）。"""
+        val = self._eo_int("window_idle_seconds", 480, stored=True)
+        return max(30, val)
+
+    @property
+    def window_max_age_seconds(self) -> int:
+        """窗口自首条消息起算的最长驻留秒数（默认 3600）。"""
+        val = self._eo_int("window_max_age_seconds", 3600, stored=True)
+        return max(120, val)
 
 
 # 全局单例

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from contextvars import Token, ContextVar
@@ -16,13 +17,24 @@ from gsuid_core.data_store import get_res_path
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.tool_risk import HIGH_RISK_TOOL_NAMES
 from gsuid_core.ai_core.autonomy.models import GroupObservation, CareTargetSnapshot
-from gsuid_core.ai_core.heartbeat.dispatcher import get_dispatcher, make_target_key
+from gsuid_core.ai_core.proactive.policy import (
+    ProactiveGateInput,
+    dm_allowed,
+    is_session_busy,
+    evaluate_proactive_gate,
+    is_session_scope_banned,
+    check_target_rate_and_gap,
+)
+from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher, make_target_key
 
 USER_PM = 6
+MAX_SPEAK_ATTEMPTS = 2
 ARTIFACT_LIMIT_BYTES = 32 * 1024
+AUTONOMY_CALL_TOOL_GUARD_KEY = "autonomy_call_tool_guard"
 AUTONOMY_TOOL_ALLOWLIST = frozenset(
     {
         "find_tools",
+        "call_tool",
         "create_subagent",
         "read_handle",
         "web_search_tool",
@@ -73,6 +85,8 @@ class GuardState:
     allowed_groups: dict[str, GroupObservation] = field(default_factory=dict)
     allowed_users: dict[str, CareTargetSnapshot] = field(default_factory=dict)
     sent_count: int = 0
+    speak_attempts: int = 0
+    silenced_targets: set[str] = field(default_factory=set)
     sent_targets: list[str] = field(default_factory=list)
     now: float = 0.0
     hour_cap: int = 2
@@ -91,6 +105,10 @@ def autonomy_tool_allowed(name: str) -> bool:
     if name in HIGH_RISK_TOOL_NAMES:
         return False
     return name in AUTONOMY_TOOL_ALLOWLIST
+
+
+def get_active_guard() -> GuardState | None:
+    return _GUARD.get()
 
 
 def bind_guard(state: GuardState) -> Token[GuardState | None]:
@@ -329,6 +347,43 @@ async def run_bot_command(
     )
 
 
+_NOTE_SCOPE_HEADER_RE = re.compile(
+    r"^\s*<!--\s*gscore-scope:\s*(?P<scope>[^|\s>]+)(?:\s*\|\s*owner:\s*(?P<owner>[^\s>]*))?\s*-->\s*(?:\r?\n)?"
+)
+
+
+def parse_note_scope_header(text: str) -> tuple[str, str]:
+    """从笔记正文首行注释解析 ``(scope_key, owner_user_id)``；无头则返回空元组。"""
+    m = _NOTE_SCOPE_HEADER_RE.match(text or "")
+    if m is None:
+        return "", ""
+    return (m.group("scope") or "").strip(), (m.group("owner") or "").strip()
+
+
+def stamp_note_scope_header(
+    persona_name: str,
+    stem: str,
+    scope_key: str,
+    owner_user_id: str = "",
+    folder: Path | None = None,
+) -> None:
+    """将单行作用域头写入磁盘笔记首行（单一事实源，无需独立 JSON 侧车）。"""
+    sk = scope_key.strip()
+    if not stem.strip() or not sk:
+        return
+    base = folder if folder is not None else artifact_dir(persona_name)
+    header = f"<!-- gscore-scope: {sk} | owner: {owner_user_id.strip()} -->\n"
+    for ext in (".md", ".txt"):
+        path = base / f"{stem.strip()}{ext}"
+        if not path.exists():
+            continue
+        raw = path.read_text(encoding="utf-8")
+        stripped = _NOTE_SCOPE_HEADER_RE.sub("", raw, count=1)
+        if raw != header + stripped:
+            path.write_text(header + stripped, encoding="utf-8")
+        return
+
+
 async def index_note_node(
     persona_name: str,
     title: str,
@@ -336,21 +391,41 @@ async def index_note_node(
     handle: str,
     *,
     bot_self_id: str = "",
+    scope_key: str = "",
+    owner_user_id: str = "",
+    preserve_existing_scope: bool = False,
 ) -> None:
     """把自主行动产物登记到认知节点表，供 search_cognition 和 read_handle 回想。"""
     from datetime import datetime
 
+    from gsuid_core.pool import to_thread
     from gsuid_core.ai_core.memory.scope import self_scope_key
+    from gsuid_core.ai_core.cognition.nodes import AICogNode
     from gsuid_core.ai_core.cognition.types import CogKind
     from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
 
     ref = f"autonomy_note:{persona_name}:{title}"
-    summary = body.replace("\n", " ").strip()[:300]
+    clean_body = _NOTE_SCOPE_HEADER_RE.sub("", body or "", count=1)
+    summary = clean_body.replace("\n", " ").strip()[:300]
+    hdr_scope, hdr_owner = parse_note_scope_header(body)
+    resolved_scope = scope_key.strip() or hdr_scope
+    resolved_owner = owner_user_id.strip() or hdr_owner
+
+    if preserve_existing_scope and not resolved_scope:
+        existing = await AICogNode.get(CogKind.SELF_NOTE, ref)
+        if existing is not None and existing.scope_key:
+            resolved_scope = existing.scope_key
+            resolved_owner = resolved_owner or existing.owner_user_id
+
+    if not resolved_scope:
+        resolved_scope = self_scope_key(bot_self_id or "default", persona_name)
+    await to_thread(stamp_note_scope_header)(persona_name, title, resolved_scope, resolved_owner)
     await remember(
         MemoryWrite(
             kind=CogKind.SELF_NOTE,
             ref=ref,
-            scope_key=self_scope_key(bot_self_id, persona_name) if bot_self_id else "",
+            scope_key=resolved_scope,
+            owner_user_id=resolved_owner,
             title=title,
             summary=summary,
             as_of=datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -361,12 +436,17 @@ async def index_note_node(
 
 
 async def sync_persona_artifacts(persona_name: str, bot_self_id: str = "") -> int:
-    """把已有磁盘笔记同步进认知节点表，用于重启时补全索引。"""
+    """把已有磁盘笔记同步进认知节点表，严禁覆盖已有群/私聊 scope 或绕过水位线重登旧笔记。"""
+    from gsuid_core.ai_core.cognition.nodes import AICogNode
+    from gsuid_core.ai_core.cognition.types import CogKind
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
     folder = artifact_dir(persona_name)
     if not folder.exists():
         return 0
+    watermark_ts = await ensure_isolation_watermark_ts()
     count = 0
-    for path_item in folder.glob("*.txt"):
+    for path_item in [*folder.glob("*.txt"), *folder.glob("*.md")]:
         stem = path_item.stem
         if not stem:
             continue
@@ -374,8 +454,31 @@ async def sync_persona_artifacts(persona_name: str, bot_self_id: str = "") -> in
             content = path_item.read_text(encoding="utf-8")
         except OSError:
             continue
+        scope_hint, owner_hint = parse_note_scope_header(content)
+        if not scope_hint and watermark_ts > 0.0:
+            try:
+                mtime = path_item.stat().st_mtime
+            except OSError:
+                continue
+            ref = f"autonomy_note:{persona_name}:{stem}"
+            existing = await AICogNode.get(CogKind.SELF_NOTE, ref)
+            if existing is not None and existing.scope_key:
+                scope_hint = existing.scope_key
+                owner_hint = existing.owner_user_id
+            elif mtime < watermark_ts:
+                # 升级前无归属旧笔记绝不再写入新 created_at 绕过水位线
+                continue
         handle = f"note:{persona_name}:{stem}"
-        await index_note_node(persona_name, stem, content, handle, bot_self_id=bot_self_id)
+        await index_note_node(
+            persona_name,
+            stem,
+            content,
+            handle,
+            bot_self_id=bot_self_id,
+            scope_key=scope_hint,
+            owner_user_id=owner_hint,
+            preserve_existing_scope=True,
+        )
         count += 1
     return count
 
@@ -406,8 +509,31 @@ async def artifact_put(
         stem = safe_filename(resolved_title).removesuffix(".txt")
         handle = f"note:{persona_name}:{stem}"
         bot_self_id = state.bot_self_id if state is not None else ""
-        await index_note_node(persona_name, stem, resolved_body, handle, bot_self_id=bot_self_id)
-        return f"已写入笔记《{stem}》（句柄: {handle}）"
+        note_scope = ""
+        note_owner = ""
+        if state is not None:
+            if state.last_sent_group_id:
+                note_scope = f"group:{state.last_sent_group_id}"
+                note_owner = state.last_sent_user_id
+            elif len(state.allowed_groups) == 1 and not state.allowed_users:
+                note_scope = f"group:{next(iter(state.allowed_groups.keys()))}"
+            elif state.last_sent_user_id:
+                note_scope = f"user_global:{state.last_sent_user_id}"
+                note_owner = state.last_sent_user_id
+            elif len(state.allowed_users) == 1 and not state.allowed_groups:
+                only_uid = next(iter(state.allowed_users.keys()))
+                note_scope = f"user_global:{only_uid}"
+                note_owner = only_uid
+        await index_note_node(
+            persona_name,
+            stem,
+            resolved_body,
+            handle,
+            bot_self_id=bot_self_id,
+            scope_key=note_scope,
+            owner_user_id=note_owner,
+        )
+        return f"已写入笔记《{stem}》（句柄: {handle}）（仅作工具参数，严禁写入回复正文）"
     return res
 
 
@@ -447,6 +573,76 @@ def _resolve_send_target(
     return dest_group_id, dest_user_id
 
 
+def _recent_chat_context_for_send(
+    event: Event,
+    state: GuardState,
+    dest_group_id: str | None,
+    dest_user_id: str,
+) -> tuple[str, str]:
+    """读取目标会话近窗记录与对应标题，私聊时兼顾近期群聊触发话头。"""
+    from gsuid_core.message_history import get_history_manager
+    from gsuid_core.ai_core.thread_view import render_window
+
+    records = get_history_manager().get_history(event, limit=12)
+    if records:
+        rendered = render_window(
+            records[-10:],
+            persona_name=state.persona_name,
+            session_id=event.session_id,
+            bot_id=str(event.bot_id or ""),
+        )
+        if dest_group_id:
+            return rendered, "[群里最近发生的事]"
+        if dest_user_id and dest_user_id in state.allowed_users:
+            group_lines = [ln for ln in state.allowed_users[dest_user_id].recent_lines if ln.startswith("群 ")][-6:]
+            if group_lines:
+                combined = f"[最近的私聊上下文]\n{rendered}\n\n[对方近期在群里的发言]\n" + "\n".join(group_lines)
+                return combined, ""
+        return rendered, "[最近的私聊上下文]"
+    if dest_group_id and dest_group_id in state.allowed_groups:
+        lines = state.allowed_groups[dest_group_id].recent_lines[-10:]
+        return "\n".join(lines), "[群里最近发生的事]"
+    if dest_user_id and dest_user_id in state.allowed_users:
+        lines = state.allowed_users[dest_user_id].recent_lines[-8:]
+        return "\n".join(lines), "[对方近期互动记录（含群聊与私聊）]"
+    return "", ""
+
+
+def _attach_target_journal_context(
+    recent_context: str,
+    context_header: str,
+    journal_header: str,
+    journal_brief: str,
+) -> tuple[str, str]:
+    brief = journal_brief.strip()
+    if not brief:
+        return recent_context, context_header
+    parts = [f"{journal_header}\n{brief}"]
+    body = recent_context.strip()
+    if body:
+        if context_header.strip():
+            parts.append(f"{context_header.strip()}\n{body}")
+        else:
+            parts.append(body)
+    return "\n\n".join(parts), ""
+
+
+def _target_addressing(
+    state: GuardState,
+    dest_user_id: str,
+) -> tuple[bool, str, str]:
+    """解析目标对象的主人身份、显示名与关系档位名。"""
+    from gsuid_core.ai_core.relationship.zones import Zone, zone_level_name
+
+    if not dest_user_id or dest_user_id not in state.allowed_users:
+        return False, "", ""
+    snap = state.allowed_users[dest_user_id]
+    zone_label = ""
+    if snap.zone_value in {item.value for item in Zone}:
+        zone_label = zone_level_name(Zone(snap.zone_value))
+    return bool(snap.is_master), snap.user_name, zone_label
+
+
 async def send_message_by_ai(
     ctx: RunContext[ToolContext],
     text: str,
@@ -455,14 +651,15 @@ async def send_message_by_ai(
     group_id: str = "",
     user_id: str = "",
 ) -> str:
-    """主动向观察底片中的群或关心对象发送一条消息。
+    """主动向观察底片中的群或关心对象发送一条简短自然的人格发言。
 
-    单次自主行动只允许成功发送 1 条消息。发送前框架会自动进行防打扰与频次风控。
+    单次自主行动只允许成功发送 1 条消息。发送前框架会自动进行防打扰、频次风控，
+    并按当前人格的主动发言口吻收束台词（避免「刚才看到…」套话与长篇数据复读）。
     私聊保持私聊。回群只用调用里写出的群号，不用关心对象最近待过的另一个群。
 
     Args:
         ctx: 工具上下文。
-        text: 要发送的消息内容（以你的人格口吻自然表达）。
+        text: 想表达的核心念头与关键依据（不要自编「刚才看到…」套话或堆砌数据清单；发声层会按人格口吻润色）。
         target_id: 目标 ID，可以是群号（如 "123456"）或用户 ID（如 "10001"），必须来自底片。
         target_type: 目标类型，"group"（群聊）或 "user"（私聊），默认为 "group"。
         group_id: 可选，群号。传入后发到这个群。
@@ -474,6 +671,8 @@ async def send_message_by_ai(
         return "拒绝：当前不在自主行动里"
     if state.sent_count >= 1:
         return "⚠️ 本次自主行动已经发送过消息了，请勿单轮重复刷屏。"
+    if state.speak_attempts >= MAX_SPEAK_ATTEMPTS:
+        return "发送被拦截：本轮主动发声尝试已达上限，请勿反复重试，可将要点用 artifact_put 存为个人笔记。"
 
     body = text.strip()
     if not body:
@@ -508,10 +707,10 @@ async def send_message_by_ai(
     elif dest_user_id:
         # 快照上的群是这个人最近待过的地方，不是这条私聊的目的地。
         u_snap = state.allowed_users[dest_user_id]
+        if not u_snap.private_scope_allowed:
+            return "拒绝私聊发送：当前人格的私聊启用范围未覆盖该用户，请改在群内发言或转为笔记。"
         if not u_snap.allow_private_push:
             return "拒绝：对方连续两次未回复你的主动私聊，私聊推送已暂停。请改用笔记或等对方先开口。"
-
-        from gsuid_core.ai_core.autonomy.gates import dm_allowed
 
         # 检查该用户是否有私聊历史
         has_prior_dm = False
@@ -541,22 +740,14 @@ async def send_message_by_ai(
         ws_bot_id = u_snap.ws_bot_id or ws_bot_id
 
     target_key = make_target_key(dest_group_id, dest_user_id or None)
-    dispatcher = get_dispatcher()
-    clock = time.time() if state.now >= 100_000_000 else state.now
-    if dispatcher.should_suppress_by_rate(target_key, max_per_hour=state.hour_cap, max_per_day=state.day_cap):
-        return (
-            "发送被拦截：目标近期主动发言配额已达上限（防打扰）。请勿继续发信，可将成果用 artifact_put 存为个人笔记。"
-        )
-    if dispatcher.should_suppress_heartbeat(target_key):
-        return "发送被拦截：目标当前处于防打扰冷静期。请勿连续打扰，建议转为自我探索并记入笔记。"
+    if target_key in state.silenced_targets:
+        return "发送被拦截：本轮已判定此刻不宜向该目标开口，请勿反复重试，可将要点用 artifact_put 存为个人笔记。"
 
-    if clock > 0 and dest_group_id and dest_group_id in state.allowed_groups:
-        g_obs = state.allowed_groups[dest_group_id]
-        if g_obs.last_assistant_ts > 0 and (clock - g_obs.last_assistant_ts < 60):
-            return "发送被拦截：AI 刚刚（60秒内）在群内已有发言。为了防刷屏，请勿连续发信。"
-
-    from gsuid_core.models import Event
-    from gsuid_core.ai_core.proactive.emitter import emit_proactive_message
+    from gsuid_core.ai_core.proactive.speak import compose_autonomy_message
+    from gsuid_core.ai_core.proactive.emitter import (
+        emit_proactive_message,
+        resolve_event_session_identity,
+    )
 
     event = Event(
         bot_id=bot_id or "Bot",
@@ -568,11 +759,102 @@ async def send_message_by_ai(
         group_id=dest_group_id,
         WS_BOT_ID=ws_bot_id or None,
     )
+    resolve_event_session_identity(event)
+
+    dispatcher = get_dispatcher()
+    clock = time.time() if state.now >= 100_000_000 else state.now
+    gap_blocked, rate_blocked = check_target_rate_and_gap(
+        dispatcher,
+        target_key,
+        persona_name=state.persona_name,
+        max_per_hour=state.hour_cap,
+        max_per_day=state.day_cap,
+    )
+    last_ai_age: float | None = None
+    if clock > 0 and dest_group_id and dest_group_id in state.allowed_groups:
+        g_obs = state.allowed_groups[dest_group_id]
+        if g_obs.last_assistant_ts > 0:
+            last_ai_age = max(0.0, clock - g_obs.last_assistant_ts)
+    gate = evaluate_proactive_gate(
+        ProactiveGateInput(
+            channel="autonomy_send",
+            persona_name=state.persona_name,
+            target_key=target_key,
+            is_direct=dest_group_id is None,
+            scope_banned=is_session_scope_banned(event.session_id),
+            session_busy=is_session_busy(event.session_id),
+            last_ai_age_sec=last_ai_age,
+            ai_cooldown_sec=60.0 if dest_group_id else 0.0,
+            check_c8_gap=True,
+            c8_gap_blocked=gap_blocked,
+            check_rate=True,
+            rate_blocked=rate_blocked,
+        )
+    )
+    if not gate.allowed:
+        if gate.code == "rate_limit":
+            return (
+                "发送被拦截：目标近期主动发言配额已达上限（防打扰）。"
+                "请勿继续发信，可将成果用 artifact_put 存为个人笔记。"
+            )
+        if gate.code == "c8_min_gap":
+            return "发送被拦截：目标当前处于防打扰冷静期。请勿连续打扰，建议转为自我探索并记入笔记。"
+        if gate.code == "ai_recent_cooldown":
+            return "发送被拦截：AI 刚刚（60秒内）在群内已有发言。为了防刷屏，请勿连续发信。"
+        return f"发送被拦截：{gate.reason}。可将要点用 artifact_put 存为个人笔记。"
+    target_is_master, target_name, target_zone_label = _target_addressing(state, dest_user_id)
+    recent_context, context_header = _recent_chat_context_for_send(event, state, dest_group_id, dest_user_id)
+    from gsuid_core.pool import to_thread
+    from gsuid_core.ai_core.journal.manager import read_shard_brief
+
+    if dest_group_id:
+        journal_brief = await to_thread(read_shard_brief)(
+            state.persona_name,
+            group_id=dest_group_id,
+            max_chars=220,
+            include_persistent=True,
+        )
+        journal_header = "[本群长期默契与近期手账]"
+    else:
+        journal_brief = await to_thread(read_shard_brief)(
+            state.persona_name,
+            user_id=dest_user_id,
+            max_chars=220,
+            include_persistent=True,
+        )
+        journal_header = "[你与对方的私聊默契与近期手账]"
+    recent_context, context_header = _attach_target_journal_context(
+        recent_context,
+        context_header,
+        journal_header,
+        journal_brief,
+    )
+    state.speak_attempts += 1
+    outcome = await compose_autonomy_message(
+        persona_name=state.persona_name,
+        event=event,
+        draft=body,
+        recent_context=recent_context,
+        context_header=context_header,
+        target_is_master=target_is_master,
+        target_name=target_name,
+        target_zone_label=target_zone_label,
+    )
+    if outcome.status == "silence":
+        state.silenced_targets.add(target_key)
+        return "已跳过发送：结合当前聊天氛围判断此刻不宜开口，已保持沉默。可将要点用 artifact_put 存为个人笔记。"
+    if outcome.status != "ok" or not outcome.text:
+        return "发送失败：主动发言生成阶段出错，消息未发出。可将要点用 artifact_put 存为个人笔记。"
+    composed = outcome.text
+    if dispatcher.would_repeat_heartbeat(target_key, composed, persona_name=state.persona_name):
+        return "发送被拦截：与近期主动发言内容过于相似，已避免重复打扰。"
+
     sent = await emit_proactive_message(
         event,
-        body[:400],
+        composed[:400],
         source="autonomy",
         trigger_reason=f"{state.persona_name} 自主发信",
+        generator_log_files=outcome.log_files,
         suppress_when_heartbeat_recent=True,
         at_user_id=dest_user_id if (dest_group_id and dest_user_id) else None,
         persona_name=state.persona_name,
@@ -589,8 +871,8 @@ async def send_message_by_ai(
         else:
             target_desc = f"用户 {dest_user_id}"
         state.sent_targets.append(target_desc)
-        return f"已成功向 {target_desc} 发送消息：{body[:100]}"
-    return "发送失败：当前处于冷却、频次限额或网络离线，消息未发出。"
+        return f"已成功向 {target_desc} 发送消息：{composed[:100]}"
+    return "发送失败：当前被冷静期、频次限额、内容闸门拦截或网络离线，消息未发出。"
 
 
 def build_autonomy_tools() -> list[Tool[ToolContext]]:
@@ -605,6 +887,7 @@ def build_autonomy_tools() -> list[Tool[ToolContext]]:
     ]
     for name in (
         "find_tools",
+        "call_tool",
         "web_search_tool",
         "web_fetch_tool",
         "read_image",

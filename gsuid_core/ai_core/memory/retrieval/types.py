@@ -14,7 +14,12 @@ class Episode(TypedDict):
     turn_index: NotRequired[int]
     event_at: NotRequired[str]
     speaker_summary: NotRequired[str]
+    speaker_ids: NotRequired[list[str]]
     kind: NotRequired[str]
+    score: NotRequired[float]
+    dense_score: NotRequired[float]
+    rerank_score: NotRequired[float]
+    retraction_note: NotRequired[str]
 
 
 class Entity(TypedDict):
@@ -24,6 +29,11 @@ class Entity(TypedDict):
     entity_type: str
     layer: int
     score: float
+    scope_key: NotRequired[str]
+    created_at_ts: NotRequired[float]
+    entity_kind: NotRequired[str]
+    aliases: NotRequired[list[str]]
+    avatar_url: NotRequired[str]
 
 
 class Edge(TypedDict):
@@ -33,13 +43,17 @@ class Edge(TypedDict):
     source_name: str
     target_name: str
     fact: str
+    index_text: NotRequired[str]
     weight: float
     score: float
+    dense_score: NotRequired[float]
+    rerank_score: NotRequired[float]
     valid_at_ts: Optional[float]
     invalid_at_ts: Optional[float]
     expired_at_ts: NotRequired[Optional[float]]
     edge_kind: NotRequired[str]
     slot_key: NotRequired[str]
+    scope_key: NotRequired[str]
     resolution_state: NotRequired[str]
     superseded_by_id: NotRequired[Optional[str]]
     contradicts_edge_id: NotRequired[Optional[str]]
@@ -55,6 +69,8 @@ class ThreadSummary(TypedDict):
     status: str
     milestone_count: int
     last_active_at: str
+    participant_uids: NotRequired[list[str]]
+    episode_count: NotRequired[int]
 
 
 class MemoryEventCue(TypedDict):
@@ -64,13 +80,9 @@ class MemoryEventCue(TypedDict):
     turn_episode_id: str
     thread_id: str
     source: NotRequired[str]
-
-
-class Category(TypedDict):
-    id: str
-    name: str
-    summary: str
-    layer: int
+    scope_key: NotRequired[str]
+    source_id: NotRequired[str]
+    target_id: NotRequired[str]
 
 
 class RetrievalMeta(TypedDict):

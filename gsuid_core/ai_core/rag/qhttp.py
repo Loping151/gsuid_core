@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import enum
 import json
+import time
 from typing import Mapping, Protocol, Sequence, runtime_checkable
 
-import httpx
+import httpx2
 
 from gsuid_core.ai_core.rag.qmodels import (
     Range,
@@ -38,6 +39,10 @@ from gsuid_core.ai_core.rag.qmodels import (
     CollectionsResponse,
     CollectionDescription,
 )
+
+
+class QdrantTransportError(ConnectionError):
+    """Qdrant HTTP 传输断连、超时或熔断快速失败（继承 ConnectionError/OSError）。"""
 
 
 class UnexpectedResponse(Exception):
@@ -321,6 +326,10 @@ def _parse_collection(raw: object) -> CollectionInfo:
     )
 
 
+_CIRCUIT_FAILURE_THRESHOLD = 2
+_CIRCUIT_COOLDOWN_SEC = 30.0
+
+
 class HttpQdrant:
     """Qdrant REST。连接在第一次请求时打开，避免在没有事件循环的线程里建客户端。"""
 
@@ -331,7 +340,7 @@ class HttpQdrant:
         *,
         timeout: float = 30,
         trust_env: bool = True,
-        http: httpx.AsyncClient | None = None,
+        http: httpx2.AsyncClient | None = None,
     ) -> None:
         self._url = url.rstrip("/")
         self._api_key = api_key
@@ -339,6 +348,16 @@ class HttpQdrant:
         self._trust_env = trust_env
         self._http = http
         self._client: object | None = None
+        self._consec_conn_failures: int = 0
+        self._circuit_open_until: float = 0.0
+
+    @property
+    def is_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def reset_circuit_breaker(self) -> None:
+        self._consec_conn_failures = 0
+        self._circuit_open_until = 0.0
 
     def local_collection_map(self) -> dict[str, object] | None:
         return None
@@ -346,13 +365,13 @@ class HttpQdrant:
     def release_embedded_cache(self) -> None:
         return None
 
-    async def _session(self) -> httpx.AsyncClient:
+    async def _session(self) -> httpx2.AsyncClient:
         if self._http is not None:
             return self._http
         headers: dict[str, str] = {}
         if self._api_key:
             headers["api-key"] = self._api_key
-        self._http = httpx.AsyncClient(
+        self._http = httpx2.AsyncClient(
             base_url=self._url,
             timeout=self._timeout,
             headers=headers,
@@ -368,8 +387,20 @@ class HttpQdrant:
         body: dict[str, object] | None = None,
         params: dict[str, str] | None = None,
     ) -> object:
+        if time.monotonic() < self._circuit_open_until:
+            raise QdrantTransportError("Qdrant circuit open (recent connection failures)")
         session = await self._session()
-        response = await session.request(method, path, json=body, params=params)
+        try:
+            response = await session.request(method, path, json=body, params=params)
+        except (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout, OSError) as exc:
+            self._consec_conn_failures += 1
+            if self._consec_conn_failures >= _CIRCUIT_FAILURE_THRESHOLD:
+                self._circuit_open_until = time.monotonic() + _CIRCUIT_COOLDOWN_SEC
+            raise QdrantTransportError(str(exc) or type(exc).__name__) from exc
+        except httpx2.HTTPError as exc:
+            raise QdrantTransportError(str(exc) or type(exc).__name__) from exc
+        self._consec_conn_failures = 0
+        self._circuit_open_until = 0.0
         if response.status_code >= 400:
             raise UnexpectedResponse(response.text)
         if response.status_code == 204 or response.content == b"":
@@ -460,6 +491,20 @@ class HttpQdrant:
             "PUT",
             f"/collections/{collection_name}/index",
             body={"field_name": field_name, "field_schema": _schema_text(field_schema)},
+        )
+
+    async def delete_payload_index(
+        self,
+        *,
+        collection_name: str,
+        field_name: str,
+    ) -> None:
+        from urllib.parse import quote
+
+        await self._request(
+            "DELETE",
+            f"/collections/{collection_name}/index/{quote(field_name, safe='')}",
+            params={"wait": "true"},
         )
 
     async def upsert(

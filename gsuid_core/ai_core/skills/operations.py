@@ -5,8 +5,10 @@ Skills 操作模块
 """
 
 import io
+import os
 import re
 import sys
+import json
 import shutil
 import tarfile
 import zipfile
@@ -16,17 +18,32 @@ from typing import List, Tuple, Optional, TypedDict, NotRequired
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, parse_qs, urlparse
 
-import httpx
-from pydantic_ai_skills import SkillsToolset
+import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.utils.path_safety import validate_install_source_url
+from gsuid_core.ai_core.skills.loader import (
+    Skill,
+    parse_skill_markdown,
+    load_skills_from_directories,
+)
 from gsuid_core.ai_core.skills.resource import (
     SKILLS_PATH,
+    CORE_SKILL_PLUGIN,
+    SKILLS_STATE_PATH,
     skills,
+    disabled_skills,
     plugin_skill_dirs,
     skill_source_plugin,
+)
+
+# 随框架复用 ai_skill() 挂载的面向用户/开发者的只读文档技能目录白名单
+_BUILTIN_CORE_SKILL_NAMES: tuple[str, ...] = (
+    "gscore-deploy",
+    "gscore-plugin-development",
+    "gscore-adapter-development",
+    "gscore-ai-core-api",
 )
 
 
@@ -38,13 +55,15 @@ def _rebuild_source_map() -> None:
     即被视为可编辑的 data skill（用户自定义覆盖插件默认）。
     """
     skill_source_plugin.clear()
-    data_root = str(SKILLS_PATH.resolve())
+    data_root = SKILLS_PATH.resolve()
     for name, skill in skills.items():
-        uri = skill.uri or ""
-        if uri.startswith(data_root):
+        if not skill.uri:
+            continue
+        skill_path = Path(skill.uri).resolve()
+        if skill_path.is_relative_to(data_root):
             continue
         for dir_path, plugin in plugin_skill_dirs:
-            if uri.startswith(str(dir_path)):
+            if skill_path.is_relative_to(dir_path.resolve()):
                 skill_source_plugin[name] = plugin
                 break
 
@@ -52,30 +71,120 @@ def _rebuild_source_map() -> None:
 def _rebuild_skills() -> None:
     """从「全部插件目录 + data 目录」重建 skills 字典（就地更新，保持引用稳定）。
 
-    目录顺序把 data 目录放在末位：pydantic-ai 末目录优先，故同名时用户放在
+    目录顺序把 data 目录放在末位：自研 loader 按顺序后写覆盖，故同名时用户放在
     data/ai_core/skills 的 skill 会覆盖插件默认。重建后刷新来源映射。
     """
-    directories: list = [dir_path for dir_path, _ in plugin_skill_dirs]
+    directories: list[Path] = [dir_path for dir_path, _ in plugin_skill_dirs]
     directories.append(SKILLS_PATH)
-    # 重新创建 SkillsToolset 以刷新 skills；就地 clear+update 维持与 skills_toolset._skills
-    # / webconsole 导入的同一 dict 引用（切勿用 skills_toolset.reload() 重绑引用）。
-    new_toolset = SkillsToolset(directories=directories)
+    # 就地 clear+update 维持与 webconsole 等调用方导入的同一 dict 引用。
+    loaded = load_skills_from_directories(directories)
     skills.clear()
-    skills.update(new_toolset._skills)
+    skills.update(loaded)
     _rebuild_source_map()
 
 
+class SkillToggleResult(TypedDict):
+    """set_skill_enabled 的返回结构。"""
+
+    status: int
+    msg: str
+    skill_name: NotRequired[str]
+    enabled: NotRequired[bool]
+    source: NotRequired[str]
+    plugin: NotRequired[Optional[str]]
+
+
 def is_plugin_skill(skill_name: str) -> bool:
-    """该 skill 是否由插件注册（来自插件 repo 目录，webconsole 内只读）。"""
+    """该 skill 是否为只读代码源（插件或框架内置，webconsole 内不可删改但可启停）。"""
     return skill_name in skill_source_plugin
 
 
 def get_skill_source(skill_name: str) -> Tuple[str, Optional[str]]:
-    """返回 (来源, 插件名)：插件来源为 ("plugin", 插件名)，否则 ("data", None)。"""
-    plugin = skill_source_plugin.get(skill_name)
-    if plugin is not None:
-        return "plugin", plugin
+    """返回 (来源, 来源名)：框架内置为 ("builtin", "GsCore")，插件为 ("plugin", 插件名)，本地为 ("data", None)。"""
+    if skill_name in skill_source_plugin:
+        owner = skill_source_plugin[skill_name]
+        if owner == CORE_SKILL_PLUGIN:
+            return "builtin", owner
+        return "plugin", owner
     return "data", None
+
+
+def readonly_skill_message(skill_name: str) -> str:
+    """只读技能拒绝删除/编辑时的统一说明文案。"""
+    source, plugin = get_skill_source(skill_name)
+    if source == "builtin":
+        return "该技能为框架内置技能，不可删除或改写，可在控制台关闭启用状态"
+    return f"该技能由插件 {plugin} 管理，请在其仓库内修改，可在控制台关闭启用状态"
+
+
+def is_skill_enabled(skill_name: str) -> bool:
+    """技能是否已加载且处于启用状态。"""
+    return skill_name in skills and skill_name not in disabled_skills
+
+
+def get_enabled_skills() -> dict[str, Skill]:
+    """返回当前已启用的技能子集（供系统提示索引与运行时技能工具使用）。"""
+    return {name: skill for name, skill in skills.items() if name not in disabled_skills}
+
+
+def save_disabled_skills(state_path: Path | None = None) -> None:
+    """原子持久化停用技能清单到状态文件。"""
+    target = state_path if state_path is not None else SKILLS_STATE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"disabled": sorted(disabled_skills)}, ensure_ascii=False, indent=2) + "\n"
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, target)
+
+
+def set_skill_enabled(
+    skill_name: str,
+    enabled: bool,
+    *,
+    state_path: Path | None = None,
+) -> SkillToggleResult:
+    """启用或停用指定技能（支持本地 data、插件与框架内置技能）并持久化。"""
+    if skill_name not in skills:
+        return {
+            "status": 1,
+            "msg": f"Skill '{skill_name}' not found",
+        }
+    if enabled:
+        disabled_skills.discard(skill_name)
+    else:
+        disabled_skills.add(skill_name)
+    try:
+        save_disabled_skills(state_path)
+    except OSError as exc:
+        return {
+            "status": 1,
+            "msg": f"保存技能开关状态失败: {exc}",
+        }
+    source, plugin = get_skill_source(skill_name)
+    return {
+        "status": 0,
+        "msg": f"技能 '{skill_name}' 已{'启用' if enabled else '停用'}",
+        "skill_name": skill_name,
+        "enabled": enabled,
+        "source": source,
+        "plugin": plugin,
+    }
+
+
+def register_builtin_core_skills(skills_root: Path | None = None) -> int:
+    """复用 ai_skill() 接口注册框架自带的面向用户/开发者的只读文档技能。"""
+    from gsuid_core.ai_core.register import ai_skill
+
+    base = skills_root if skills_root is not None else (Path(__file__).resolve().parents[3] / ".agents" / "skills")
+    if not base.is_dir():
+        return 0
+    registered = 0
+    for name in _BUILTIN_CORE_SKILL_NAMES:
+        target = base / name
+        if (target / "SKILL.md").is_file():
+            ai_skill(target, plugin=CORE_SKILL_PLUGIN)
+            registered += 1
+    return registered
 
 
 def register_plugin_skill_directory(path: Path, plugin: str) -> dict:
@@ -135,10 +244,9 @@ def delete_skill(skill_name: str) -> dict:
         }
 
     if is_plugin_skill(skill_name):
-        _, plugin = get_skill_source(skill_name)
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
 
     skill_path = SKILLS_PATH / skill_name
@@ -151,6 +259,9 @@ def delete_skill(skill_name: str) -> dict:
 
     try:
         shutil.rmtree(skill_path)
+        if skill_name in disabled_skills:
+            disabled_skills.discard(skill_name)
+            save_disabled_skills()
         # 重新加载 skills 字典
         _rebuild_skills()
         return {
@@ -204,17 +315,10 @@ def _derive_name_from_url(source_url: str) -> Optional[str]:
 
 
 def _frontmatter_name(md_file: Path) -> Optional[str]:
-    """读 SKILL.md frontmatter 的 name（pydantic_ai_skills 以它为技能名真值源）。"""
-    text = md_file.read_text(encoding="utf-8", errors="replace")
-    if not text.startswith("---"):
-        return None
-    end = text.find("\n---", 3)
-    if end == -1:
-        return None
-    match = re.search(r"^name:\s*[\"']?([^\s\"'#]+)", text[3:end], re.MULTILINE)
-    if match is None:
-        return None
-    return _safe_name(match.group(1))
+    """读 SKILL.md frontmatter 的 name 作为技能名真值源。"""
+    fields, _, _ = parse_skill_markdown(md_file.read_text(encoding="utf-8", errors="replace"))
+    raw = (fields["name"] if "name" in fields else "").strip()
+    return _safe_name(raw) if raw else None
 
 
 def _git_clone(source_url: str, dest: Path) -> Optional[str]:
@@ -237,7 +341,7 @@ def _http_get_bytes(source_url: str) -> tuple[bytes | None, str | None]:
         url_err = validate_install_source_url(current)
         if url_err:
             return None, url_err
-        resp = httpx.get(current, follow_redirects=False, timeout=_HTTP_TIMEOUT)
+        resp = httpx2.get(current, follow_redirects=False, timeout=_HTTP_TIMEOUT)
         if resp.is_redirect:
             if "location" not in resp.headers:
                 return None, "重定向缺少 Location"
@@ -378,7 +482,7 @@ def install_skill(
             err = _acquire_source(source_url, workdir)
         except (
             OSError,
-            httpx.HTTPError,
+            httpx2.HTTPError,
             tarfile.TarError,
             zipfile.BadZipFile,
             subprocess.TimeoutExpired,
@@ -459,10 +563,9 @@ def update_skill_markdown(skill_name: str, content: str) -> dict:
         }
 
     if is_plugin_skill(skill_name):
-        _, plugin = get_skill_source(skill_name)
         return {
             "status": 1,
-            "msg": f"该技能由插件 {plugin} 管理，请在其仓库内修改",
+            "msg": readonly_skill_message(skill_name),
         }
 
     skill_path = SKILLS_PATH / skill_name

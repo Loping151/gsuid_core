@@ -1,23 +1,27 @@
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
 
 from gsuid_core.sv import SV
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.plugin_registry import (
+    SSH_PREFIX,
+    normalize_mirror_config_pair,
+    validate_mirror_prefix_async,
+)
 from gsuid_core.utils.plugins_update._plugins import (
     is_reload,
     run_install,
-    check_retcode,
     update_plugins,
     update_all_plugins,
     resolve_plugin_name,
+    handle_install_result,
     set_proxy_all_plugins,
     update_from_git_async,
 )
 from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
-from gsuid_core.utils.plugins_update.reload_plugin import reload_plugin
+from gsuid_core.utils.plugins_update.reload_plugin import reload_plugin_async
 
 sv_core_config = SV("Core管理", pm=0)
 
@@ -32,7 +36,7 @@ async def send_core_reload_msg(bot: Bot, ev: Event):
     plugin_name = await resolve_plugin_name(plugin_name)
     logger.info(t("log.core.plugin_name_start", plugin_name=plugin_name))
     await bot.send(await bot.t("🔔 正在尝试重载插件{plugin_name}...", plugin_name=plugin_name))
-    retcode = reload_plugin(plugin_name)
+    retcode = await reload_plugin_async(plugin_name)
     await bot.send(retcode)
 
 
@@ -74,19 +78,23 @@ async def send_core_set_mirror(bot: Bot, ev: Event):
     }
 
     mirror_prefix = mirror_map.get(mirror_input.lower(), mirror_input)
+    norm_prefix, saved_mode = normalize_mirror_config_pair(mirror_prefix, "auto")
 
-    if mirror_prefix and not mirror_prefix.startswith(("http", "https", "ssh://")):
-        await bot.send(
-            await bot.t(
-                "你可能输入了一个错误的镜像地址...\n"
-                "支持的快捷名称: gitcode, cnb, ghproxy, ssh, github\n"
-                "或直接输入完整的镜像前缀URL"
+    if norm_prefix and norm_prefix != SSH_PREFIX:
+        ssrf_err = await validate_mirror_prefix_async(norm_prefix)
+        if ssrf_err is not None:
+            await bot.send(
+                await bot.t(
+                    "你可能输入了一个错误的镜像地址...\n"
+                    "支持的快捷名称: gitcode, cnb, ghproxy, ssh, github\n"
+                    "或直接输入完整的镜像前缀URL"
+                )
             )
-        )
-        return
+            return
 
-    core_plugins_config.set_config("GitMirror", mirror_prefix)
-    display = mirror_prefix if mirror_prefix else "GitHub (默认)"
+    core_plugins_config.set_config("GitMirror", norm_prefix)
+    core_plugins_config.set_config("GitMirrorMode", saved_mode)
+    display = norm_prefix if norm_prefix else "GitHub (默认)"
     await bot.send(
         await bot.t(
             "设置成功!\n当前镜像源为: {display}\n"
@@ -113,34 +121,35 @@ async def send_core_apply_mirror(bot: Bot, ev: Event):
         "空": "",
     }
 
-    mirror_prefix = mirror_map.get(mirror_input.lower(), mirror_input)
-
-    if mirror_prefix and not mirror_prefix.startswith(("http", "https", "ssh://")):
-        await bot.send(
-            await bot.t(
-                "你可能输入了一个错误的镜像地址...\n"
-                "支持的快捷名称: gitcode, cnb, ghproxy, ssh, github\n"
-                "或直接输入完整的镜像前缀URL"
-            )
-        )
+    if not mirror_input:
+        log_list = await set_proxy_all_plugins(None)
+        await bot.send(log_list)
         return
 
-    log_list = await set_proxy_all_plugins(mirror_prefix)
+    mirror_prefix = mirror_map.get(mirror_input.lower(), mirror_input)
+    norm_prefix, _ = normalize_mirror_config_pair(mirror_prefix, "auto")
+
+    if norm_prefix and norm_prefix != SSH_PREFIX:
+        ssrf_err = await validate_mirror_prefix_async(norm_prefix)
+        if ssrf_err is not None:
+            await bot.send(
+                await bot.t(
+                    "你可能输入了一个错误的镜像地址...\n"
+                    "支持的快捷名称: gitcode, cnb, ghproxy, ssh, github\n"
+                    "或直接输入完整的镜像前缀URL"
+                )
+            )
+            return
+
+    log_list = await set_proxy_all_plugins(norm_prefix)
     await bot.send(log_list)
 
 
 @sv_core_config.on_fullmatch(("更新依赖"), block=True)
 async def send_core_poetry_install(bot: Bot, ev: Event):
     logger.info(t("log.core.start_update_2"))
-    if not hasattr(asyncio, "to_thread"):
-        loop = asyncio.get_event_loop()
-        with ThreadPoolExecutor() as executor:
-            retcode = await loop.run_in_executor(executor, run_install)
-    else:
-        retcode = await asyncio.to_thread(run_install)
-
-    im = check_retcode(retcode)
-    await bot.send(im)
+    result = await asyncio.to_thread(run_install)
+    await bot.send(await asyncio.to_thread(handle_install_result, result))
 
 
 @sv_core_config.on_fullmatch(

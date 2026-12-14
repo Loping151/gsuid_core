@@ -19,6 +19,7 @@ ev.file_name       # str | None：文件名
 ev.reply           # str | None：引用正文（纯文本；引用合并转发时以 [合并转发] 开头）
 ev.reply_id        # str | None：被引用消息的平台 id
 ev.node            # list[Message] | None：当前或引用的合并转发内容（扁平段列表）
+ev.node_media_ids  # dict[int, str]：合并转发内已登记到 RM 的媒体句柄（子项索引 -> img_/vid_/aud_，与 ev.image_id_list 隔离）
 ev.regex_dict      # dict：正则命名分组 (?P<name>...)
 ev.regex_group     # tuple：正则位置分组
 ```
@@ -79,6 +80,12 @@ await bot.send(MessageSegment.file(Path("doc.pdf"), file_name="doc.pdf"))
 await bot.send(MessageSegment.record("base64://..."))
 await bot.send(MessageSegment.video("https://example.com/video.mp4"))
 ```
+
+> **群聊命令回复的自动 `@` 与引用**：框架配置提供「命令回复时@发送人」（`ReplyWithMention`）和
+> 「命令回复时引用原消息」（`ReplyWithQuote`）开关（默认关闭，仅对群聊命令回复生效）。
+> 插件无需为此硬编码 `at_sender=True`；若插件已显式传 `at_sender=True`、携带 `@触发者` 或
+> 携带 `reply` / `reply_id` 段，框架会自动去重且不覆盖原内容，也不修改传入的 `Message` 对象。
+> `markdown` / `buttons` / 原生 `node` 等非纯图文帧不自动装饰；合并转发拆成多帧时仅装饰首帧。
 
 ## 3.3 **强烈推荐：用 `bot.send_option` 发选项 / 按钮**
 

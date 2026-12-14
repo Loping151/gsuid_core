@@ -1,7 +1,7 @@
 # GsCore AI：一条消息的完整生命周期
 
 > 日期：**2026-08-26**（群聊开口：**引用 bot = `is_tome` 仍进环**，`quoted_tome` 只改注入；
-> CheapGate 不对 @/引用硬静，hostile/cold 未点名才早退；zone 口吻进环由人格判 `<SILENCE>`；
+> 群策略门（`allow_group_speak`）不对 @/引用硬静，hostile/cold 未点名才早退；zone 口吻进环由人格判 `<SILENCE>`；
 > 假完成认 **effectual write**（PIN 拒绝 ≠ 办成）；超轮数 / 框架泄漏剥成沉默；
 > 评测 HTTP 与生产共用 `run_interactive_turn`，`send_message_by_ai` 折回可见文本；
 > TEST 委派内联等 90s /
@@ -25,7 +25,7 @@
 > `render_chart_spec` series+图例+零轴**）
 > 主线：**适配器推来一条群聊消息 → 是否进 AI → 读哪些数据 → 激活哪些模块 → 怎么回复 → 什么被沉淀 → 首尾日志**
 > 源码是唯一事实源。改 `handler` / `handle_ai` / `gs_agent` / **`agent_run/*`** / `output_gate` /
-> `output_firewall` / `subagent` / `delegation_contracts` / 装配 / 记忆后请同步本文。
+> `control/*` / `subagent` / `delegation_contracts` / 装配 / 记忆后请同步本文。
 > 关联：
 > - 开发技能：`.agents/skills/gscore-development/references/02-startup-lifecycle.md`、`04-event-trigger-flow.md`、`06-ai-session-and-persona.md`、`07-tool-registry-and-agent.md`、`09-memory-system.md`
 > - 会话日志：`AI_SESSION_LOG_CHAIN_AND_WATERFALL_20260708.md`
@@ -45,12 +45,12 @@
 | **§1** | 一图总览：单条消息 12 个阶段（文字） |
 | **§S** | **时序图集（Mermaid）**：端到端 + 分阶段 + 记忆/表情 + Subagent/Kanban + 异步沉淀 |
 | **§2–§13** | **按时间顺序逐步走**（读 / 写 / 模块 / 日志） |
-| **§6.4 / §7.5** | TurnGraph / 开口门 / CheapGate / `quoted_tome`（引用进环、低好感不硬掐） |
+| **§6.4 / §7.5** | TurnGraph / 二段群门（`admit_pre_router` + `allow_group_speak`）/ `quoted_tome`（引用进环、低好感不硬掐） |
 | **§10.0–§10.8** | Agent 环：`agent_run` 阶段包地图 / 闸门 / 假完成 / 呈现层 / return OOC |
 | **§14** | 三套历史 / 三类落盘对照 |
 | **§15** | 进程启动与 `init_ai_core`（消息到来之前） |
 | **§16** | 后台链路 + **create_subagent 三路径 + 理想长信息流水线** |
-| **§17** | 成本 / 委派 / 出图 / 开口门 / CheapGate 备忘 |
+| **§17** | 成本 / 委派 / 出图 / 群聊二段门备忘 |
 
 **读图约定**：
 
@@ -97,29 +97,30 @@ GSUID_LOCAL_TEST_MODE=1 GSUID_LOCAL_TEST_TOKEN=... PYTHONUTF8=1 \
     │  有命令 → 插件路径结束（可不进主 Agent）
     │  无命令 ↓
     ▼
-③ AI 触发门控（persona / 提及 / 软触发）       [handler 尾部]
-    │  入队 handle_ai_chat → bot.queue
+③ AI 唤醒判定 + 收件箱 settle                [handler 尾部]
+    │  classify_wake → InboxScheduler.submit
+    │  落定合并后入队 run_turn(turn) → bot.queue
     ▼
-④ handle_ai_chat 早退闸门                     [handle_ai]
+④ handle_inbox_turn 早退闸门                   [handle_ai]
     │  enable / 等就绪 / Semaphore / TTL / 预算 / 空内容 / H01
     ▼
 ⑤ Session + TurnGraph                         [ai_router / interaction_scaffold]
     │  读/建 GsCoreAIAgent + system_prompt 固化
     │  build_turn_graph：call_to_self / quoted_tome / 开口门
-    │  GroupOpenGate.SILENCE 或 address_gated → 早退（结构性静音，不结算）
-    │  H02 AFTER_SESSION：RelationshipView（CheapGate 要 zone）
+    │  admit_pre_router(tg) 为 False 或非句首呼名且 @ 他人 → 早退（结构性静音，不结算）
+    │  H02 AFTER_SESSION：RelationshipView（群策略门要 zone）
     ▼
-⑥ 意图分类 + CheapGate 初判                   [mode_classifier]
+⑥ 前置路由 + 群策略门                          [TurnRouter / allow_group_speak]
     │  hostile/cold **未点名** → SILENCE（结算 reached_model=False）
     │  @ / 引用 bot 不因低好感硬静；点名一律 FULL
     ▼
-⑦ 软触发沉默门（**仅** soft_triggered）        [reactive_gate]
-    │  硬 @ / 引用 bot 不走此门
+⑦ 前置路由开口门（群聊收件箱轮 + 软唤醒）    [TurnRouter / H03]
+    │  source=="llm" 时消费 soft_speak: bool；离线退化保底 hard 放行
     ▼
 ⑧ 装配 user 侧上下文                          [payload / memory / history / assembly]
-    │  quoted_tome → QUOTE_TOME_MARKER（不要写成「直接找你」）
+    │  引用边渲为 ↩#n 出处事实行（不写「直接找你」）
     │  zone 口吻进口吻锚；未点名 suffix 清空产品块
-    │  群历史仅 FULL 且点名/跟进/任务；CheapGate 终判（活跃任务可抬回 FULL）
+    │  群聊增量由线程视图切片承载；策略门统一在 CLASSIFY 后一次裁决
     ▼
 ⑨ Agent.run：工具五层 + LLM 迭代               [gs_agent + agent_run]
     │  prepare → tools → loop → settle（§10.0）
@@ -129,7 +130,7 @@ GSUID_LOCAL_TEST_MODE=1 GSUID_LOCAL_TEST_TOKEN=... PYTHONUTF8=1 \
     ▼
 ⑩ 回合收尾：history lean / 闸门收尾重写 / 关系温度结算 / mood
     ▼
-⑪ 发送路径旁路：Bot 出站 + 助手侧记忆 observe  [bot.send]
+⑪ 发送路径：Bot 出站 + 助手侧 A 轨历史  [bot.send]
     ▼
 ⑫ 异步沉淀：session_log 刷盘 / 记忆 flush / 统计 / 认知节点回流
 ```
@@ -142,25 +143,19 @@ SSE 仅闸后 `text`/`attachment` 与单一终态；无 tool/thinking。取消�
 
 ### 1.1 内核 vs 套件（2026-08-15 起）
 
-上面 12 阶段是**内核编排**。产品能力（记忆 / 关系温度 / 情绪 / 意图分类 / 软门 /
-脚手架注入 / 工具装配 / FileOS 折叠 / 质量纠正）**不再写在阶段函数体里**，而是 **19** 个
-可替换**套件**（`kits/base.py::KIT_SLOTS`），挂在同一张 **31 点位 hook 总线**上：
+上面 12 阶段是**内核编排**。产品能力（记忆 / 关系温度 / 情绪 / 意图分类 / 脚手架注入等）
+**不再写在阶段函数体里**，而是 **15** 个可替换**套件**（`kits/base.py::KIT_SLOTS`），挂在同一张 **11 点位 hook 总线**上：
 
 ```text
 handler   ①  ──→ H00 ON_INBOUND                    记忆观察 / 表情观察 / 图片记忆
 handle_ai ④  ──→ H01 BEFORE_AI_CHAT                会话静默窗（abort）
           ⑤  ──→ H02 AFTER_SESSION                 关系温度 View / 主动会话 observe
-          ⑥  ──→ H03 CLASSIFY                      意图（**由槽位占用者写入**）
-          ⑦  ──→ H04 REACTIVE_GATE                 软触发沉默门（仅 soft；引用 bot 不走）
+          ⑥  ──→ H03 CLASSIFY                      意图与软唤醒相关性（**由槽位占用者写入**）
           ⑧  ──→ H05 RETRIEVE_CONTEXT              贵检索窗（唯一 15s 长超时）
               ──→ H06 COMPOSE_CONTEXT              各套件填命名块
               ──→ H07 AFTER_CONTEXT                第三方追加 hint
-          ⑩  ──→ H08 AFTER_RUN                     mood / 统计上报
-              ──→ H09 ON_AI_ERROR
-agent_run    ──→ H10–H13   prepare（预算后 / ToolContext / user 外壳）
-             ──→ H14/H15/H15b  工具装配 / 钉工具 / 建 Agent 后
-             ──→ H16–H22   iter（模型请求前 / ToolReturn / ToolCall / 出站前后）
-             ──→ H23–H28   settle / 纠正 / usage limit / 取消 / 失败 / cleanup
+          ⑩  ──→ H08 AFTER_RUN                     mood / 统计上报 / 决策蒸馏
+agent_run    ──→ H14/H15 ASSEMBLE_TOOLS / AFTER_ASSEMBLE_TOOLS  第三方增删工具（空表零开销）
 建 session   ──→ H29 ON_STABLE_CONTEXT              **唯一**允许写 system 的点位
 ```
 
@@ -174,7 +169,7 @@ agent_run    ──→ H10–H13   prepare（预算后 / ToolContext / user 外�
 
 **留在内核、不许做成可关套件的**：`system_prompt` 稳定、预算闸与记账、exclusive 剥离、
 `pre_send_gate` 唯一入口、保头裁中段、`_relean`、`_run_lock` / 抢答、AI 总开关、
-`content_guard` 输入侧防护、**TurnGraph 构建**、**CheapGate 判定调用点**、
+`content_guard` 输入侧防护、**TurnGraph 构建**、**群策略门（`allow_group_speak`）判定调用点**、
 C-3 寻址门的零工具硬约束。脚手架套件只负责把结构结论**渲染成 user 侧 hint**。
 
 ---
@@ -195,25 +190,25 @@ C-3 寻址门的零工具硬约束。脚手架套件只负责把结构结论**�
 | MemeObs | `meme.observer` | 表情入库观察（后台） |
 | MemObs | `memory.observe` / `observer` | 对话记忆入缓冲（后台） |
 | BotQueue | `bot._Bot.queue` / `_process` | **串行**消费命令与 AI 协程 |
-| HandleAI | `handle_ai.handle_ai_chat` | 早退闸、意图、软门、装配、调 Agent |
+| HandleAI | `handle_ai.handle_inbox_turn` / `run_interactive_turn` | 早退闸、意图、软路由、装配、调 Agent |
 | Budget | `budget.budget_manager` | Session Token 额度 |
 | AIRouter | `ai_router.get_ai_session` | 读/建 `GsCoreAIAgent` + 稳定 system_prompt |
-| Classifier | `mode_classifier` / `classifier_service` | 闲聊/工具/问答 |
-| SoftGate | `heartbeat.decision.run_reactive_gate` | 软触发沉默门（**仅** `soft_triggered`） |
+| Classifier | `classifier/turn_router.py`（`TurnRouter`） | 归属枚举 `a` / 意图 / 记忆模态 |
+| TurnRouter | `classifier.turn_router`（H03 产出） | 读线程视图与 `〔依据〕` 判意图/记忆模态/群聊开口 `soft_speak: bool` |
 | TurnGraph | `interaction_scaffold.build_turn_graph` | 本轮结构：`call_to_self` / `quoted_tome` / 开口门 |
-| CheapGate | `interaction_scaffold.decide_cheap_gate` | silence / full；quiet_zone 未点名才硬静 |
-| RelView | `relationship.RelationshipView` | zone + line + voice；H02 写入，CheapGate / 装配共用 |
+| 群策略门 | `interaction_scaffold.allow_group_speak` | bool；lurk / quiet_zone 未点名才硬静 |
+| RelView | `relationship.RelationshipView` | zone + line + voice；H02 写入，群策略门 / 装配共用 |
 | DualRoute | `memory.retrieval.dual_route` | 双路记忆检索（读） |
 | CtxAsm | `context_assembly` | user 侧动态上下文顺序 |
 | GsAgent | `gs_agent.GsCoreAIAgent` + `agent_run/*` | 单次 run 编排；工具五层 + LLM 迭代 + 出站闸 |
-| Toolset | `register` / `dynamic_toolset` / `rag.tools` | 保底/状态/向量/find_tools |
+| Toolset | `register` / `rag.tools` / `buildin_tools.call_tool` | 永冻核心/find_tools 种子/call_tool 执行 |
 | LLM | pydantic-ai `Agent.iter` | 模型请求与 tool 循环 |
 | OutGate | `output_gate.pre_send_gate` | **统一发送前闸门**（尖括号 → OOC → 心想；本轮工具名集合防泄漏） |
 | SubAgent | `buildin_tools.subagent.create_subagent` | 通用子代理 / 能力代理入口 |
 | CapRunner | `capability_agents.runner` | 无人格能力节点执行 |
 | Kanban | `planning.kanban` / `kanban_executor` | 任务树、kick、转译推群 |
 | SendPath | `utils.send_chat_result` | 呈现层：report / meme / 出图 / 拆条 / sanitize |
-| BotSend | `bot._Bot.send` | WS 出站 + 助手历史 + 主动会话 observe |
+| BotSend | `bot._Bot.send` | WS 出站 + 助手历史（不再逐条记忆 observe） |
 | SessLog | `session_logger.AISessionLogger` | C 轨事件流（可落盘） |
 | Ingest | `memory.ingestion.worker` | Episode/边/偏好异步 flush |
 | Stats | `statistics_manager` | 触发/意图/token（内存→日汇总） |
@@ -253,8 +248,8 @@ sequenceDiagram
         Handler->>BotQueue: put 插件 trigger.func
         BotQueue-->>User: 插件回复路径（可不进 AI）
     else 无命令且 AI 门控通过
-        Handler->>BotQueue: put handle_ai_chat(soft?)
-        BotQueue->>HandleAI: 串行执行
+        Handler->>BotQueue: classify_wake → InboxScheduler.submit<br/>settle 后 put run_turn(turn)
+        BotQueue->>HandleAI: 串行执行 handle_inbox_turn
 
         Note over HandleAI: ④ 预算/Semaphore/TTL/空内容
 
@@ -266,29 +261,29 @@ sequenceDiagram
 
         HandleAI->>Classifier: predict_async(prior, prev_tools)
         Classifier-->>HandleAI: intent
-        Note over HandleAI: CheapGate 初判：quiet_zone 未点名才硬静<br/>@/引用 bot 进环
+        Note over HandleAI: 群策略门：quiet_zone / lurk 未点名才硬静<br/>@/引用 bot 进环
 
-        opt soft_triggered
-            HandleAI->>SoftGate: run_reactive_gate
-            alt 沉默
-                SoftGate-->>HandleAI: False
+        opt 群聊收件箱轮（source=="llm"）或 soft wake 项
+            HandleAI->>TurnRouter: route_turn(render_router_view)
+            alt 沉默（复读 / 三方提及 / 软触发无关）
+                TurnRouter-->>HandleAI: soft_speak=False
                 HandleAI-->>BotQueue: return（不装记忆/不跑 Agent）
             else 放行
-                SoftGate-->>HandleAI: True
+                TurnRouter-->>HandleAI: soft_speak=True
                 Note over HandleAI: 重置 enqueue_ts
             end
         end
 
-        Note over HandleAI: payload：quoted_tome→QUOTE_TOME_MARKER<br/>否则 is_tome→DIRECT_MARKER
-        HandleAI->>DualRoute: dual_route_retrieve（非寒暄）
+        Note over HandleAI: 正文=线程视图增量（↩#n 出处行）<br/>+ prepare_media_payload 媒体段RKER
+        HandleAI->>DualRoute: dual_route_retrieve（非纯寒暄，H05 仅查事实边）
         DualRoute-->>HandleAI: memory_context_text
         HandleAI->>CtxAsm: assemble_dynamic_context
         CtxAsm-->>HandleAI: full_context + has_actionable
-        Note over HandleAI: CheapGate 终判（活跃任务可抬回 FULL）
+        Note over HandleAI: 通过二段门后进入上下文装配
 
-        HandleAI->>GsAgent: run(..., turn_graph, cheap_gate)
+        HandleAI->>GsAgent: run(..., turn_graph)
 
-        Note over GsAgent: ⑨ 工具 L1–L5 + exclusive 剥离<br/>find_tools 常挂；roster 在 system<br/>可 supersede 取消
+        Note over GsAgent: ⑨ 工具 L1–L5 + exclusive 剥离<br/>find_tools/call_tool 常挂；roster 在 system<br/>可 supersede 取消
 
         loop LLM 迭代
             Note over GsAgent: 节点间隙检查 cancel
@@ -360,10 +355,10 @@ sequenceDiagram
 
 **记忆双写口径**：
 
-| 模式配置 | 用户句写入点 | 助手句写入点 |
+| 模式配置 | 用户句写入点 | 助手句记录点 |
 |----------|--------------|--------------|
-| 含「被动感知」 | `handler` 入站 | 通常仍靠「主动会话」+ `bot.send` 观察助手 |
-| 仅「主动会话」（无被动） | `handle_ai_chat` 早段 observe（能进 AI 才写） | `bot.send` 时 `speaker_id=__assistant_{bot_id}__` |
+| 含「被动感知」 | `handler` 入站 | 写入 A 轨历史；会话空闲 GC 时 `distill_idle_session` 写入自述摘要 |
+| 仅「主动会话」（无被动） | `handle_inbox_turn` 早段 observe（能进 AI 才写） | 同上（不再在 `bot.send` 逐条 observe） |
 | 两者都开 | 入站只写一次（handle_ai **跳过**用户 observe 防双写） | 同上 |
 
 ---
@@ -393,13 +388,10 @@ sequenceDiagram
         alt 无 persona
             Handler-->>Handler: return 静默
         else 提及应答模式
-            alt is_tome / 关键词
-                Handler->>Follow: note_hard_trigger(session, user)
-                Handler->>Stats: record_trigger(mention|keyword)
-                Handler->>BotQueue: put handle_ai_chat(soft=False)
-            else 群聊未@别人 且 in_followup_window
-                Handler->>Stats: record_trigger(followup)
-                Handler->>BotQueue: put handle_ai_chat(soft=True)
+            alt classify_wake 命中
+                Handler->>Follow: note_hard_trigger(session, user)  # hard kind
+                Handler->>Stats: record_trigger(kind)
+                Handler->>BotQueue: InboxScheduler.submit → settle → put run_turn(turn)
             else
                 Handler-->>Handler: return 静默（不唤醒）
             end
@@ -412,7 +404,7 @@ sequenceDiagram
 
 ---
 
-### S.4 阶段 ④–⑦：早退闸 → Session → TurnGraph → 意图 → CheapGate → 软门
+### S.4 阶段 ④–⑦：早退闸 → Session → TurnGraph → TurnRouter → 群策略门
 
 ```mermaid
 sequenceDiagram
@@ -427,7 +419,7 @@ sequenceDiagram
     participant TG as TurnGraph
     participant Rel as RelView
     participant Classifier
-    participant Cheap as CheapGate
+    participant Gate as allow_group_speak
     participant SoftGate
 
     HandleAI->>HandleAI: enable + wait_ai_core_ready
@@ -471,12 +463,12 @@ sequenceDiagram
     Rel-->>HandleAI: RelationshipView（zone / voice / is_master）
 
     HandleAI->>GsAgent: 扫 history 近 6 条助手是否 ToolCall
-    HandleAI->>HistoryA: get_history → collect_prior_user_turns
+    HandleAI->>HistoryA: get_history → render_delta / render_router_view
     HandleAI->>Classifier: predict_async(query, prior, prev_tools)
     Classifier-->>HandleAI: intent + reason
     HandleAI->>HandleAI: record_intent / record_activity
 
-    HandleAI->>Cheap: decide_cheap_gate(tg, intent, rel)
+    HandleAI->>Gate: allow_group_speak(tg, has_active_task, rel)
     alt SILENCE（quiet_zone 未点名 / lurk / 重复正文）
         HandleAI->>HandleAI: settle_turn(reached_model=False)
         HandleAI-->>HandleAI: return SILENCE
@@ -484,14 +476,13 @@ sequenceDiagram
         Note over Cheap: @/引用 bot 即使 hostile 也进环
     end
 
-    opt soft_triggered
-        HandleAI->>SoftGate: run_reactive_gate(history≈15, persona)
-        Note over SoftGate: 规则预筛（零 LLM）→ 模糊再轻量模型<br/>引用 bot / 硬 @ 不走此门
+    opt 群聊收件箱轮（source=="llm"）或 soft wake 项
+        HandleAI->>TurnRouter: route_turn(render_router_view)
+        Note over TurnRouter: 读同一份线程视图与〔依据〕判开口；<br/>structural_fallback 保底放行 hard 项
         alt 沉默
-            SoftGate-->>HandleAI: False → return
+            TurnRouter-->>HandleAI: soft_speak=False → return
         else 放行
-            SoftGate-->>HandleAI: True
-            HandleAI->>HandleAI: enqueue_ts = now
+            TurnRouter-->>HandleAI: soft_speak=True
         end
     end
 ```
@@ -505,7 +496,7 @@ sequenceDiagram
     autonumber
     participant HandleAI
     participant Favor as UserFavorability
-    participant Payload as prepare_content_payload
+    participant Payload as prepare_media_payload
     participant DualRoute
     participant Pref as preferences (SQL)
     participant Qdrant as Qdrant memory_*
@@ -518,28 +509,24 @@ sequenceDiagram
     participant GsAgent
 
     HandleAI->>Favor: RelationshipView 已在 H02（不在 payload 再查好感）
-    HandleAI->>Payload: prepare_content_payload(event, quoted_tome=tg.quoted_tome)
-    Note over Payload: 说话人 / DIRECT 或 QUOTE_TOME 标记 / 图 / --- 消息 --- / 引用块 / 时间
+    HandleAI->>Payload: prepare_media_payload(event)
+    Note over Payload: 图 / 音频 / 文件段 → payload；正文来自线程视图 render_delta
 
     alt enable_memory 且 enable_retrieval
-        alt 寒暄门控命中（短+闲聊+无实体…）
+        alt 纯寒暄白名单短路 is_pure_chitchat_query()
             HandleAI->>HandleAI: 跳过检索
         else
-            HandleAI->>DualRoute: dual_route_retrieve(...)
-            DualRoute->>Pref: 偏好（纠错+general；工具轮可加域）
-            par System-1 / System-2
-                DualRoute->>Qdrant: 向量/混合召回
-                DualRoute->>SQL: Episode / Entity / Edge
-            end
-            DualRoute-->>HandleAI: MemoryContext → to_prompt_text
+            HandleAI->>DualRoute: dual_route_retrieve(..., include_episodes=False, include_entities=False, inject_preferences=False)
+            DualRoute->>Qdrant: 仅查结构化事实边（富化索引）
+            DualRoute-->>HandleAI: format_retrieved_memory（≤5 条高置信线索，深查走 search_cognition）
         end
     end
 
     alt cheap=FULL 且 (call_to_self / 省略跟进 / 任务管理)
         HandleAI->>HistoryA: get_history 去掉本轮（仅群聊）
-        HandleAI->>HistoryA: 当前用户优先 + format_history_for_agent
+        HandleAI->>HistoryA: 线程视图 render_window/read_seq 之后增量
     else 未点名
-        Note over HistoryA: 不灌【历史对话】块（省 token）
+        Note over HistoryA: 不灌历史增量块（省 token）
     end
 
     HandleAI->>CtxAsm: assemble_dynamic_context（**全部进 user 侧**，不改 system）
@@ -547,18 +534,18 @@ sequenceDiagram
     CtxAsm->>Rel: 关系行（per-user，禁进共享 system）
     CtxAsm->>Rel: voice_anchor += zone 口吻（未打分不注入）
     CtxAsm->>PlanCtx: 长任务文案 → has_actionable
-    Note over CtxAsm: 顺序：情绪→关系→口吻→身份锚→历史<br/>→记忆(高置信)→任务→闲聊风格<br/>→事务优先级(工具/问答)→report标题<br/>→最后软触发NOTE<br/>未点名：suffix 清空产品块<br/>QUOTE_TOME_HINT 走 prepare hints，不受 suffix 清
+    Note over CtxAsm: 顺序：情绪→关系→口吻→身份锚→历史<br/>→记忆(高置信)→任务→闲聊风格<br/>→事务优先级(工具/问答)→report标题<br/>→inbox_pending→evidence→plugin_hints<br/>未点名：suffix 清空产品块
     CtxAsm-->>HandleAI: full_context, has_actionable
-    Note over HandleAI: CheapGate 终判（has_actionable 可抬回 FULL）
+    Note over HandleAI: 装配完成，直接进入主循环
 
-    HandleAI->>GsAgent: run(..., rag_context, intent, turn_graph, cheap_gate)
+    HandleAI->>GsAgent: run(..., rag_context, intent, turn_graph)
 ```
 
 > **2026-08-17 Everything is Memory**：统一写契约 `remember(MemoryWrite)`；
 > web 搜索/抓取 ≥40 字同步落 FileOS（当轮可回想）；`search_cognition` 补 History A /
 > record / 图片 / 表情，产物走 SQL+向量。⑧ 每轮自动注入仍只打记忆+偏好。
 > 公共概念的**路径卡 + 选定全文**只出现在工具 `search_cognition` 的回执里，不灌闲聊。
-> 门面 `cognition.facade.search_cognition` 签名不变；展开在 `cognition.hub.expand_hub`
+> 门面 `cognition.facade.search_cognition` 支持可选 `entity_kind` 按实体大类跨期检索（不混入非记忆与无关偏好）；展开在 `cognition.hub.expand_hub`
 > （失败 fail-open，独立 i18n `cognition_expand_fail`，不挡联邦命中列表）。
 > 只问正式名不附全文（枢纽名本身不是点名）；同 slot 两篇也不附。
 > 选定全文只 inline `kb_plugin:` / `kb_kbdoc:`；`to_` 留在路径卡，走 `read_handle` ACL。
@@ -589,7 +576,7 @@ sequenceDiagram
     Note over GsAgent: 交互脚手架 C-1 省略跟进 / C-2 漂移 / C-3 @别人→零工具
 
     GsAgent->>Toolset: 装配
-    Note over Toolset: L1 内核 find_tools/create_subagent/capability_map+履约/认知/建提醒<br/>L2 状态/跟进/补搜进尾槽，不进 frozen core<br/>L3 驻留族 append 进 core<br/>L4/L5 向量进尾槽；roster 在 system（工具族速览只进 find_tools/self_info）<br/>find_tools 常挂；check_delegation 不常挂<br/>主人格禁直调专域 exclusive（靠委派）
+    Note over Toolset: L1 内核 find_tools/create_subagent/capability_map+履约/认知/建提醒<br/>L2 状态/跟进/补搜进尾槽，不进 frozen core<br/>L3 会话快照首轮冻结后跨轮复用，不再 append<br/>L4/L5 向量只产当轮 user 侧种子；roster 在 system（工具族速览只进 find_tools/self_info）<br/>find_tools/call_tool 常挂；check_delegation 不常挂<br/>主人格禁直调专域 exclusive（靠委派）
 
     GsAgent->>SessLog: log_tools_list
 
@@ -667,7 +654,7 @@ sequenceDiagram
         Plan-->>SubTool: 总结文本
         SubTool-->>GsAgent: 回执（主人格再组织台词）
     else 有 profile 且 (transient 或 默认 ad-hoc 名单)
-        Note over SubTool: research / internal_reporter /<br/>memory_curator / scheduler_assistant 默认 ad-hoc
+        Note over SubTool: research / memory_curator /<br/>scheduler_assistant 默认 ad-hoc
         SubTool->>Cap: run_capability_agent(adhoc workspace)
         Cap->>Cap: return_mode=return；跳过 roleplay scrub
         Cap-->>SubTool: 文本 / artifact 句柄（可含 res_）
@@ -698,8 +685,8 @@ sequenceDiagram
 ```
 
 **委派闭环（主人格池）**：交互 `create_by` 剥离能力代理 exclusive 工具 → 模型只能
-`create_subagent(agent_profile=真实 node_id)`；`find_tools` / `RetrievableToolset`
-同步 `blocked_tool_names` 禁止回灌。roster 固化在 **system**；工具族速览只进 `find_tools` / `get_self_persona_info`。
+`create_subagent(agent_profile=真实 node_id)`；`call_tool` 准入统一拦
+`blocked_tool_names` / exclusive / hide_from_main，禁止回灌。roster 固化在 **system**；工具族速览只进 `find_tools` / `get_self_persona_info`。
 `check_delegation` 不进群聊瘦保底，追问进度时经 `find_tools` 召回。
 `_build_event` 必须回填 `WS_BOT_ID`；`_get_bot` / `_resolve_active_bot` **禁止任意适配器兜底**。
 同 `(group_id, res_id)` 由 `DeliveryLedger` 原子占位，拦跨 session 二发。
@@ -733,9 +720,6 @@ sequenceDiagram
 
     SendPath->>BotSend: bot.send(...)
     BotSend->>HistoryA: add_message(role=assistant)（有内容时）
-    opt memory_mode 含「主动会话」
-        BotSend--)MemObs: observe(__assistant_bot__, 发出文本)
-    end
     BotSend->>Adapter: MessageSend WS
 
     HandleAI->>HandleAI: 判定有效可见回复
@@ -808,14 +792,14 @@ flowchart TD
     F --> OG{开口门 / 寻址门}
     OG -->|@别人 / 多人互聊| Z
     OG --> REL[H02 关系 View]
-    REL --> F2[意图 + CheapGate]
+    REL --> F2[TurnRouter + 群策略门]
     F2 -->|quiet_zone 未点名| Z
     F2 --> G{软触发?}
     G -->|是| H{沉默门}
     H -->|沉默| Z
     H -->|放行| I[payload + 检索 + 装配]
     G -->|否| I
-    I --> CG2{CheapGate 终判}
+    I --> CG2{允许发言?}
     CG2 -->|silence| Z
     CG2 --> J[Agent.run]
     J --> K{工具/文本}
@@ -826,7 +810,7 @@ flowchart TD
     G0 -->|ALLOW/FALLBACK| M[send_chat_result 呈现]
     G0 -->|REWRITE| J
     G0 -->|FUSE| O
-    M --> N[bot.send + 助手 observe]
+    M --> N[bot.send]
     J --> O[lean history + 闸门收尾 + favor/mood]
     N --> Q[异步 flush]
     O --> Q
@@ -896,7 +880,7 @@ command_triggers 非空
   → 按 priority 入队 trigger.func(Bot, event)
   → logger.info cmd_triggered
   → block 触发器可打断后续
-  → 本条通常**不再**进 handle_ai_chat
+  → 本条通常**不再**进 AI 轮（handle_inbox_turn）
 ```
 
 （`on_message` 类触发器另轨：每条消息可挂后台，不挡 AI 判定。）
@@ -923,25 +907,29 @@ command_triggers 非空
 **提及应答**（生产默认）：
 
 ```text
-should_respond = event.is_tome          # @机器人、私聊、**引用 bot 消息**
-             or 关键词命中 keywords
-             or 软触发：
-                  硬触发刚登记过 followup 窗口
-                  and 群聊 and 未 at 别人
-                  and in_followup_window(session_id, user_id)
-             or framework_aliases 命中（记 followup）
+kind = classify_wake(event, persona_name, wake_names, in_followup)
+  private  → 私聊一律 hard
+  mention  → @机器人 hard
+  name     → 正文呼人格名/关键词/别名 hard
+  quote_self → 引用 Bot 已发消息（soft）
+  followup → 续聊窗口内普通发言（soft）
+  receipt  → 命令回执（command_aside 提交）
+→ InboxScheduler.submit(PendingEntry)；同会话单飞，soft 项进 settle 合并窗口
 ```
 
 `is_tome` 在 `msg_process` 里由 **@ `bot_self_id`** 或私聊置位。引用 bot 的消息
 适配器应同样置 `is_tome=True`，并带 `reply` / `reply_id`（core 记引用块，不自己猜
-「引用的是不是 bot」）。进 AI 后 **仍是硬触发**（`soft_triggered=False`），**不走**
-⑦ 软门；`quoted_tome` 只改 payload 标记，由环内人格判断回不回（§6.4）。
+「引用的是不是 bot」）。进收件箱后 @/呼名为 hard 唤醒；`quote_self` 是 soft 唤醒，
+由 TurnRouter 读线程视图判相关性（§7）。
 
-| 触发类型 | `trigger_type` 统计 | 后续 |
+| 唤醒类型 | `trigger_type` 统计 | 后续 |
 |----------|---------------------|------|
-| @/私聊/引用 bot | `mention` | 硬触发，`note_hard_trigger` 开窗口 |
-| 关键词 | `keyword` | 同上 |
-| 续聊窗口内普通发言 | `followup` | `soft_triggered=True`，稍后沉默门 |
+| 私聊 | `private` | hard，`note_hard_trigger` 开窗口 |
+| @机器人 | `mention` | 同上 |
+| 正文呼名/关键词 | `name` | 同上 |
+| 引用 Bot 已发消息 | `quote_self` | soft，TurnRouter 判相关性 |
+| 续聊窗口内普通发言 | `followup` | soft，同上 |
+| 命令回执 | `receipt` | command_aside 提交（失败回执 2s 落定、解锁记忆/工具与只读源码；若用户已重跑成功则取消） |
 
 **AI Core 未就绪**：
 
@@ -954,13 +942,10 @@ logger.info  ai_initializing
 **入队**：
 
 ```python
-ws.queue.put_nowait(
-    TaskContext(
-        coro=handle_ai_chat(Bot(ws, event), event, enqueue_ts=now, soft_triggered=...),
-        name="handle_ai_chat",
-        priority=event.user_pm,
-    )
+get_inbox_scheduler().submit(
+    PendingEntry(item=WakeItem(...), event=event, kind=kind, …)
 )
+# 落定后由调度器入队：ws.queue.put_nowait(TaskContext(coro=run_turn(turn)))
 ```
 
 `bot._process` **串行**消费队列（同 bot 上命令与 AI 互不并发抢同一 send 路径）。
@@ -969,16 +954,16 @@ ws.queue.put_nowait(
 
 | 时机 | 日志 |
 |------|------|
-| 统计 | `statistics_manager.record_trigger(mention|keyword|followup)`（内存，非 console 必打） |
+| 统计 | `statistics_manager.record_trigger(kind)`（wake kind；内存，非 console 必打） |
 | 入队成功 | 通常无单独 info（看后续 handle_ai） |
 
 ---
 
-## 5. 阶段 ④：`handle_ai_chat` 早退闸门
+## 5. 阶段 ④：`handle_inbox_turn` 早退闸门
 
-> 时序图：**§S.4**（闸门 + Session + TurnGraph + 意图 + CheapGate + 软门）
+> 时序图：**§S.4**（闸门 + Session + TurnGraph + TurnRouter + 群策略门）
 
-文件：`gsuid_core/ai_core/handle_ai.py`。生产 `handle_ai_chat` 与评测
+文件：`gsuid_core/ai_core/handle_ai.py`。生产 `handle_inbox_turn`（收件箱轮）与评测
 `/api/chat_with_history` **共用** `run_interactive_turn`（评测 `as_judge` 除外：
 跳过人设/脚手架/工具，只跑 1 轮判 PASS/FAIL）。
 
@@ -988,10 +973,10 @@ ws.queue.put_nowait(
 预算 → H01 → 长度防护 → Session
   → TurnGraph / 开口门（结构性静音在 rel 之前，不结算）
   → H02 AFTER_SESSION（RelationshipView）
-  → H03 CLASSIFY → CheapGate 初判
-  → H04 软门（仅 soft_triggered）
-  → payload(quoted_tome) → H05 检索 → H06/H07 合成
-  → CheapGate 终判 → session.run(turn_graph, cheap_gate)
+  → H03 CLASSIFY（TurnRouter 产出 intent / memory_intent / soft_speak）
+  → 二段门（TurnRouter 归属判定 + allow_group_speak 策略门；显式 @Bot 直通）
+  → 线程视图 + media payload → H05 检索 → H06/H07 合成
+  → session.run(turn_graph)
   → 出站 → 结算 + H08
 ```
 
@@ -1077,7 +1062,7 @@ registry.get_ai_session(session_id)
 
 ### 6.4 TurnGraph 与开口门（Session 后立刻）
 
-> 源码：`interaction_scaffold.build_turn_graph` / `decide_group_open_gate`。
+> 源码：`interaction_scaffold.build_turn_graph` / `admit_pre_router`。
 > 内核在 H02 **之前**构建；套件只读、不许另造一套结构。
 
 `TurnGraph` 是本轮话语结构的一等公民。门、脚手架 hints、工具装配、suffix 过滤只读它。
@@ -1088,27 +1073,24 @@ registry.get_ai_session(session_id)
 | `call_to_self` | 呼叫自己：`is_tome` **或** 正文呼名 / `@名` / 句首角色名（可紧贴 CJK；ASCII 名大小写不敏感；名+子/酱 不算） |
 | `quoted_tome` | `is_tome` 且有 `reply`/`reply_id` 且正文没有呼名/吩咐。引用 bot 仍算点名，**只改注入** |
 | `address_gated` | @别人 / ambient 催被@者 / 乙继承甲的省略槽 |
-| `ellipsis_followup` / `task_management` / `soft_continue` | 省略跟进 / 任务管理形 / 同人短续聊 |
-| `open_gate` | `GroupOpenGate.SPEAK \| SILENCE` |
+| `ellipsis_followup` / `task_management` | 省略跟进 / 任务管理形 |
 
 **`quoted_tome` 纪律（2026-08-26）**：
 
 ```text
-引用 bot 消息 → 适配器 is_tome=True → 硬触发入队（不是 soft）
-  → call_to_self = True（开口门不会因「没点名」掐掉）
-  → quoted_tome = True（正文没有「角色名+你/帮…」这类呼名时）
-  → payload 写 QUOTE_TOME_MARKER，不要写 DIRECT_MARKER「直接找你说的」
-  → prepare 追加 QUOTE_TOME_HINT：追问/吩咐才回；跟别人说话或故意惹你 → <SILENCE>
-  → CheapGate 不因引用硬静；环内人格自己判断
+引用 bot 消息 → EventLink 记录引用边（reply_to_author=self）→ quote_self soft 唤醒
+  → TurnRouter 读 ↩#n 出处行判「引用≠找你」，判有关才进主模型
+  → 主模型线程视图同见出处行；寻址用 <reply #seq>，不回可 <SILENCE>
+  → 群策略门不因引用硬静；环内人格自己判断
 ```
 
-**开口门** `decide_group_open_gate`（在取关系 **之前**，故不看 zone）：
+**一段结构门** `admit_pre_router`（在取关系 **之前**，故不看 zone）：
 
 | 条件 | 结果 |
 |------|------|
 | 私聊 / `is_addressed_to_self`（含 is_tome、引用 bot） | SPEAK |
 | @别人且没同时找自己 / ambient 催别人 / 省略继承他人槽 / 多人同条无人呼叫 | SILENCE |
-| `soft_triggered` 未命中强负 | SPEAK（交给 ⑦ 软门细判） |
+| soft wake 项 | SPEAK（交给 ⑦ TurnRouter 细判） |
 | 其余已入队的群消息 | SPEAK（避免误吞正经请求） |
 
 命中 SILENCE 或 `address_gated` → `run_interactive_turn` **立刻返回** `<SILENCE>`，
@@ -1128,7 +1110,7 @@ registry.get_ai_session(session_id)
 | `prior_user_turns` | HistoryManager 同 user_id 近几句（去掉本轮已入库的末条） |
 | `prev_turn_used_tools` | `session.history` **最近最多 6 条** ModelResponse 是否含 ToolCallPart |
 
-### 7.2 判别路径（`mode_classifier.predict_async`）
+### 7.2 判别路径（`turn_router.route_turn`）
 
 1. 短句/省略跟进 + 有 prior → **ContextPrimary**：拼接 `prior[-3:] + 当前` 再跑分类器
 2. 长句先闲聊 → ContextJoin 再判
@@ -1144,7 +1126,7 @@ registry.get_ai_session(session_id)
 | find_tools 渐进暴露 | **否**（常挂） |
 | 连续无工具强制提醒豁免 | **是**（闲聊豁免计数/注入） |
 | user 侧极短风格提示 | **是**（且上轮工具/有任务时不压短） |
-| 记忆寒暄门 | **部分**（短+闲聊+无实体可跳过检索） |
+| 记忆纯寒暄短路 | **是**（`is_pure_chitchat_query` 仅零问号纯寒暄跳过） |
 
 ### 7.3 写
 
@@ -1162,16 +1144,16 @@ registry.get_ai_session(session_id)
 
 `reason` 例：`ContextPrimary:Rule: Check Data`、`Structural: ellipsis follow-up after tools`。
 
-### 7.5 CheapGate（分类后初判、装配后终判）
+### 7.5 群策略门（`allow_group_speak`）
 
-> 源码：`interaction_scaffold.decide_cheap_gate`。调用点在内核，**不是**可关套件。
+> 源码：`interaction_scaffold.allow_group_speak`。调用点在内核，**不是**可关套件。
 
 成本档：`SILENCE` 不进 loop；`FULL` 完整装配。
 
 ```text
 私聊                              → FULL
 开口门 SILENCE / address_gated    → SILENCE（通常开口门已早退）
-同人重复正文 ≥ group_repeat_body_n → SILENCE
+同人重复正文 ≥ 3（`_GROUP_REPEAT_BODY_N`） → SILENCE
 group_lurk_mode 且未点名/无任务   → SILENCE（主人除外）
 rel.is_quiet_zone（hostile/cold）
   且非主人、未 is_tome、未 call_to_self
@@ -1181,7 +1163,7 @@ rel.is_quiet_zone（hostile/cold）
 
 **低好感不硬掐 @/引用**（2026-08-26）：hostile/cold 的人 **被 @ 或引用 bot** 仍进环。
 zone 口吻写在 user 侧 `voice_anchor`（`relationship.zones._ZONE_VOICE`）：故意惹/嘲讽
-可以整段 `<SILENCE>`，但「该查该办照做」。CheapGate 不再把「hostile 闲聊」直接静音——
+可以整段 `<SILENCE>`，但「该查该办照做」。群策略门不再把「hostile 闲聊」直接静音——
 那会让人格没机会判断，也扣不到分。
 
 两次判定：
@@ -1190,30 +1172,21 @@ zone 口吻写在 user 侧 `voice_anchor`（`relationship.zones._ZONE_VOICE`）�
    `settle_turn(reached_model=False)`（只放行负信号，防吸收态）。
 2. **装配后**：planning 套件可能把 `has_actionable` 抬真 → 从 SILENCE 抬回 FULL。
 
-`group_lurk_mode` 默认关。打开后，未点名的群氛围消息一律 CheapGate 静音（主人和任务跟进除外）。
+`group_lurk_mode` 默认关。打开后，未点名的群氛围消息一律群策略门静音（主人和任务跟进除外）。
 
 ---
 
-## 8. 阶段 ⑦：软触发沉默门（仅 `soft_triggered`）
+## 8. 阶段 ⑦：前置路由开口门（群聊收件箱轮 + 软唤醒）
 
-**只对免唤醒续聊**。硬 @、关键词、私聊、**引用 bot（`quoted_tome`）都不走此门**。
-套件 `gscore.reactive_gate` 在 `ctx.soft_triggered` 为假时直接 `return None`。
+群聊收件箱轮在 `TurnRouter` 走 LLM（`source == "llm"`）时统一消费 `route_decision.soft_speak`（含 `mention` / `name` / `quote_self` / `followup` / `receipt`），用来一并消解换词复读、三方提起项目/角色名与其他机器人播报；私聊始终放行；当路由超时或离线退化（`source == "structural_fallback"`）时，仅对 `soft_triggered` 生效，保底放行 `hard` 项。`TurnRouter` 与主模型共读 `render_router_view`（含引用出处行与出站 `〔依据: 替谁查…〕` 标签）。
 
-```text
-run_reactive_gate(event, history_manager 近 15 条, persona_name)
-  ├─ 规则预筛：空/纯语气/@别人 → 直接沉默（不打 LLM）
-  ├─ 规则预筛：短接续 → 直接放行
-  └─ 否则轻量 LLM 门
-```
+| 结果 | 行为 |
+|------|------|
+| `soft_speak=False` | 沉默，不装记忆、不跑主 Agent（软触发记 `gscore_soft_trigger_silent`，硬唤醒记 `gscore_router_gate_silent`） |
+| `soft_speak=True` | 放行进入主 Agent，由主模型按 `<reply #seq>` 寻址回应 |
 
-| 结果 | 行为 | 日志 |
-|------|------|------|
-| 沉默 | return，不装记忆、不跑主 Agent | `软触发沉默门判定与AI无关，保持沉默` |
-| 放行 | 重置 enqueue_ts（门耗时不计入过期） | `软触发沉默门放行，按续聊处理` |
-| 异常 | fail-open 放行主 Agent | debug |
-
-后续还有 user 侧 `SOFT_TRIGGER_NOTE` + 人设「沉默规则」两道偏沉默约束。
-引用 bot 的沉默由 **QUOTE_TOME_HINT + zone 口吻 + 模型 `<SILENCE>`** 完成，不在这里。
+引用 bot 的「引用≠找你」由 TurnRouter 引用出处行 + router prompt 原则完成；
+主模型侧另有 `<reply #seq>` 显式寻址与 `<SILENCE>` 出口。
 
 ---
 
@@ -1224,18 +1197,15 @@ run_reactive_gate(event, history_manager 近 15 条, persona_name)
 ### 9.1 用户 payload
 
 ```text
-user_messages, guard_flags = prepare_content_payload(event, quoted_tome=turn_graph.quoted_tome)
-  # 说话人标注（主人只标权限，好感/zone 不在这里——H06 relationship 块统一写）
-  # is_tome → DIRECT_MARKER「（直接找你说的）」
-  #          或 QUOTE_TOME_MARKER「（引用了你的上一条。先判断…）」
-  # --- 消息 --- 正文 + 输入守卫标注
-  # --- 引用消息 --- + resolve_quote 等值消解
-  # 惰性图 ID / 音频 / 文件
+user_message = 线程视图增量（render_delta：#seq / ↩#n(出处) / →@ / 你[回执] / 〔已发〕）
+  + prepare_media_payload：图 / 音频 / 视频 / 合并转发（含内层媒体句柄） / 文件段
+  + 输入守卫标注（content_guard）
 可选：长文 create_subagent 摘要
 追加：[当前时间：…]   # turn_pipeline.stamp_current_time
 ```
 
-`quoted_tome` 时**禁止**写 DIRECT_MARKER，否则模型会被「直接找你」逼成必回。
+引用关系已渲成 `↩#n(引用者→被引用者 · 时间 · 类型)` 事实行，模型靠 `<reply #seq>`
+显式寻址；寻址真值取自 EventLink，不再用正文标记。
 
 ### 9.2 记忆检索：H05 `RETRIEVE_CONTEXT`（读，不写）
 
@@ -1245,11 +1215,9 @@ user_messages, guard_flags = prepare_content_payload(event, quoted_tome=turn_gra
 fire_hooks(RETRIEVE_CONTEXT, ctx)        # 内核唯一动作
 └─ gscore.memory.retrieve（H05，唯一允许的 15s 长超时）
    ├─ enable_memory / enable_retrieval 检查
-   ├─ 寒暄门控 should_retrieve()（短+闲聊+无实体/情绪/回指 → 跳过；主人恒检索）
-   ├─ 偏好能力域过滤（闲聊轮传**空 list**，不是 None）
-   ├─ cognition.inject_memory_slice(kinds={memory,preference})
-   │     → dual_route_retrieve(..., enable_system2=<配置>)   # 必填，不吃函数默认值
-   │     → to_prompt_text(预算五配额位 + priority_speakers + 第三方隐私门)
+   ├─ 纯寒暄白名单短路 is_pure_chitchat_query()（零问号纯寒暄/应答直接跳过）
+   ├─ dual_route_retrieve(..., include_episodes=False, include_entities=False, inject_preferences=False)
+   │     → format_retrieved_memory（≤5 条高置信结构化事实，无 Reranker 时启用纯稠密 0.55 地板）
    └─ 可选：探针预取全联邦（`cognition_prefetch_enable`，**默认关**）
 ```
 
@@ -1259,23 +1227,14 @@ fire_hooks(RETRIEVE_CONTEXT, ctx)        # 内核唯一动作
 `priority_speakers` = masters ∪ 本 scope 内 `close` 用户（由
 `relationship.collect_priority_speakers` 算出，高好感只是回忆时少被裁掉，不等于主人）。
 
-日志：`命中寒暄门控` / `检索到记忆上下文 (N 字符)` / `[Cognition] 命中 N 条` / warning 失败。
+日志：`检索到记忆上下文 (N 字符)` / `[Cognition] 命中 N 条` / warning 失败（纯寒暄白名单短路静默跳过）。
 
 ### 9.3 群消息历史渲染（读 A 轨）
 
-**不是每轮都灌。** `handle_ai` 只在 `cheap is FULL` **且**
-`call_to_self or ellipsis_followup or task_management` 时调用
-`build_group_history_block`。未点名旁观不塞【历史对话】。
-
-```text
-# 私聊：不注入 IM 历史（pydantic_ai session.history 已覆盖，避免破坏缓存前缀）
-# 评测 HTTP 可传入 history_context="" 跳过
-raw = history_manager.get_history(...)      # 群 deque 全窗
-records = raw[:-1]                          # 去掉本轮（已在 payload）
-[与你的对话] 当前说话人的 user 句（含未点名）+ 机器人出站，从新到旧凑满 14 条
-  纯 <SILENCE> 不注入；本轮出站句柄写入该格，追问时 read_handle
-[历史对话] 最近 20 条里的他人 user 句，最多 6 条
-```
+**线程视图取代旧【历史对话】/【与你的对话】。** 每轮 B 轨输入是
+`render_window`/`render_delta`：A 轨全窗按 seq 渲染「昵称(用户ID)：正文」、
+`↩#n` 引用边、`→@`、`你[回执]`、`〔已发〕` 出站行。增量只渲染 `read_seq` 之后的新行；
+私聊不注入 IM 历史（session.history 已覆盖，保前缀缓存）。
 
 ### 9.4 动态上下文唯一顺序（`CONTEXT_BLOCK_ORDER` + 合成器）
 
@@ -1295,16 +1254,16 @@ records = raw[:-1]                          # 去掉本轮（已在 payload）
 | 2 | `relationship` | `gscore.favorability`（per-user，**绝不能进共享 system**） |
 | 3 | `voice_anchor` | `gscore.self_cognition`（人格口吻锚 ≤80 字 + **当前 zone 口气**；`scored=False` 不注入口气） |
 | 4 | `identity` | `gscore.identity`（**密封槽**，关不掉）——**仅私聊** user 侧再钉一次；群聊身份只留 system，避免双写 |
-| 5 | `history` | **内核**（`turn_pipeline.build_group_history_block`；HistoryManager 是消息基础设施） |
+| 5 | `inbox_pending` | **内核**（`inbox/blocks.py`（待你回应）块；HistoryManager 是消息基础设施） |
 | 6 | `group_context` | `gscore.group_profile`（群词汇映射；成员称呼仍在 system 稳定块） |
-| 7 | `memory` | `gscore.memory`（H05 检索 → H06 注入；预算 `memory_inject_max_chars`=800 + 梗预注入） |
+| 7 | `memory` | `gscore.memory`（H05 极简检索 → H06 注入 ≤5 条高置信事实；深度回想由 `search_cognition` 承担） |
 | 8 | `task` | `gscore.planning_context`（顺带写 `has_actionable`） |
 | 9 | `plan_hint` | `gscore.planning_context`（袖珍规划前置，条件触发） |
 | 10 | `chitchat_style` | `gscore.scaffold`（仅 intent=闲聊且无上轮工具且无活跃任务） |
-| 11 | `transaction_priority` | `gscore.scaffold`（intent∈{工具,问答}：优先调工具，困/懒不是跳过理由） |
-| 12 | `report_titles` | `gscore.scaffold`（上一轮资料图标题） |
-| 13 | `soft_trigger` | `gscore.reactive_gate`（`SOFT_TRIGGER_NOTE`，近因） |
-| 14 | `plugin_hints` | 第三方 H07 `append_user_hint` 汇入，**恒在最后** |
+| 11 | `report_titles` | `gscore.scaffold`（上一轮资料图标题） |
+| 12 | `inbox_pending` / `evidence` | `gscore.inbox`（按需补充回执/滞后/出窗引用事实）+ `gscore.evidence`（MCP 凭据状态） |
+| 13 | `plugin_hints` | 第三方 H07 `append_user_hint` 汇入 |
+| 14 | `speaker_preference` / `alias_binding` / `mention_hint` | 内核单源命名尾块（单说话人偏好、实体别名、群提及消解） |
 
 > 历史注意：本节旧版写的顺序是「历史对话 → 情绪 → …」，与代码不符（代码里情绪在最前），
 > 已按实际 append 顺序更正。记忆块曾在配置预算之外再被一个 **1200 字面量**硬截一刀，
@@ -1322,9 +1281,8 @@ records = raw[:-1]                          # 去掉本轮（已在 payload）
 **精确时间**在 `turn_pipeline.stamp_current_time` / user 正文侧（`[当前时间：…]`），不进 system。
 
 **群聊 suffix 过滤**（`context_assembly.suffix_allowed_blocks`）：未点名 →
-产品块表清空（情绪/关系/记忆/历史都不进 user suffix）。`QUOTE_TOME_HINT` /
-`FOLLOWUP_HINT` 走 `prepare` 的 `scaffold_hints_from_graph`，
-**不受** suffix 清空。
+产品块表清空（情绪/关系/记忆/历史都不进 user suffix）。`FOLLOWUP_HINT` 等脚手架
+提示走 `prepare` 的 `scaffold_hints_from_graph`，**不受** suffix 清空。
 
 hostile/cold 的 zone 口吻（仅 `scored=True` 时注入）：
 
@@ -1336,7 +1294,7 @@ hostile/cold 的 zone 口吻（仅 `scored=True` 时注入）：
 
 ### 9.5 交给 Agent
 
-装配后再 `decide_cheap_gate(..., has_active_task=has_actionable)`。若此时 SILENCE，
+二段门在 CLASSIFY 后由 `allow_group_speak` 结合 `TurnRouter` 一次裁决；若未放行，
 走与初判相同的早退结算。否则：
 
 ```python
@@ -1350,7 +1308,6 @@ chat_result = await session.run(
     intent=intent,
     has_active_task=has_actionable,
     turn_graph=turn_graph,
-    cheap_gate=cheap,
 )
 ```
 
@@ -1395,7 +1352,7 @@ gs_agent.GsCoreAIAgent.run
 | `settle` | history/闸门收尾/假完成/UsageLimit/finally | `_run_once_settle_result` / `_run_once_usage_limit_fallback` / `_run_once_cleanup` |
 | `support` | 假完成/thrash/委派纯函数 | `_claims_fake_done`、`_capability_exclusive_tool_names`… |
 | `budget_ctx` | 预算 scope contextvar | `set/reset_budget_scope_context` |
-| `host` / `mixin` | 类型槽 + Phase 组合 | `RunOnceHost` / `RunOnceMixin` |
+| `host` / `__init__` | 类型槽 + 惰性 Phase 组合 | `RunOnceHost` / `_build_run_once_mixin` |
 
 **仍在 `gs_agent.py`**：锁与抢答、`_execute_run` 重试、`_resolve_output_gate_after_run` /
 `_ooc_rewrite_and_send`、history 裁剪、工厂 `create_agent`。测试可继续
@@ -1432,7 +1389,7 @@ logger.info ====== Agent 运行开始 ======
 拼接 rag_context → final_user_message
 可选 DS 角色 Marker / 无工具强制提醒（闲聊意图豁免计数）
 交互脚手架：消费入口 TurnGraph（缺则现场 build，带 has_reply）
-  C-1/C-2/C-3 + quoted_tome → QUOTE_TOME_HINT
+  C-1/C-2/C-3 + quote_self → QUOTE_TOME_HINT
   PIN：日程/回想工具 schema 恒在，check_func 拒执行（不拆 schema）
   群聊瘦保底 / 可见性 hint
 session_logger.log_run_start()
@@ -1450,11 +1407,11 @@ session_logger.log_user_input(final_user_message)
 |----|------|------|
 | L1 保底 | 每轮 | 群聊瘦核 ∪ 钉核 `find_tools` / `create_subagent` / `capability_map` |
 | L2 状态 | 本群/本会话有持久实体，且群聊已点名/省略跟进（私聊始终） | `get_state_driven_family_tools` 补对应族、剥 exclusive；旁观不加。核内**非状态驱动**域首轮族闭合（跳过定时任务/Kanban/产物/record）。`send_*` extras 不进静态附加池。群聊 extras 不 L4 整族展开 |
-| L3 驻留 | 不写 core | 跨轮靠 `find_tools` 成功后 **append-only**（`session_tool_ceiling` 硬顶，超顶拒新名） |
+| L3 会话快照 | 不写 core | 首轮 `_stabilize_session_toolset_for` 拍定名单后**原样复用**（`_SESSION_TOOL_CEILING=24` 硬顶）；长尾工具只进当轮 user 侧种子提示 |
 | 语境 | 有 group | 群画像 tags → 附加池；**exclusive 永不进主会话**（无 shield） |
-| L4/L5 向量 | 非 in_flight 短轮 | 近文 + 本轮检索；新名字只 append，禁止删除/排序/热槽替换。点名/跟进不跳过（瘦核不含 web_search） |
+| L4/L5 向量 | 非 in_flight 短轮 | 近文 + 本轮检索产**种子**（`hinted_seed_names`，不进 tools[]），模型经 `call_tool` 调长尾。点名/跟进不跳过（瘦核不含 web_search） |
 | 委派 | 交互主人格 | exclusive 集合来自节点注册表；roster 在 **system** |
-| 渐进 | 每轮可挂 | `find_tools` 先节点后向量；RetrievableToolset 防 exclusive 回灌。发现/委派/回想不按点名硬拒（交给模型）。日程 create/mutate **PIN 恒可见**，管理形由 `check_func` 拒执行（拒绝文案 ≠ effectual write） |
+| 渐进 | 每轮常挂 | `find_tools` 先节点后向量产种子；`call_tool` 执行准入拦 exclusive/hide_from_main/blocked。发现/委派/回想不按点名硬拒（交给模型）。日程管理形由 `check_func` 拒执行（拒绝文案 ≠ effectual write） |
 | 出图 | **主路径** | **`create_subagent(agent_profile="render_agent")`** 自由 HTML → 图句柄；主人格 `send_message_by_ai(image_id=)` |
 | media 直调 | 能力/特例 | `render_html_to_image` 挂在 render_agent 白名单；主人格契约 **禁止自渲** |
 
@@ -1502,34 +1459,23 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
             发送工具交付之后仍注入 POST_TOOL，模型可以自己决定要不要再说话
     CallToolsNode → _run_once_on_call_tools
       清洗：embedded thinking / tool_call 伪影 / 参数规范化 / thrash 剥重复 call
-      **先扫**本响应是否有 create_subagent(render_agent)：有则立刻
-        delegated_render + pending_async + silence_only
-        （TextPart 可能排在 ToolCall 前，不能等遍历到 call 才静默）
       parts:
         ToolCall  → log_tool_call / on_trace
                     create_subagent 仅当 agent_profile 解析到 render_agent
-                    才抢先静默（看 profile 字段，不扫 task 正文）
-                    send_message_by_ai → image_sent，解除异步静默
-                    （工具本体由 pydantic-ai 执行；send_message_by_ai 入口
-                     tool_gate_feedback = pre_send_gate(channel=tool)；
-                     带台词成功交付 → extra["delivered_with_speech"]）
-        ToolReturn create_subagent → inflight_after_create_subagent_return：
-                    异步 ack / 完成回执确认在途；失败且未 ack 则回滚抢先静默
+                    才置位 delegated_render + pending_async_delivery（只看 profile 字段）
+                    send_message_by_ai → 入口 pre_send_gate(channel="tool")；
+                    发图成功置 image_sent_this_run，带台词成功交付置 direct_user_sent
+        ToolReturn create_subagent → DeliveryGuard.apply_create_subagent_return：
+                    异步 ack 确认在途并置 delegation_inflight；失败/拒派且无在途时回滚标记
         TextPart  → log_text_output；return_mode=by_bot 时按序：
                     0) 本响应含函数 ToolCall → TextPart 全记 unsent，主循环不发；
                        无函数 ToolCall → 终局开口。hosted 搜索不当函数工具。
-                       真人发起的交互主人格轮、本轮还没开口时，第一段 unsent 暂存为
-                       开场句（opening_line.arm_opening_line）；只有派发成功的
-                       create_subagent 会取走、过闸后代发（release_opening_line）。
                     1) SILENCE / 本轮去重
-                    2) **speech_policy.should_block**（delivered/silence_only/…
-                       话术态；DELIVERED 终局只许 SILENCE；发图后拦交付状态汇报；
-                       长结构/念数仍拦。开场句走同一闸，不再用过程词表）
-                    3) **pre_send_gate(channel=main)**  ← 统一合规闸（见 §10.5）
-                    4) 假完成预检：声称办完且 **无 effectual_mutate**
+                    2) **pre_send_gate(channel=main)**（含极简话术环：非主人禁主人称呼、纠正轮禁台词只许工具或沉默）
+                    3) 假完成预检：声称办完且 **无 effectual_mutate**
                        （PIN 拒绝 / 失败 / 只 list 不算写成功）→ 暂扣 fab_blocked
-                    5) 主通道单轮出站配额（`main_channel_visible_limit`，默认 2）
-                    6) ALLOW → send_chat_result（呈现层，见 §10.6）
+                    4) 主通道单轮出站配额（`MAIN_CHANNEL_VISIBLE_LIMIT=2`）
+                    5) ALLOW → send_chat_result（呈现层，见 §10.6）
                     unsent 从本轮 new_messages 尾部剥掉（不进 B 轨）
         Thinking  → log_thinking
     End → log_node_transition
@@ -1555,7 +1501,7 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
 [`AI_CONTROL_PLANE_UNIFICATION_20260814.md`](AI_CONTROL_PLANE_UNIFICATION_20260814.md)）：
 
 1. **INV-1 出处 ≠ 排版**：`saw_structured_return` 只能由真实 `ToolReturnPart` 置位；
-   台词呈长结构只记 `presentation_mismatch`，**不得**据此强制工具或销毁内容。
+   台词呈长结构只暂扣 `presentation_withheld`，**不得**据此强制工具或销毁内容。
    出图义务只在「真出处 +（台词呈报告体 / empty_handoff 暂扣）」时武装。
    观测源栅栏（`image_ocr` 等）不得武装出图。报告体拦截仍要 `fact_pack_pending`。
 2. **INV-3 纠正非破坏性**：`_corrected_or_original()` —— 纠正沉默或脏输出则**原答案生效**。
@@ -1567,33 +1513,29 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
 
 **INV-4 兜底**：排版闸暂扣过原文、而纠正被申辩或未履行义务时，`settle._deliver_withheld()`
 在 by_bot 的 `return ""` **之前**真把原文发出去——否则整轮零输出。
-`dispute_directive` / `check_delegation` 已进 `SLIM_GROUP_CORE_TOOLS`：群聊是主战场，
+`dispute_directive` / `check_delegation` 已进 `MAIN_AGENT_CORE_TOOLS`：群聊是主战场，
 这两个缺席则模型只能用用户可见文本争辩，正是要消的 OOC。
 
 **在途委派（2026-08-14）**：`create_subagent` 回执改印 `dlg_<root_task_id>` 句柄（原印
 `root.id[:8]`，而 `list_persisted_outputs` 是 SQL 等值 → 模型怎么查都是空）。`dlg_` 已接进
 `handle_resolver`，`read_handle` 与 `check_delegation(id, wait_sec=)` 均可消费；生产 Chat
 立刻 deferred（`wait_sec=0`），TEST 内联等到 90s。产物按 **root** 取
-（`list_for_root`：多节点树的产物挂在 child 上）。执行体完成先 `mailbox.post_to_session`，
-再由短窗 flush 用 `drain_one(session, "delivery", root)` 精确消费——会话级 drain 会抽走
-兄弟 root 的投递。
+（`list_for_root`：多节点树的产物挂在 child 上）。执行体完成后按 root 合批入
+`_rt.delivery_pending`，经短窗 flush 精确唤醒对应会话回灌，避免跨 root 串扰。
 
-**出图在途静默（2026-08-16）**：群聊里「先念完整事实包、再 `create_subagent(render_agent)`」
-会把图上的信息误解成气泡正文。修复是**结构通道**，不是业务词表：
+**后台派发应答与出图在途契约（2026-11-30）**：后台任务（`create_subagent` 异步看板、
+`@ai_tools(background=True)` 宽限剥离、`register_kanban_task` 即时派出）采用三层职责分离，
+移除 Python 开场槽与在途静默拦截：
 
-1. `create_subagent` 的 `agent_profile` 解析到 `render_agent` 时（只看 profile 字段，
+1. `ToolReturnPart` 只写静态事实（避免污染持久 `history` 或被 FileOS 折叠吞掉指令），并按触发消息记录 `async_dispatch_uids`。
+2. `create_subagent` 的 `agent_profile` 解析到 `render_agent` 时（只看 profile 字段，
    **不**扫 `task` 正文里的节点名），在 **ToolCall 当下**置 `delegated_render` +
-   `pending_async_delivery` + `speech_policy=silence_only`。同响应先扫 call 再处理 TextPart。
-2. ToolReturn：异步 ack / 完成回执确认在途（`render_ack_seen`）；失败且未 ack 则回滚静默，
-   避免整轮哑火。`pending_async` 期间不注入 POST_TOOL（那会提醒模型「再说一句」）。
-3. `should_block_user_visible_text(..., render_inflight=, has_active_task=)`：
-   在途默认 `<SILENCE>`。开场句一句（不按 12 字，对齐人格 `speech_len_hard`；
-   编排词/过程动词/长结构仍拦）由 `create_subagent` 派发成功后代发；其后静默。
-   清单/多点读数/第二执行者不占额度。
-   活跃任务下「多点读数密度」拦为 `numeric_recitation`，**不进** `presentation_withheld`。
-   `status_ok` 且已查状态工具时放行进度句。发图后另有一句短收尾额度（与在途额度分开）。
-   带函数 ToolCall 的响应里文字一律不发，无 ToolCall 终局开口；一轮对用户只说一句，
-   委派开场句是唯一例外。内容仍走 `pre_send_gate` / `should_block`，不另写过程词表。
+   `pending_async_delivery`；若派发前软拒绝且无在途任务，在 ToolReturn 回滚标记。
+3. 整批并发工具与 FileOS 折叠全部结束后，由 `ToolCircuitBreaker.inject_post_return_nudges`
+   跳过 `POST_TOOL_OUTPUT_CONTRACT`，并比较 `async_dispatch_uids - sent_user_ids`：
+   真人主会话且后台任务发起人本轮尚未收到回复时，向当轮 `UserPromptPart` 注入 `ASYNC_DISPATCH_ACK_NUDGE`；
+   框架回灌轮或发起人已收到回复（含同批并发 `send_message_by_ai`）时，注入 `ASYNC_DISPATCH_SILENCE_NUDGE`。
+   两条控制句均以 `（系统：` 开头，落盘前由 `_relean_user_turn` 自动剥除。
 4. 主人格折叠卡：群聊 **不内嵌 inline_head**（summary + 句柄）；长 `create_subagent` 回执同样折成卡。
    反问时按需 `read_handle`，默认不当事实总线。交付回灌卡 `speech_expand=False`。
 5. `in_flight_short`：`has_active_task` 且剥壳后真人句 ≤48 字 → 跳过语境标签池与向量检索，
@@ -1610,7 +1552,7 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
 `speech_policy="delivered"`：此后对用户只许 `<SILENCE>`，杜绝「任务已完成，图已发送给…」
 这类系统日志腔 OOC。media-only 交付不置位，保留一句角色收尾额度（post_image_ok）。
 
-**机器腔判据（形态，非业务词）**：`Traceback`、`File "…", line`、`"status": 5xx`、`status_code`、常见 `*Error:`、内存地址、框架栈特征等（`output_firewall._TECH_DUMP_RE` / `is_tech_dump`）。
+**机器腔判据（形态，非业务词）**：`Traceback`、`File "…", line`、`"status": 5xx`、`status_code`、常见 `*Error:`、内存地址、框架栈特征等（`control/outbound_detectors.py::_TECH_DUMP_RE` / `is_tech_dump`）。
 
 **工具执行**可读：插件函数 / MCP / buildin；可写：插件业务 DB、state_store、Kanban、artifact 文件等（视工具）。
 
@@ -1621,14 +1563,15 @@ agent.iter(message_history=self.history + 本轮 user)   # loop.py
 | 策略顺序 | 模块 | 命中决策 | 同 turn 行为 |
 |----------|------|----------|--------------|
 | 1 `angle_bracket` | `angle_bracket_guard` | 非法 `<>`（如 `<bubble/>` / **`<br>`**）→ **REWRITE**；同 ModelResponse 多段只计 1 次 attempt；累计 3 次 → **FUSE** | 主路径：下一轮 ModelRequest 注入 feedback（`merge_rewrite_feedbacks`）；工具：return 警告；熔断后本轮静默并 scrub 历史 |
-| 2 `ooc` | `output_firewall.check_ooc` | **machine_dump** 主路径 → **FALLBACK**；**delivery_narration** 主路径 → **FUSE**；软出戏主/工具同一套：注入系统提醒让模型自判，提醒后只放行主路径下一句正文（不强制剥模型名、不二次发送放行）；无下一轮 → run 末自判发送；资金/机器腔 never-release 持续打回 | 状态仅 `extra["output_gate"]` → **`GateBag`**（`angle_bracket` / `ooc` 的 `PolicyState` + `ooc_warned_turn_ids` = 提醒已送达） |
+| 2 `ooc` | `control/outbound_detectors.inspect_outbound_ooc` + `control/policy_ring.evaluate_ooc_gate` | **machine_dump** 主路径 → **REWRITE+defer**（run 末人格重说）；**delivery_narration** 主路径 → **FUSE**；软出戏主/工具同一套：注入系统提醒让模型自判，提醒后只放行主路径下一句正文（不强制剥模型名、不二次发送放行）；无下一轮 → run 末自判发送；资金/机器腔 never-release 持续打回 | 状态仅 `extra["output_gate"]` → **`GateBag`**（`angle_bracket` / `ooc` 的 `PolicyState` + `ooc_warned_turn_ids` = 提醒已送达） |
 
 **决策枚举** `GateDecision`：`ALLOW` | `REWRITE` | `FALLBACK` | `FUSE`。
 
-**OOC 类目**（`check_ooc` 返回 `FirewallHit.category`）：`model_identity` / `ai_selfref` /
-`system_term`（框架泄漏 / 系统文案）/ `fund_claim` / `machine_dump` / **`delivery_narration`**。
+**OOC 类目**（`inspect_outbound_ooc` 返回 `FirewallHit.category`）：`model_identity` / `ai_selfref` /
+`system_term`（框架泄漏 / 系统文案）/ `fund_claim` / `machine_dump` / **`delivery_narration`** /
+`capability_absence` / `meta_narration` / `stale_present`。
 `delivery_narration`（2026-08-10）= 交付状态汇报的系统日志腔（「任务已完成 / 图已发送给X /
-无需追加发言」），由 `speech_policy.looks_like_delivery_status_narration` 双信号共现检测
+无需追加发言」），由 `outbound_detectors.looks_like_delivery_status_narration` 双信号共现检测
 （交付/完成播报 × 行政化自我静默），不认业务关键词；与 DELIVERED 终局态互补（终局态是主闸，
 此类目是未置终局时的兜底）。
 
@@ -1670,13 +1613,16 @@ API 错误字面量 → 角色短句替换
 制品两通道兜底：内容形态结构化块 + 遗留 <report> body → 资料图
 （主契约：render_agent → render_html_to_image 登记 artifact，非 <report> 标签协议）
 非法 <> sanitize 兜底（漏网；``<br>``→换行；``<report>`` 标签删除）
-解析 <meme:情绪>；剥 markdown / *动作*（保留整行/整段（…）心声，跟人设）
-若 ooc_check：台词 + report 体再 check_ooc → 替换/丢弃（无重说）
+解析 <meme:微表情或回应意图>（自由短语，句前=先发表情/句后=收尾补表情，并发预压 128px）；
+剥 markdown / *动作*（保留整行/整段（…）心声，跟人设）
+若 ooc_check：台词 + report 体再 inspect_outbound_ooc → 替换/丢弃（无重说）
 长 markdown 整篇出图：配置 render_long_markdown_as_image（**默认 False**，2026-08-08）
   · 开启时仍只作呈现层兜底，避免主人格浅分析被渲成丑图
   · 失败则降级空行拆条
 空行拆条 + 打字延迟 → bot.send
-尾声：report 图 + meme
+尾声：report 图 + meme（发送成功才提交冷却/防重并登记回流指纹）
+纯表情回复（整段仅 <meme:…>）在 guards 层延迟到 settle：命中预选直发；
+被寻址轮未命中则一次改口重说短台词，旁观轮静默
 ```
 
 **`render_html_to_image`（render_agent 持有，2026-08）**：
@@ -1705,10 +1651,9 @@ session_log entries（磁盘，可稍后刷）：
 `run_start` → `user_input` → `tools_list` → `tools_change`? → `thinking_effort` → `thinking`* → (`tool_call`/`tool_return`/`tools_change`)* → `step_usage`* → `text_output`* → `result` → `token_usage` → `run_end`
 
 > `tools_change` 只在有变化时落：装配处记与上一轮名单的 added/removed 差分和 hinted
-> （本轮只提示未挂载的种子）；`find_tools` 返回处记本次新挂载名（`source=find_tools`，
-> 带 tool_call_id）。渐进式暴露开启时本轮种子不再进 schema——以 hinted 形式写进
-> 当轮 user 提示，由模型 `find_tools(need="确切工具名")` 挂载，保证工具列表稳定
-> （前缀缓存不失效、快照不超顶）。
+> （本轮只提示未挂载的种子）。永冻主会话 tools[] 首轮冻结后跨轮不变——本轮检索/
+> hook 种子一律以 hinted 形式写进当轮 user 提示，由模型
+> `call_tool(tool_name, arguments_json)` 调用，保证线缆层 tools[] 稳定（前缀缓存不失效）。
 >
 > `step_usage` 在每个 CallToolsNode 响应结算处（TTFT/TPS 算完、`first_event_at`
 > 复位前）落一条：该次模型请求的 input/output/cache_read/cache_write、model_name、
@@ -1730,13 +1675,12 @@ session_log entries（磁盘，可稍后刷）：
 | 同上 | 仅 `is_tech_dump` → 替换为短错误摘要 | 仍防堆栈回灌 |
 | 其它 Chat 等 return 消费方 | 仍可 scrub（`_ooc_recover_persona_voice` 让人格重说一句，两次不行就原样返回） | 对用户可见出口保持防火墙 |
 
-`create_subagent` 对 capability 回执：
+`settle._salvage_capability_delivery` 轮数耗尽兜底判空：
 
 1. `looks_like_incomplete_subagent_delivery(raw)`
    - 有 `\bres_[0-9a-f]{6,}\b` 或「已登记 artifact / 事实包已登记」→ **完整**
-   - 否则：过程口癖 / 过短无结构 → incomplete
-2. incomplete 时 **最多催收 1 次**（`_delivery_followup_task`）
-3. 仍 incomplete → 回执标明失败，主人格可 web 换路或重委派
+   - 否则：过程口癖 / 过短无结构 → incomplete，返回 `None` 走失败路径
+2. 业务工具全败且无真实落盘文件时，`run_capability_agent` 统一标 `⚠️ 能力代理执行失败`，由 `kanban_executor` 置 `failed` 并以 `[框架·任务未完成]` 回灌主人格口语化致歉（禁出图）
 
 **理想重任务流水线**（长信息 / 多跳事实 / 长对比，域无关）：
 
@@ -1778,7 +1722,7 @@ session_log entries（磁盘，可稍后刷）：
 
 日志例：`[output_gate] RUN FUSED after N bounces` / `[output_gate/angle_bracket] REWRITE k/3` / OOC firewall 相关 warning。
 
-### 11.2 `handle_ai_chat` 尾
+### 11.2 `handle_inbox_turn` 尾
 
 结果**只分类一次**（`turn_pipeline.classify_run_result`），出站与结算复用同一判定：
 
@@ -1790,31 +1734,24 @@ session_log entries（磁盘，可稍后刷）：
 | **有效互动** | `last_run_sent_visible_reply` **或** 非沉默返回值（by_bot 空串不能当没说话） |
 | **关系温度结算** | `relationship.engine.settle_turn(reached_model=True, …)`，**唯一写主** |
 | H08 `AFTER_RUN` | mood 更新 / 统计上报，消费结算返回的**同一份**信号扫描结果 |
-| （可选）助手侧 observe | 部分路径；出站主路径在 bot.send |
+| 助手侧记忆 | 出站不再逐条 observe；仅会话空闲 GC 时写入摘要 |
 
 **每轮无条件 +1 已删除。** 涨分靠规则（当日首次有内容 / 明确照顾），扣分靠规则
 （侮辱 / 越狱 / 设好感命令 / 强迫称谓），都受日预算与高分段递减约束。详见
 [`AI_CORE_THREE_LINE_REFACTOR_20260815.md`](AI_CORE_THREE_LINE_REFACTOR_20260815.md) §4。
 
-> **两处结算调用点**：正常收尾 `reached_model=True`；**CheapGate 静音早退**
+> **两处结算调用点**：正常收尾 `reached_model=True`；**群策略门静音早退**
 > `reached_model=False`（Engine 内部只放行负信号）。不补第二处就会出现吸收态——
 > 用户越界 → zone 掉到 cold → 以后未 @ 的越界发言全部走早退 → 再也扣不到分。
 > 结构性静音（@了别人 / 多人互聊 / 催别人）**不结算**：那些内容不是冲着人格来的。
 
 ---
 
-## 12. 阶段 ⑪：出站 `bot.send` 与助手记忆
+## 12. 阶段 ⑪：出站 `bot.send`
 
 > 时序图：**§S.8**
 
-`send_chat_result` → `Bot`/`_Bot` 组 `MessageSend` → WS 推适配器。
-
-若记忆模式含「主动会话」：
-
-```text
-observe(content=发出文本, speaker_id=__assistant_{bot_id}__, ...)
-  → 入 Ingestion 缓冲（与用户 observe 相同介质）
-```
+`send_chat_result` → `Bot`/`_Bot` 组 `MessageSend` → WS 推适配器。出站不再逐条写入记忆观察队列；助手回复保留在 A 轨会话历史，仅在会话空闲 GC（`distill_idle_session`）时汇总写入 `self` 域摘要。
 
 平台侧消息已出；本地 **HistoryManager 是否写 bot 侧** 取决于发送路径是否 `add_message(role=assistant)`（命令/AI 发送封装处）。
 
@@ -1920,10 +1857,10 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 | profile ∈ 默认 ad-hoc 集合，或显式 `transient=True` | `run_capability_agent` 临时工作区 | 否 | 是（同步跑完 + incomplete 可催 1 次） |
 | 其余 profile | 建叶子根 → `kick_root` → 立刻 deferred | **是** | Chat **不等**（`wait_sec=0`）；`create_by=TEST` **90s**。完成后框架注入交付包 |
 
-默认 ad-hoc：`research_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant`。
+默认 ad-hoc：`research_agent` / `memory_curator` / `scheduler_assistant`。
 `render_agent` / `stock_report_agent` / code / plugin_dev 等需要产物与审批的通常走看板。
 常量：生产 Chat `wait_sec=0`；`create_by="TEST"` 时 `_KANBAN_TEST_WAIT_TIMEOUT_SEC = 90`。
-该入口等不到 mailbox 回灌，故同步等到 90s；不要把 90s 抄进生产 Chat。
+该入口等不到异步交付回灌，故同步等到 90s；不要把 90s 抄进生产 Chat。
 
 ### 16.2 能力代理工具回填与 web 降权
 
@@ -1968,7 +1905,7 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
    （`compact_session_history`），禁止砍头/锚点插头。
 2. **工具规程**：`TOOL_ORCHESTRATION` + **DELEGATION_FIRST** 在 system；重任务禁主人格长业务正文。
 3. **意图**：prior 拼接 + 省略/短句升工具；装配不因闲聊砍向量/状态族；intent=工具/问答 → user 侧事务优先级句。
-4. **工具池**：保底 self+buildin（含 `read_handle`）；recall 默认 3、extra max 默认 6；驻留 2 轮；exclusive 剥离 + find_tools 不回灌。
+4. **工具池**：永冻核心 13 项（含 `call_tool`/`find_tools`/`schedule_task`/`read_handle`）；recall 默认 3；长尾经 `call_tool` 执行；exclusive 剥离 + find_tools 不回灌。
    **召回阈值** `tool_recall_threshold`（0.38）；**知识库 dense** `knowledge_recall_threshold`（0.35）。
    检索文本 = **name+docstring+covers+aliases**（`ToolBase.retrieval_text`）。
 5. **find_tools 分流**：真无命中 / exclusive 剥离 / visible 隐藏 → 语义节点 + `owning_nodes_of_tools` 指路委派；
@@ -1991,9 +1928,9 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 18. **空闲 GC**：`IDLE_THRESHOLD` 7200s；回收前把 history 摘要写入记忆（B 轨丢、语义由记忆承接）。
 19. **袖珍 `plan_hint`**：结构信号（并列连词 / 先…再 / 近期评估）触发；选路看花名册与评估缓存，不按业务词分支。
 20. **心想闸**：通道形态（长「心想」段）REWRITE，2 次后剥段落放行；不靠业务关键词。
-21. **引用 bot = is_tome，进环判断**：`quoted_tome` 只换 QUOTE_TOME_MARKER + HINT，
-    不走软门、不因 hostile 硬静。跟别人说话或故意惹 → 模型 `<SILENCE>`。
-22. **CheapGate quiet_zone**：hostile/cold **未点名**才早退；被 @ 闲聊走 FULL。
+21. **引用 bot → quote_self soft 唤醒**：TurnRouter 读 `↩#n` 出处行判相关性，
+    不因 hostile 硬静。跟别人说话或故意惹 → 沉默出口 / 模型 `<SILENCE>`。
+22. **群策略门 quiet_zone**：hostile/cold **未点名**才早退；被 @ 闲聊放行。
     zone 口吻进 `voice_anchor`（未打分不注入）。`group_lurk_mode` 默认关。
 23. **假完成认生效写**：`effectual_mutate` 仅 add/modify/cancel/pause/resume 且非 PIN 拒绝。
 24. **出口消毒**：`strip_framework_user_leaks`；UsageLimit / 出图在途超轮 → `<SILENCE>`。
@@ -2013,16 +1950,16 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 | statistics | 是 | trigger/intent/activity |
 | budget | 是 | 前置闸 |
 | memory.observe | 条件 | 被动/主动模式 |
-| dual_route_retrieve | 条件 | 非寒暄跳过 |
+| dual_route_retrieve | 条件 | 纯寒暄白名单跳过；H05 仅注 ≤5 条事实，且仅对实际入 Prompt 边刷 `last_accessed` |
 | TurnGraph / 开口门 | 是 | Session 后立刻；结构性静音不结算 |
-| CheapGate | 是 | 分类后 + 装配后；quiet_zone 未点名才硬静 |
-| mode_classifier | 是 | 进 AI 必跑（开口门已静则不到这） |
-| reactive_gate | 仅 soft | 引用 bot / 硬 @ 不走 |
+| 群策略门 | 是 | CLASSIFY 后一次裁决；lurk / quiet_zone 未点名才硬静 |
+| TurnRouter | 按需 | 显式 `@Bot` 直通跳过；其余群聊轮由轻量模型裁决 |
+| soft_speak 路由开口门 | 群聊收件箱 + soft | 私聊不走；`structural_fallback` 保底放行 hard；由 TurnRouter 产出、`handle_ai` 消费 |
 | RelationshipView | 是 | H02；zone voice 进口吻锚 |
 | ai_router / Session | 是 | |
 | context_assembly | 是 | 未点名 suffix 清空产品块 |
 | agent_run 工具装配 | 是 | `tools.py`；层随状态/向量/驻留变；**不**因闲聊硬砍；exclusive 剥离；PIN 恒可见 |
-| LLM provider | 是 | 除非开口门 / CheapGate / 软门早退 |
+| LLM provider | 是 | 除非一段结构门 / TurnRouter / 群策略门早退 |
 | 插件工具 / MCP | 条件 | 模型点名才执行 |
 | **create_subagent / 能力代理** | 条件 | 重任务 / 出图；return 跳过 roleplay scrub |
 | **speech_policy / DELIVERED 终局** | 条件 | by_bot 台词前话术态分流；带台词交付后只许 SILENCE；出图在途静默；多点读数密度闸 |
@@ -2043,7 +1980,7 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 # ── ③ 无命令，AI 入队（常无单独行）──
 
 # ── ④–⑦ handle_ai ──
-[info ] 🧠 [GsCore][AI] 群开口门选择沉默           # 开口门 / CheapGate 早退
+[info ] 🧠 [GsCore][AI] 群开口门选择沉默           # 一段结构门 / 群策略门早退
 [debug] 🧠 [GsCore][AI] 意图识别结果: {...}
 [info ] 🧠 [GsCore][AI] 工具模式                  # 或 闲聊/问答
 
@@ -2068,16 +2005,18 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 # memory idle_flush 后 embedding + SQL（独立日志前缀）
 ```
 
-**开口门 / CheapGate 早退**：
+**结构门 / 群策略门早退**：
 
 ```text
 [info ] 🧠 [GsCore][AI] 群开口门选择沉默
 # 无 Agent 运行开始；结构性静音不结算，quiet_zone 早退会结算负信号
 ```
 
-**软触发沉默早退**：
+**前置路由 / 软触发沉默早退**：
 
 ```text
+[info ] 🧠 [GsCore][AI] 前置路由判定无需回应（复读/三方提及），跳过主 Agent
+# 或软触发无 hard 项时：
 [info ] 🧠 [GsCore][AI] 软触发沉默门判定与AI无关，保持沉默
 # 无 Agent 运行开始
 ```

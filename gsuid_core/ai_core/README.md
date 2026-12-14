@@ -29,29 +29,29 @@
 | 文件 / 目录 | 职责 |
 |---|---|
 | `gs_agent.py` | **`GsCoreAIAgent`**：会话类 + 重试 / history 裁剪 / 闸门收尾 / 工厂。**单次 run 主路径已拆到 `agent_run/`**（见下）。 |
-| `agent_run/` | **单次 `_execute_run_once` 阶段包**（2026-08）：prepare → tools → loop → settle；`speech_policy` 出站话术策略。详见 §`agent_run/`。 |
-| `output_gate.py` | **`pre_send_gate`**：发送前统一编排（尖括号 → OOC）；`GateBag` 状态；`tool_gate_feedback`。 |
-| `angle_bracket_guard.py` | 非法 `<>` 检测/文案/sanitize（`<br>`/`<report>` 非法；协议仅 SILENCE/meme）。 |
-| `output_firewall.py` | 出戏词库 + `check_ooc`（策略实现；编排见 `output_gate`）；含框架泄漏（工具名 / 句柄 / 节点 id）。 |
-| `handle_ai.py` | 用户消息入口（被消息触发器调用）。负责会话匹配、前置规则过滤、`format_history_for_agent` 构造 history_context、调用 `GsCoreAIAgent.run`。 |
+| `agent_run/` | **单次 `_execute_run_once` 阶段包**（2026-08）：prepare → tools → loop → settle；`speech_policy` 提供检测原语，裁决表收敛于 `control/policy_ring.py`。详见 §`agent_run/`。 |
+| `control/policy_ring.py` | **单表驱动策略环**：收口 `_SPEECH_RING`（裁决+重说指令）、`_OUTBOUND_RING`（出站闸门与纠正目录）与 `_SETTLE_PRE_RING`（settle 前置+出口环）。 |
+| `output_gate.py` | **`pre_send_gate`**：发送前统一入口（执行态/熔断与 `GateBag`，规则表委托 `control/policy_ring.py`）。 |
+| `control/angle_guard.py` | 非法 `<>` 检测/文案/sanitize（`<br>`/`<report>` 非法；协议仅 SILENCE/meme）。 |
+| `control/outbound_detectors.py` | 无状态出站话术/OOC 检测原语、`OutboundTextView` 单遍视图与数据驱动 `_OOC_RING` 规则表；含独立于软开关的 `internal_handle_leak` 与框架泄漏检测。 |
+| `handle_ai.py` | 收件箱轮次入口。`handle_inbox_turn`（InboxScheduler 回调）：会话匹配、前置规则过滤、`thread_view.render_delta` 装配、调用 `GsCoreAIAgent.run`；`run_interactive_turn` 为评测/HTTP 共用编排。 |
 | `context_assembly.py` | 生产/评测共用的 system + 每轮动态 user 装配（历史/记忆/口吻锚/任务上下文顺序唯一来源）。 |
 | `interaction_scaffold.py` | 群聊寻址 / 软触发 / 省略续聊 / cheap gate（TurnGraph）。 |
-| `ai_router.py` | `get_ai_session` / `get_ai_session_by_id`：根据 Event 找到或创建主用户绑定的 `GsCoreAIAgent`，并触发 Persona 热重载、主人好感度初始化。 |
+| `ai_router.py` | `get_ai_session`：根据 Event 找到或创建主用户绑定的 `GsCoreAIAgent`，并触发 Persona 热重载、主人好感度初始化。 |
 | `session_registry.py` | `{session_id → GsCoreAIAgent}` 注册表 + 空闲 session 清理 / logger flush / shutdown。 |
 | `session_logger.py` | **`AISessionLogger`** —— ai_core **唯一**的会话日志序列化器（所有来源同一条写盘路径）。entry 类型由 `SESSION_ENTRY_TYPES` 白名单固定（`system_prompt / user_input / tool_call / tool_return / text_output / thinking / proactive_emission` 等）；`link_agent` 串联 SubAgent；会话窗口 `SESSION_WINDOW_SECONDS=3600`（相同 session_id 续写 / 超时滚动）；`log_standalone_proactive` 处理主动消息磁盘回退。落 `data/ai_core/session_logs[/subagents]/`。**完整契约见 `docs/AI_SESSION_LOGGING.md`；修改 entry / linked_agents 结构会影响 webconsole 前端**。 |
 | `models.py` | `ToolContext`（包含 `bot / ev / extra / parent_session_id`）、`ToolBase`、`KnowledgeBase` 等 TypedDict。 |
 | `register.py` | `@ai_tools` 装饰器，把工具按 category（`self / buildin / 插件名`）登记到全局工具表。 |
 | `resource.py` | 路径常量：`AI_SESSION_LOGS_PATH` / `AI_SUBAGENT_LOGS_PATH` / `PERSONA_PATH` / `RAG_DATA_PATH` 等。 |
-| `utils.py` | `send_chat_result`（**呈现层**：report/meme/长文出图/拆条/漏网 sanitize）、`SILENCE_MARKERS`、`extract_json_from_text`。合规打回不在此。 |
-| `history_format.py` | `format_history_for_agent`：把 `message_history.MessageRecord` 序列化成 LLM 可读的 `history_context` 文本（被动回复走这条路）。 |
-| `normalize.py` / `content_guard.py` | 文本归一化与内容安全辅助。 |
-| `check_func.py` | 通用权限 / 状态检查工具。 |
+| `utils.py` | `extract_json_from_text`、`_is_master_user` 与契约转出（正文已拆至 `protocol_text.py` / `agent_errors.py` / `history_compact.py` / `thinking.py` / `delivery.py` / `delivery_present.py` / `multimodal/payload.py`）。 |
+| `history_format.py` | `history_to_prompt` / `history_to_messages` / `outbound_history_fields` 等 MessageRecord 格式化辅助；群聊与私聊线程视图统一在 `thread_view.py`。 |
+| `content_guard.py` | 不可信内容包裹与词库匹配前的文本规范化。 |
+| `tool_risk.py` | 工具风险分级与通用权限检查工具（含 `check_pm`）。 |
 | `trigger_bridge.py` | 把"主人格 LLM 决定要调一个具体命令"桥接到 GsCore 触发器系统。 |
 | `startup.py` | ai_core 的启动钩子聚合点，被 `gsuid_core.startup` 调用。 |
 | `self_cognition.py` | 自我认知（"你是谁、能做什么"）相关的辅助常量。 |
 | `wall_clock.py` | 墙钟软预算时钟（ask_user 挂起时段可排除）。 |
-| `dynamic_toolset.py` | 渐进式工具暴露（`find_tools` + RetrievableToolset）。 |
-| `tool_state_signals.py` | 工具池状态信号（意图/活跃任务驱动 L2 挂载）。 |
+| `tool_health.py` | 工具健康熔断与工具池状态信号（意图/活跃任务驱动 L2 挂载）。 |
 
 ---
 
@@ -77,21 +77,20 @@
 | `tools.py` | 工具五层装配 + exclusive 剥离 + `create_subagent`/`find_tools` 注入 + 构建 pydantic-ai Agent |
 | `loop.py` | `Agent.iter`：墙钟 / thrash / FileOS 折叠 / **可出图候选** / TextPart **话术门闩** / `pre_send_gate` |
 | `settle.py` | history / 输出闸收尾 / 假完成 / **render nudge（双分支含 SILENCE）** / 进度零工具 nudge / UsageLimit |
-| `speech_policy.py` | **单表面出站策略**：`free` / `silence_only` / `status_ok` / `framework_nudge` / `framework_deliver` |
+| `speech_policy.py` | **单表面出站策略与后台接话记账**：`free` / `status_ok` / `framework_nudge` / `framework_deliver` + 用户维度出站账 |
 | `support.py` | 假完成 / thrash / 委派纯函数与常量（无循环依赖） |
 | `state.py` | `RunOnceState` 可变状态袋（含 `speech_policy` / `pending_async_delivery` / `image_sent_this_run`） |
-| `host.py` / `mixin.py` | 宿主协议 + 阶段 mixin 组合到 `GsCoreAIAgent` |
+| `host.py` / `__init__.py` | 宿主协议 + 惰性阶段 mixin 组合到 `GsCoreAIAgent` |
 | `budget_ctx.py` | 预算 scope contextvar |
 
 **话术策略（对外单一表面）**：
 
 | 策略 | 何时 | 对用户 |
 |---|---|---|
-| `silence_only` | 异步 subagent ack / 强制沉默 | 只允许 `<SILENCE>` |
-| `framework_nudge` | 假完成 / 出图纠正注入 | 只工具或 `<SILENCE>`，禁止抱怨对白 |
-| `framework_deliver` | Kanban 任务完成回灌 | 先发图，再至多一句角色短句 |
+| `framework_nudge` | 假完成 / 纠正注入 | 只工具或 `<SILENCE>`，禁止抱怨对白 |
+| `framework_deliver` | Kanban / 后台任务 / 审批续作回灌 | 先发图，再至多一句角色短句 |
 | `status_ok` | 有活跃任务且用户追问进度 | **必须先查** list/artifact，再以「我」的口吻说人话 |
-| `free` | 普通用户轮 | 正常；拦截编排元话语（「让 render 出图」）与未交付完成腔 |
+| `free` | 普通用户轮（含后台派发后接话） | 正常角色表达；仅保留非主人误喊主人称呼硬拦截 |
 
 改环行为后请同步生命周期 §10 与 `docs/AI_AGENT_RUN_REFACTOR_20260808.md`。
 
@@ -99,11 +98,18 @@
 
 > 详细设计：`plans/proactive_message_session_unification_20260529.md`
 
+| 文件 | 职责 |
+|---|---|
+| `emitter.py` | 唯一发送出口 `emit_proactive_message`：串联统一门控、`send_chat_result`、主 session 同步与网关登记。 |
+| `policy.py` | 主动触达统一准入策略门（`evaluate_proactive_gate` / `is_session_busy` / `is_session_scope_banned` / `dm_allowed` / `check_target_rate_and_gap`）。 |
+| `dispatcher.py` | `UnifiedProactiveDispatcher`：C8 网关单例（`should_suppress_heartbeat / consume_merge_context / register_send`，原 `heartbeat/dispatcher.py` 迁入）。 |
+| `speak.py` / `dm_lease.py` | Heartbeat/Autonomy 共享发声表达层与 72 小时私聊亲和租约。 |
+
 **唯一入口**：`emit_proactive_message(event, message, *, source, trigger_reason, generator_log_files=None, bot=None, suppress_when_heartbeat_recent=True)`。
 
 内部按序：
 
-1. **C8 防撞车**——复用 `heartbeat/dispatcher.py` 的 `UnifiedProactiveDispatcher.should_suppress_heartbeat`。`source="heartbeat"` 默认开启抑制；其它来源（`task / kanban / tool`）默认 `False`，避免关键播报被刚发完的 Heartbeat 误杀。
+1. **C8 防撞车**——复用 `proactive/dispatcher.py` 的 `UnifiedProactiveDispatcher.should_suppress_heartbeat`。`source="heartbeat"` 默认开启抑制；其它来源（`task / kanban / tool`）默认 `False`，避免关键播报被刚发完的 Heartbeat 误杀。
 2. **bot.send**——通过 `send_chat_result(bot, message, extra_metadata={"proactive": True, "proactive_source": source, "trigger_reason": ...})`。`message_history` 由 `_Bot.target_send` 内部写入一次。**禁止**调用方再手动 `history_manager.add_message`，否则同一条消息会落库两次。
 3. **主 session 同步**——通过 `session_registry.get_ai_session(event.session_id)` 找到用户绑定的 `GsCoreAIAgent`，调 `append_proactive_assistant_turn(...)` 把消息塞进 `self.history`，并在 `AISessionLogger` 写 `proactive_emission` entry；`generator_log_files` 会通过 `link_agent("proactive_generator", ..., log_file=...)` 挂到 `linked_agents` 上，webconsole 可点跳子 agent 日志。**主 session 不在内存时**（已被空闲清理 / 用户从未对话）走 `AISessionLogger.log_standalone_proactive` —— 用临时 logger 复用统一的会话窗口续写 + `_build_data` 写盘，格式与活跃 session 完全一致（详见 `docs/AI_SESSION_LOGGING.md`）。
 4. **C8 网关登记**——`dispatcher.register_send(target_key, legacy_source, summary)`。
@@ -130,9 +136,19 @@
 |---|---|
 | `inspector.py` | APScheduler 钩子；启停 `start_heartbeat_inspector / stop_heartbeat_inspector`；前置规则过滤（30 分钟冷场判定 / 防刷屏 / C8 抑制）；信号量限流 5 路 LLM 调用。 |
 | `decision.py` | `run_heartbeat(event, history, persona_name, extra_context="")`：决策 + 发言两阶段子 agent。**入参直接收 `persona_name: str`，不再要求传 GsCoreAIAgent**——避免每次心跳给"用户没跟 AI 说过话"的会话凭空创建 2-entry 的空壳 session_logger 文件。**返回 `(mood, message, generator_log_files)` 三元组**，由 inspector 交给 emitter。 |
-| `dispatcher.py` | `UnifiedProactiveDispatcher`：C8 网关单例（`should_suppress_heartbeat / consume_merge_context / register_send`）。本身只做协调，不做发送——发送闭包在 `proactive/emitter.py` 中。**proactive/emitter.py 复用本文件的单例**。 |
 
 ⚠️ 巡检入口 `_inspect_session` 不再调 `_send_proactive_message`，而是 `await emit_proactive_message(event=event, message=message, source="heartbeat", trigger_reason=mood, generator_log_files=generator_log_files)`。
+
+### `autonomy/` — 自主行动（已收敛为 9 文件）
+
+| 文件 | 职责 |
+|---|---|
+| `scheduler.py` | `AutonomyScheduler` 调度循环 + `init_autonomy` / `stop_autonomy` 启停钩子。 |
+| `observer.py` / `select.py` | 阶段一观察底片采集（含插件 Bind UID 反射）与纯选人/渲染规则。 |
+| `runner.py` | 阶段二无状态行动执行器 + `AUTONOMY_SYSTEM_GUIDE` + 调度级冷却门控。 |
+| `delivery.py` | 工具轨迹事实验证、6 行尾块解析、交付路径裁决与合并槽读写（原 `verifier` + `dispatch`）。 |
+| `tools.py` | 自主行动专用工具闭包、笔记 scope 头与经 `proactive/policy.py` 门控的 `send_message_by_ai`。 |
+| `models.py` / `micro_arc.py` | 数据结构与审计 JSON 编解码（原 `models` + `codec`）+ 微弧话题跟进状态机。 |
 
 ### `scheduled_task/` — 用户预约的定时唤醒
 
@@ -150,7 +166,7 @@
 | 文件 | 职责 |
 |---|---|
 | `kanban.py` | 任务树的数据访问层（CRUD + 状态机），所有 SQL 操作集中在这里。 |
-| `kanban_executor.py` | 并发调度引擎：`execute_ready_tasks` / `kick_root` / `_run_one_task_node` / `_persona_relay`（人格转译）/ `_notify` / `_notify_failure`。**转译 + 失败播报全部走 emitter（source="kanban"）。** |
+| `kanban_executor.py` | 并发调度引擎：`execute_ready_tasks` / `kick_root` / `_run_one_task_node` / `_wake_main_agent_for_delivery`（回灌主人格）/ `_notify` / `_notify_failure`。 |
 | `kanban_tools.py` | 给主人格的 Kanban LLM 工具集：`register_kanban_task`、`list_my_kanban_tasks`（含 **user_safe_summary** 人话状态行）、`respawn_subtask`、`fail_task_tree` 等。 |
 | `recurring.py` | 周期任务模板的"to APScheduler"层：`arm` / `disarm` / `_fire_template` / `_fire_subtask_template`，每次到点 clone 一个执行实例并 `kick_root`。 |
 | `models.py` | `AIAgentTask` / `AIAgentArtifact` / `AIAgentTaskLog` 表。 |
@@ -158,7 +174,8 @@
 | `workspace.py` | Artifact Workspace 沙盒（`ensure_workspace / put_artifact / list_artifacts`）。 |
 | `resolver.py` / `handle_resolver.py` | 工件 ID（`res_xxx`）解析与 RM 资源桥接。 |
 | `context.py` | 每轮注入「正在推进的事项」摘要（**脱敏**：不注入 agent_profile，附对外人话提示）。 |
-| `tool_output_*.py` | FileOS：工具长输出落盘 / 折叠卡 / 索引 / 协议（主人格防 OOC）。 |
+| `tool_output_store.py` | FileOS + Artifact 统一层：SQL 真身、句柄卡与分页读协议、Qdrant dense+sparse 混合索引。 |
+| `tool_output_helper.py` / `tool_output_tools.py` | FileOS 落盘脱敏折叠与 agent 检索 / `read_handle` 工具。 |
 | `startup.py` | 启动期把数据库里 `armed` 的周期模板重新挂回 APScheduler。 |
 
 ⚠️ Kanban 转译子 Agent **必须**启用 SubAgent 日志（`is_subagent=True`）；早期为避免噪声曾经禁用，但归一到 emitter 后必须保留以供审计——日志路径会通过 `generator_log_files` 挂到主 session 的 `linked_agents`。
@@ -180,8 +197,7 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 | 文件 | 职责 |
 |---|---|
-| `registry.py` | **插件兼容层**：旧 `CapabilityAgentProfile` dataclass + `register_capability_agent`（转注册到 agent_node，下个大版本移除）。 |
-| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `code_agent` / `internal_reporter` / `memory_curator` / `scheduler_assistant` / `plugin_developer_agent` 等）。 |
+| `profiles.py` | 内置节点（`research_agent` / `render_agent` / `memory_curator` / `scheduler_assistant`）。 |
 | `runner.py` | **`run_capability_agent(profile_id, task, ev, bot, session_id_suffix)`**：task-mode 实例化——身份核+交付边界叠加、packs+白名单装配、全局任务档预算（`task_max_iterations/tokens`）、绑 PlanRunContext、写 capability_agent 日志。 |
 | `delegation_contracts.py` | 主人格 / 能力代理 / render 的 **POST_TOOL 契约**（工具通道 vs 聊天通道）与 `tool_call_targets_render_agent`。 |
 | `evaluator.py` | "evaluate_agent_mesh_capability" 工具的实现——告诉主人格当前任务谁能干。 |
@@ -199,7 +215,7 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `ingestion/` | `window_router.py`（Pass 1 话题分诊）、`algebra.py`（Pass 2 四态代数）、`worker.py`（窗口编排）。 |
 | `retrieval/` | 五模态意图检索（Dense + FTS5 + Thread 时间轴）。 |
 | `vector/` | 四个 Qdrant 记忆集合（episodes / entities / edges / threads）。 |
-| `database/` | schema_v2 四表 + 偏好 ORM、FTS5、净室迁移。 |
+| `database/` | schema_v2 四表（`models.py`）+ 偏好表（`preference.py`）、FTS5、净室迁移。 |
 | `prompts/` | 两阶段摄入 prompt（`extraction.py`）。 |
 | `lifecycle/` | 线程补挂、衰减、遗忘与容量维护。 |
 | `scope.py` | `ScopeType.GROUP / USER / GLOBAL` + `make_scope_key`，所有记忆都按 scope_key 隔离。 |
@@ -216,7 +232,7 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `knowledge.py` | 知识点 CRUD + 检索。 |
 | `image_rag.py` | 图片实体的注册与语义检索（落 `data/ai_core/local_embedding_images/`）。 |
 | `reranker.py` | 二阶段重排（BAAI/bge-reranker-base，模型缓存在 `data/ai_core/rerank_models_cache/`）。 |
-| `tools.py` | **`search_tools / get_main_agent_tools / get_scope_context_tags / get_tools_by_context_tags`**：`GsCoreAIAgent._execute_run` 装工具池靠这一组。 |
+| `tools.py` | **`search_tools / get_main_agent_tools / get_scope_context_tags`**：`GsCoreAIAgent._execute_run` 装工具池靠这一组。 |
 | `startup.py` | 索引初始化。 |
 
 ### `persona/` — 人格系统
@@ -228,7 +244,8 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `prompts.py` | `SYSTEM_CONSTRAINTS` / `TOOL_ORCHESTRATION_*` / 人设模板；含**对外单一表面**与**长任务/在途**纪律。 |
 | `resource.py` | `load_persona / extract_compact_persona`（Heartbeat 决策阶段用压缩版 persona 节省 token）。 |
 | `mood.py` | 情绪状态机（per `mood_key` 隔离）。 |
-| `config.py` | `persona_config_manager`：每个 persona 一份 config.json，含 `ai_mode / inspect_interval / scope / target_groups / tool_packs / tool_names` 等。 |
+| `config.py` | `persona_config_manager`：每个 persona 一份 config.json 的模板、持久化与通道互斥管理。 |
+| `config_rules.py` | 人格配置的纯无状态规则、值对象与解析校验（双通道范围、AI 模式归一化、驱动参数与作息校验）。 |
 | `group_context.py` | 群聊场景的群组画像注入。 |
 | `models.py` | `PersonaFiles / PersonaMetadata` dataclass。 |
 | `startup.py` | 把所有 persona 启动期注入。 |
@@ -237,15 +254,13 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 | 文件 | 用途 |
 |---|---|
-| `message_sender.py` | `send_message_by_ai`：入口 `tool_gate_feedback`，文本走 `send_chat_result`；支持 `img_xxx`/`res_xxx`/http/base64。 |
-| `subagent.py` | `create_subagent`：Kanban 叶子 / transient 能力代理；回执分【工具通道】/【聊天通道】；异步 ack 强制主人格 `<SILENCE>`。 |
-| `scheduler.py` | `add_once_task / add_interval_task / cancel_task / list_my_tasks`：定时任务工具集。 |
+| `message_sender.py` | `send_message_by_ai`：入口 `pre_send_gate(channel="tool")`，文本走 `send_chat_result`；支持 `img_xxx`/`res_xxx`/http/base64，单点拦截草稿/在途 `res_`。 |
+| `subagent.py` | `create_subagent`：内部轻量节点同步直跑，其余转 Kanban 叶子根异步回灌主人格；异步 ack 期间主人格默认 `<SILENCE>`。 |
+| `scheduler.py` | `schedule_task / cancel_scheduled_task / list_scheduled_tasks`：定时任务工具集。 |
 | `meme_tools.py` | 表情包检索 / 触发。 |
 | `html_render_tools.py` | `render_html_to_image`（**buildin 保底**，自由 HTML）；`render_card` / `render_markdown_to_image`（media 按需）。 |
 | `web_search.py / web_fetch.py` | 联网。 |
 | `rag_search.py` | 知识库检索（`search_cognition`）。 |
-| `file_manager.py / file_operations.py` | 工件落盘 / 读取。 |
-| `command_executor.py` | 桥接到 GsCore 触发器（让 LLM 主动调一条命令）。 |
 | `self_info.py / get_time.py / favorability_manager.py` | 自我认知 / 时间 / 好感度。 |
 | `dynamic_tool_discovery.py` | 让 LLM 自己探查可用工具集。 |
 
@@ -256,7 +271,8 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | 文件 | 用途 |
 |---|---|
 | `client.py` | MCP 客户端核心。 |
-| `server.py` | MCP server 实现。 |
+| `server.py` | MCP server 主入口（鉴权、插件钩子、工具导出与生命周期编排）。 |
+| `server_http.py` | Streamable HTTP ASGI 运行时、取消隔离与无斜杠挂载原语。 |
 | `mcp_tool_caller.py` | 把 MCP 工具桥接为 pydantic_ai Tool。 |
 | `utils.py` | MCP 复用函数层（`build_mcp_arguments` / `is_mcp_provider` 等），含 **details 参数映射**。 |
 | `mcp_tools_config.py / mcp_presets.py / config_manager.py` | 配置层。`mcp_tools_config` 支持 `details` 字段实现参数名映射。 |
@@ -270,16 +286,16 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 |---|---|
 | `ai_config.py` | `ai_config` 主开关（含 `scaffold_wall_clock_budget` / `suppress_intermediate_text` / 呈现层出图兜底等）。 |
 | `models.py` | `get_model_for_task("high" / "low")`：按 `task_level` 路由；§23 墙钟 HTTP 超时。 |
-| `provider_config_manager.py` / `provider_router.py` | 多 provider 注册与路由。 |
-| `openai_config/` / `anthropic_config/` / `gemini_config/` | 内置 provider 工厂。 |
+| `provider_config_manager.py` / `provider_router.py` | 多 provider 模板、配置集管理与主备路由。 |
 
 ### `budget/` / `approval/` / `command_exec/` / `multimodal/` / `image_understand/`
 
 | 目录 | 用途 |
 |---|---|
 | `budget/` | 用量预算规则 + `budget_manager` 闸门（交互/自主 scope）。 |
-| `approval/` | 统一审批中心（`AIApprovalRequest` + submit/resolve）。 |
-| `command_exec/` | 主人 shell 审批执行链（policy / runner / audit）。 |
+| `approval/` | 统一审批中心（`models` / `center` / `delivery`：审批表、submit/resolve 与通知续跑）。 |
+| `command_exec/` | 主人 shell 审批执行链（`models` / `policy` / `executor` / `provisioner` / `tools`）。 |
+| `http_agent/` | OpenAI/SSE 对外 HTTP 代理（`protocol` / `auth` / `runtime` / `capture_bot` / `routes`）。 |
 | `multimodal/` | ASR / 文档 / 视频帧 / Gemini Files / OpenAI file 视频 等。 |
 | `image_understand/` | 图片理解入口（可被 run 内嵌调用）。 |
 
@@ -287,12 +303,13 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 
 `models.py`：`UserFavorability`、`AIUsage`、`AIUserPreference` 等。**所有方法用 `@with_session`**。
 
-### `skills/` — pydantic_ai toolset
+### `skills/` — 自研轻量 SKILL.md 加载与管理
 
 | 文件 | 用途 |
 |---|---|
-| `resource.py` | `skills_toolset` 单例，挂在 `Agent(toolsets=[skills_toolset])`。 |
-| `operations.py` | 技能 CRUD（让 LLM 自己持久化"我学会了什么"）。 |
+| `loader.py` | 零第三方依赖 `SKILL.md` 解析、目录扫描与紧凑中文索引 `format_skills_index`（随稳定 system_prompt 缓存）。 |
+| `resource.py` | 全局 `skills` 字典与插件技能目录登记；配套中文工具在 `buildin_tools/skill_tools.py`（`load_skill` 常驻，其余按需调用）。 |
+| `operations.py` | 技能安装/更新/删除与 `_rebuild_skills` 就地刷新。 |
 
 ### `statistics/` — 统计 / 监控
 
@@ -302,9 +319,9 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `models.py / dataclass_models.py` | 计数数据结构（含 `user_turn_*` / `agent_run_*`）。 |
 | `startup.py` | 启动期初始化。 |
 
-### `classifier/` — 模式分类
+### `classifier/` — 前置单轮路由
 
-`mode_classifier.py`：路由消息到不同 ai_mode（闲聊 / 任务 / RAG / 沉默 等）。模型文件落 `data/ai_core/intent_classifier_v5.2.joblib`。
+`turn_router.py`：单轮无思考轻量路由（`TurnRouter`），输出归属枚举 `a`、意图 `i`、记忆模态 `m`、实时查询 `l` 与事务委托 `w`；显式 `@Bot` 直通结构规则，离线自动退化至 `structural_route`。
 
 ### `state_store/` — 持久化业务状态
 
@@ -335,6 +352,8 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `asr.py` | 语音转文字。 |
 | `video.py` | 视频生成 / 处理。 |
 | `document.py` | 文档解析（PDF / DOCX 等）。 |
+| `payload.py` | 图片/视频媒体载荷构造与物化。 |
+| `inbound_prepare.py` | 入站用户消息的视频/图片适配预处理。 |
 
 ### `image_understand/` — 图片理解（视觉模型）
 
@@ -348,11 +367,14 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | `web_search/tavily_search.py` | Tavily（需 Key；失败抛错）。 |
 | `web_search/jina_search.py` | Jina 搜索 `s.jina.ai`（需 API Key）。 |
 | `web_search/exa_search.py` | Exa 搜索，结果正文是摘录；同一 Key 池供 `web_fetch` 的 Contents。网络错误换 Key。 |
-| `web_search/anysearch_search.py` | AnySearch `POST /v1/search`（Key 可选，匿名有每日免费额度）。 |
+| `web_search/anysearch_search.py` | AnySearch `POST /v1/search`（Key 可选，匿名有每日免费额度）；同一 Key 池供 `web_fetch` 的 `/v1/extract` 抓取。 |
 | `web_search/firecrawl_search.py` | Firecrawl 官方 SDK `AsyncFirecrawl.search`（Key 可选，keyless 免费档按 IP 限流）。 |
-| `web_fetch/__init__.py` | URL 抓取：默认 **Jina** `r.jina.ai`（Key 可选）。可选 DeepSeek、Exa Contents、**local** 直连。空正文或错误换源。 |
+| `web_search/keenable_search.py` | Keenable 搜索与抓取（仅读 `keenable_config`，Key 可选；无 Key 走 `/v1/search/public` 与 `/v1/fetch/public`）。 |
+| `web_search/parallel_search.py` | Parallel 搜索（无需 API Key，选用后通过公开 MCP 端点发送搜索词）。 |
+| `web_search/specstream_search.py` | SpecStream `GET /v1/web-search`（仅读 `specstream_config`，需 Key，支持 Key 池）。 |
+| `web_fetch/__init__.py` | URL 抓取：默认 **Jina** `r.jina.ai`（Key 可选）。可选 DeepSeek、Exa Contents、AnySearch Extract（可匿名）、Keenable Fetch（可无 Key）、**local** 直连。空正文或错误换源。 |
 
-配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
+配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `keenable_config.json` / `specstream_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
 内置工具：`web_search_tool` / `web_fetch_tool` 外层 `timeout=100`。控制台：`/ai-config` → 网络搜索服务 / 网页抓取服务。
 
 ---
@@ -377,10 +399,10 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 ### A. 被动回复（用户消息）
 
 ```
-User → Trigger → handle_ai
-                 ├─ message_history 已经写入 user 消息
+User → Trigger → handler → InboxScheduler → handle_inbox_turn
+                 ├─ message_history 已经写入 user 消息（seq + 引用/@ 边）
                  ├─ get_ai_session(ev) → GsCoreAIAgent（单例 / 热重载）
-                 ├─ format_history_for_agent → history_context 文本
+                 ├─ thread_view.render_delta → 本轮增量线程视图
                  └─ GsCoreAIAgent.run(user_message, ev, bot)
                        ├─ extract_history() 截断 + 孤儿清理
                        ├─ 工具池组装（保底+语境+查询）

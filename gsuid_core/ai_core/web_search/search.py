@@ -1,7 +1,7 @@
 """
 Web Search 公共 API 模块
 
-提供统一的 web 搜索接口，根据用户配置自动选择搜索引擎（Tavily / Exa / Jina / AnySearch / Firecrawl / MCP）。
+提供统一的 Web 搜索接口，根据用户配置选择搜索引擎。
 支持多源策略：
 - none：仅主用源
 - error_switch：主用失败后按备用顺序切换（默认）
@@ -17,7 +17,7 @@ import itertools
 import threading
 from typing import Any
 
-import httpx
+import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -43,8 +43,10 @@ from .tavily_search import (
     tavily_search_with_context,
 )
 from .deepseek_search import deepseek_search, deepseek_search_configured
+from .keenable_search import keenable_search, keenable_search_configured
 from .anysearch_search import anysearch_search, anysearch_search_configured
 from .firecrawl_search import firecrawl_search, firecrawl_search_configured
+from .specstream_search import specstream_search, specstream_search_configured
 
 # 单条 MCP 原始返回兜底透传时的最大字符数，避免一次搜索把上下文吃满
 _MAX_MCP_RAW_CHARS = 4000
@@ -61,14 +63,14 @@ class ProviderEmptyResultError(RuntimeError):
     """提供方返回空结果，供多源策略切换下一源。"""
 
 
-# httpx.HTTPError 覆盖连接失败和超时。Exa SDK 不把它们收成 ValueError。
+# httpx2.HTTPError 覆盖连接失败和超时。Exa SDK 不把它们收成 ValueError。
 _FAILOVER_ERRORS = (
     RuntimeError,
     ProviderEmptyResultError,
     TypeError,
     ValueError,
     OSError,
-    httpx.HTTPError,
+    httpx2.HTTPError,
 )
 
 
@@ -122,6 +124,12 @@ def _provider_configured(provider: str) -> bool:
         return firecrawl_search_configured()
     if name == "DeepSeek":
         return deepseek_search_configured()
+    if name == "Keenable":
+        return keenable_search_configured()
+    if name == "Parallel":
+        return True
+    if name == "SpecStream":
+        return specstream_search_configured()
     if is_mcp_provider(name) or name.upper() == "MCP":
         return bool(get_mcp_tool_id_optional("websearch_mcp_tool_id"))
     return False
@@ -281,6 +289,20 @@ async def _invoke_provider(
 
     if name == "DeepSeek":
         results = await deepseek_search(query=query, max_results=max_results)
+        return {"results": results, "answer": None} if with_context else results
+
+    if name == "Keenable":
+        results = await keenable_search(query=query, max_results=max_results)
+        return {"results": results, "answer": None} if with_context else results
+
+    if name == "Parallel":
+        from .parallel_search import parallel_search
+
+        results = [dict(hit) for hit in await parallel_search(query=query, max_results=max_results)]
+        return {"results": results, "answer": None} if with_context else results
+
+    if name == "SpecStream":
+        results = await specstream_search(query=query, max_results=max_results)
         return {"results": results, "answer": None} if with_context else results
 
     if is_mcp_provider(name) or name.upper() == "MCP":

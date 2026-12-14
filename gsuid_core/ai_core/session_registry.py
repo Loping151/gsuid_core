@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import time
 import asyncio
-from typing import TYPE_CHECKING, Dict, List, Optional
+from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Sequence
 from threading import Lock
 
 from gsuid_core.message_history import get_history_manager
 
 if TYPE_CHECKING:
+    from pydantic_ai.messages import ModelMessage
+
     # 仅在类型检查期导入以避免运行时循环引用，保持类型提示完整追踪。
     from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
 
@@ -38,7 +40,6 @@ class AISessionRegistry:
 
     CLEANUP_INTERVAL = 3600  # 清理检查间隔（秒）
     IDLE_THRESHOLD = 7200  # 空闲阈值（秒），默认 2 小时（群聊活跃周期以小时计）
-    MAX_AI_HISTORY_LENGTH = 30  # AI会话最大历史长度
 
     def __init__(self) -> None:
         # AI会话对象: {session_id: GsCoreAIAgent}
@@ -93,6 +94,15 @@ class AISessionRegistry:
         del self._ai_sessions[session_id]
         return True
 
+    async def aremove_ai_session(self, session_id: str) -> bool:
+        """异步移除会话并在工作线程关闭 logger，避免阻塞事件循环。"""
+        session = self._ai_sessions.pop(session_id, None)
+        if session is None:
+            return False
+        if session._session_logger is not None:
+            await asyncio.to_thread(session._session_logger.close)
+        return True
+
     def has_ai_session(self, session_id: str) -> bool:
         """
         检查指定session是否有AI会话对象
@@ -121,16 +131,13 @@ class AISessionRegistry:
         Returns:
             清理的Session数量
         """
-        from gsuid_core.ai_core.utils import compact_session_history
-
         cleaned = 0
         for session in self._ai_sessions.values():
-            # session.history 是 GsCoreAIAgent 的已声明 List[ModelMessage]，
-            # 类型追踪完备，无需 try/except AttributeError 兜底。
-            if len(session.history) > self.MAX_AI_HISTORY_LENGTH:
-                # 保头裁中段：禁止 history[-n:] 砍掉带 inner_os 的首条 user。
-                session.history, did = compact_session_history(session.history, self.MAX_AI_HISTORY_LENGTH)
-                if did:
+            limit = session.max_history
+            if limit > 0 and len(session.history) > limit:
+                before = len(session.history)
+                session.extract_history()
+                if len(session.history) < before:
                     cleaned += 1
         return cleaned
 
@@ -237,7 +244,7 @@ class AISessionRegistry:
         for session_id in sessions_to_remove:
             session = self._ai_sessions[session_id]
             await distill_idle_session(session)
-            self.remove_ai_session(session_id)
+            await self.aremove_ai_session(session_id)
 
         return len(sessions_to_remove)
 
@@ -250,32 +257,94 @@ def parse_session_scope(session_id: str) -> tuple[str, str, str]:
     return "", "", ""
 
 
-async def distill_idle_session(session: "GsCoreAIAgent") -> None:
+def _split_non_proactive_history(history: Sequence["ModelMessage"]) -> tuple[list["ModelMessage"], bool]:
+    """剥离 append_proactive_assistant_turn 追加的独立主动播报，防空闲 GC 回灌记忆。"""
+    from pydantic_ai.messages import ModelRequest, ModelResponse, UserPromptPart, SystemPromptPart
+
+    kept: list[ModelMessage] = []
+    prev_is_active_request = False
+    has_user_turn = False
+    saw_proactive = False
+    for msg in history:
+        if isinstance(msg, ModelRequest):
+            non_sys = any(not isinstance(p, SystemPromptPart) for p in msg.parts)
+            if any(isinstance(p, UserPromptPart) for p in msg.parts):
+                has_user_turn = True
+            prev_is_active_request = non_sys
+            kept.append(msg)
+        elif isinstance(msg, ModelResponse):
+            if not prev_is_active_request:
+                saw_proactive = True
+                continue
+            prev_is_active_request = False
+            kept.append(msg)
+    return kept, saw_proactive and not has_user_turn
+
+
+class DistillableSession(Protocol):
+    @property
+    def session_id(self) -> str: ...
+
+    @property
+    def persona_name(self) -> Optional[str]: ...
+
+    @property
+    def history(self) -> Sequence["ModelMessage"]: ...
+
+
+async def distill_idle_session(session: DistillableSession) -> None:
     """GC 前把 B 轨中段抽成摘要写入记忆；失败只 warning，不挡回收。"""
     from gsuid_core.i18n import t
     from gsuid_core.logger import logger
-    from gsuid_core.ai_core.utils import _extractive_middle_summary
-    from gsuid_core.ai_core.memory.scope import self_scope_key
     from gsuid_core.ai_core.cognition.types import CogKind
+    from gsuid_core.ai_core.history_compact import _extractive_middle_summary
     from gsuid_core.ai_core.memory.observer import observe
     from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
 
     if not session.history:
         return
-    summary = _extractive_middle_summary(session.history)
-    if not summary:
-        return
+    filtered_history, is_proactive_only = _split_non_proactive_history(session.history)
     bot_self_id, _kind, _sid = parse_session_scope(session.session_id)
     bid = bot_self_id or "default"
-    # 只写 SELF：助手摘要进群 scope 会绕开 C6，污染群记忆。
-    scope_key = self_scope_key(bid, session.persona_name or "")
+    from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+
+    if _kind == "group" and _sid:
+        scope_key = make_scope_key(ScopeType.GROUP, _sid)
+        owner_uid = ""
+        obs_gid: Optional[str] = _sid
+        obs_msg_type = "group_msg"
+        obs_targets: tuple[str, ...] = ()
+    elif _kind == "private" and _sid:
+        scope_key = make_scope_key(ScopeType.USER_GLOBAL, _sid)
+        owner_uid = _sid
+        obs_gid = None
+        obs_msg_type = "private_msg"
+        obs_targets = (_sid,)
+    else:
+        return
+    if is_proactive_only:
+        await observe(
+            content="",
+            speaker_id=f"__assistant_{bid}__",
+            group_id=obs_gid,
+            bot_self_id=bid,
+            persona_name=session.persona_name or "",
+            observer_blacklist=[],
+            message_type=obs_msg_type,
+            at_targets=obs_targets,
+            is_proactive_broadcast=True,
+        )
+        return
+    summary = _extractive_middle_summary(filtered_history)
+    if not summary:
+        return
     try:
         await remember(
             MemoryWrite(
                 kind=CogKind.EPISODE,
                 ref=f"gc_{hash(session.session_id) & 0xFFFFFFFF:x}",
                 scope_key=scope_key,
-                owner_user_id="",
+                owner_user_id=owner_uid,
                 title="会话空闲回收摘要",
                 summary=summary[:300],
                 source="session_gc",
@@ -288,11 +357,13 @@ async def distill_idle_session(session: "GsCoreAIAgent") -> None:
         await observe(
             content=f"[会话摘要] {summary[:400]}",
             speaker_id=f"__assistant_{bid}__",
-            group_id=None,
+            group_id=obs_gid,
             bot_self_id=bid,
             persona_name=session.persona_name or "",
             observer_blacklist=[],
-            message_type="private_msg",
+            message_type=obs_msg_type,
+            at_targets=obs_targets,
+            is_proactive_broadcast=False,
         )
     except Exception as e:
         logger.debug(t("log.ai.session_gc_observe_fail", e=e))

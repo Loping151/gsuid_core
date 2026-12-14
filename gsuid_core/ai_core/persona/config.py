@@ -1,22 +1,21 @@
 """
 Persona 配置管理模块
 
-提供每个 Persona 的独立配置管理，包括：
-- AI 行动模式 (ai_mode)
-- 启用范围 (scope: disabled/global/specific/global_group/global_private)
-- 目标群聊 (target_groups: 当 scope 为 specific 时使用)
+提供每个 Persona 的独立配置模板、落盘持久化与互斥校验（``PersonaConfigManager``）。
+纯无状态规则、值对象与解析校验位于 ``gsuid_core.ai_core.persona.config_rules``。
 
-全局范围互斥：``global`` / ``global_group`` / ``global_private`` 三者只能有一个。
-群聊+私聊都要覆盖时用 ``global``，不要拆成两个专属全局人格。
+通道全局互斥：全系统最多一人占 ``group_scope=all``，最多一人占 ``private_scope=all``，
+两通道互不冲突。
 """
 
-import re
-from typing import Dict, List, Optional, FrozenSet
+import json
+import time
+from typing import Dict, List, Optional
 from pathlib import Path
-from datetime import datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from dataclasses import dataclass
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+
+from msgspec import to_builtins
+from boltons.fileutils import atomic_save
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
@@ -31,153 +30,22 @@ from gsuid_core.utils.plugins_config.models import (
 from gsuid_core.utils.plugins_config.gs_config import StringConfig, ConfigSetManager
 
 from ..resource import PERSONA_PATH
-
-PERSONA_SCOPE_VALUES = (
-    "disabled",
-    "global",
-    "specific",
-    "global_group",
-    "global_private",
+from .config_rules import (
+    AI_MODE_OPTIONS,
+    CHANNEL_SCOPE_VALUES,
+    PERSONA_SCOPE_VALUES,
+    AutonomySettings,
+    ChannelDeploymentSnapshot,
+    read_target_list,
+    read_drive_traits,
+    normalize_ai_modes,
+    derive_legacy_scope,
+    read_channel_scopes,
+    read_autonomy_runtime,
+    persona_covers_session,
+    autonomy_settings_error,
+    legacy_scope_to_channels,
 )
-GLOBAL_LIKE_SCOPES = frozenset({"global", "global_group", "global_private"})
-
-# 命令回复发出后，按概率用人设再补一句。默认不在 ai_mode 里，所以关闭。
-ASIDE_MODE = "命令补充"
-# 改名前写进人格配置的名字。读到时仍算开启。
-ASIDE_MODE_ALIASES = frozenset({"余韵点评", "命令接话"})
-AUTONOMY_MODE = "自主行动"
-AUTONOMY_MODE_ALIASES = frozenset({"自由活动"})
-RETIRED_AI_MODES = frozenset({"困境救场(暂不可用)", "困境救场"})
-AI_MODE_OPTIONS = [
-    "提及应答",
-    "定时巡检",
-    ASIDE_MODE,
-    AUTONOMY_MODE,
-]
-_ACTIVE_WINDOW = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
-
-
-def normalize_ai_modes(modes: list[str]) -> list[str]:
-    """把改名前的模式名收成现在的名字，并去掉已经下线的项。"""
-    out: list[str] = []
-    for mode in modes:
-        if mode in RETIRED_AI_MODES:
-            continue
-        if mode in ASIDE_MODE_ALIASES:
-            item = ASIDE_MODE
-        elif mode in AUTONOMY_MODE_ALIASES:
-            item = AUTONOMY_MODE
-        else:
-            item = mode
-        if item not in out:
-            out.append(item)
-    return out
-
-
-@dataclass(frozen=True, slots=True)
-class DriveTraits:
-    """人格驱动四参数（读自 config，坏值回退默认）。"""
-
-    social_initiative: int = 50
-    energy_endurance: int = 50
-    curiosity_focus: str = "balanced"
-    arc_persistence: int = 2
-
-
-_CURIOSITY_VALUES = frozenset({"balanced", "people", "analytical", "whimsical"})
-
-
-def _clamped_int(raw: object, default: int, low: int, high: int) -> int:
-    return min(high, max(low, int(raw))) if isinstance(raw, (int, float)) and not isinstance(raw, bool) else default
-
-
-def read_drive_traits(config: StringConfig) -> DriveTraits:
-    """从人格配置读四参数；老 config.json 缺键或类型不对时全用默认。"""
-    initiative = _clamped_int(config.get_config("social_initiative").data, 50, 0, 100)
-    endurance = _clamped_int(config.get_config("energy_endurance").data, 50, 0, 100)
-    focus_raw = config.get_config("curiosity_focus").data
-    focus = focus_raw if isinstance(focus_raw, str) and focus_raw in _CURIOSITY_VALUES else "balanced"
-    persistence = _clamped_int(config.get_config("arc_persistence").data, 2, 1, 3)
-    return DriveTraits(
-        social_initiative=initiative,
-        energy_endurance=endurance,
-        curiosity_focus=focus,
-        arc_persistence=persistence,
-    )
-
-
-def parse_active_window(text: str) -> tuple[int, int] | None:
-    """返回开始、结束的当天分钟数。格式不对则返回 None。"""
-    matched = _ACTIVE_WINDOW.fullmatch(text.strip())
-    if matched is None:
-        return None
-    start = int(matched.group(1)) * 60 + int(matched.group(2))
-    end = int(matched.group(3)) * 60 + int(matched.group(4))
-    return start, end
-
-
-def is_within_active_hours(
-    active_hours: list[str],
-    tz_name: str,
-    now: datetime | None = None,
-) -> bool:
-    """作息闭区间。跨午夜用「晚于开始或早于结束」。全非法或时区无效则视为不在作息内。"""
-    zone_name = tz_name.strip()
-    if not active_hours or not zone_name:
-        return False
-    try:
-        zone = ZoneInfo(zone_name)
-    except ZoneInfoNotFoundError:
-        return False
-    clock = datetime.now(zone) if now is None else now
-    if clock.tzinfo is None:
-        clock = clock.replace(tzinfo=zone)
-    else:
-        clock = clock.astimezone(zone)
-    minute = clock.hour * 60 + clock.minute
-    for raw in active_hours:
-        parsed = parse_active_window(raw) if isinstance(raw, str) else None
-        if parsed is None:
-            continue
-        start, end = parsed
-        if start <= end:
-            if start <= minute <= end:
-                return True
-        elif minute >= start or minute <= end:
-            return True
-    return False
-
-
-def global_channels_for_scope(scope: str) -> FrozenSet[str]:
-    """该 scope 占用的全局通道：group / private。"""
-    if scope == "global":
-        return frozenset({"group", "private"})
-    if scope == "global_group":
-        return frozenset({"group"})
-    if scope == "global_private":
-        return frozenset({"private"})
-    return frozenset()
-
-
-def scope_covers_session(scope: str, *, is_private: bool) -> bool:
-    """``global*`` 是否覆盖当前会话类型。specific / disabled 恒为 False。"""
-    channel = "private" if is_private else "group"
-    return channel in global_channels_for_scope(scope)
-
-
-def persona_should_inspect_session(
-    scope: str,
-    *,
-    group_id: Optional[str],
-    target_groups: List[str],
-) -> bool:
-    """巡检过滤器：该 persona 的 scope 是否覆盖此会话。"""
-    if scope == "disabled":
-        return False
-    if scope == "specific":
-        return group_id in target_groups if group_id else False
-    return scope_covers_session(scope, is_private=not bool(group_id))
-
 
 # 默认配置项
 DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
@@ -196,7 +64,7 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
     "aside_text_probability": GsFloatConfig(
         "命令补充·只发文字",
-        "命令补充开启后，命令回复只有文字时补一句的概率，0 到 1。失败说明和用法提示算文字。",
+        "命令补充开启后，命令回复只有文字时补一句的概率，0 到 1（>0 时失败/用法错误回执直接触发，0 则关闭）。",
         0.35,
         min_value=0,
         max_value=1,
@@ -210,7 +78,7 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
     "aside_allow_tools": GsBoolConfig(
         "命令补充允许工具",
-        "为真时，点评可以调用当前人格的工具，并阅读这条命令所属插件目录里的源码。默认关闭。",
+        "为真时，正常回执点评也可调用当前人格的工具与插件只读源码；失败/用法错误回执默认解锁。默认关闭。",
         False,
     ),
     "aside_skip_plugins": GsListStrConfig(
@@ -225,20 +93,35 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
         120.0,
         min_value=0.0,
     ),
-    "scope": GsStrConfig(
-        "启用范围",
-        "指定该人格的启用范围: disabled(不启用), "
-        "global(对所有群/私聊启用), global_group(仅全部群聊), "
-        "global_private(仅全部私聊), specific(仅指定群聊/用户)。"
-        "global / global_group / global_private 全局互斥，只能有一个",
-        "disabled",
-        options=list(PERSONA_SCOPE_VALUES),
+    "group_scope": GsStrConfig(
+        "群聊启用范围",
+        "群聊通道启用范围: off(关闭), specific(仅指定群聊), all(全部群聊，全系统仅允许一个人格)",
+        "off",
+        options=list(CHANNEL_SCOPE_VALUES),
     ),
     "target_groups": GsListStrConfig(
-        "目标群聊/角色",
-        "当启用范围为 'specific' 时，指定该人格对哪些群聊/角色启用",
+        "目标群聊",
+        "当群聊启用范围为 'specific' 时，指定该人格对哪些群聊启用",
         [],
         options=[],
+    ),
+    "private_scope": GsStrConfig(
+        "私聊启用范围",
+        "私聊通道启用范围: off(关闭), specific(仅指定用户), all(全部私聊，全系统仅允许一个人格)",
+        "off",
+        options=list(CHANNEL_SCOPE_VALUES),
+    ),
+    "target_users": GsListStrConfig(
+        "目标私聊用户",
+        "当私聊启用范围为 'specific' 时，指定该人格对哪些私聊用户启用",
+        [],
+        options=[],
+    ),
+    "scope": GsStrConfig(
+        "启用范围(兼容派生)",
+        "由 group_scope 与 private_scope 自动派生，仅作旧接口与版本回滚兼容。",
+        "disabled",
+        options=list(PERSONA_SCOPE_VALUES),
     ),
     "social_initiative": GsIntConfig(
         "社交主动度",
@@ -344,7 +227,7 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
     "allow_meme_reply": GsBoolConfig(
         "允许表情回复",
-        "打开后，系统提示里写入表情协议，回复可以用 <meme:情绪>。关掉后不写这段，也不发送表情。",
+        "打开后，系统提示里写入表情协议，回复可以用 <meme:微表情或回应意图>。关掉后不写这段，也不发送表情。",
         True,
     ),
     "meme_frequency": GsIntConfig(
@@ -361,6 +244,10 @@ DEFAULT_PERSONA_CONFIG: Dict[str, GSC] = {
     ),
 }
 
+_ASIDE_PROB_FIELDS = frozenset({"aside_image_probability", "aside_text_probability", "aside_mixed_probability"})
+_INSPECT_INTERVAL_VALUES = (5, 10, 15, 30, 60)
+_ConfigScalar = str | int | float | bool | list[str]
+
 
 def _effective_prompt_group(persona_name: str) -> str:
     """配置里的组已删除时，接口返回实际发送用的默认组。"""
@@ -369,160 +256,193 @@ def _effective_prompt_group(persona_name: str) -> str:
     return group_name_for_persona(persona_name)
 
 
-@dataclass(frozen=True, slots=True)
-class AutonomyRuntime:
-    """读出来的自主行动配置。缺字段时用默认，坏掉的作息留空以便外面判为不在时段内。"""
-
-    active_hours: tuple[str, ...]
-    timezone: str
-    interval_minutes: int
-    care_min_zone: str
+def _dedupe_str_list(items: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys(str(item).strip() for item in items if str(item).strip()))
 
 
-@dataclass(frozen=True, slots=True)
-class AutonomySettings:
-    """只填要改的项。None 表示不动。"""
-
-    active_hours: list[str] | None = None
-    timezone: str | None = None
-    interval_minutes: int | None = None
-    care_min_zone: str | None = None
-
-
-def read_autonomy_runtime(config: StringConfig) -> AutonomyRuntime:
-    hours_raw = config.get_config("active_hours").data
-    hours: list[str] = []
-    if isinstance(hours_raw, list):
-        for item in hours_raw:
-            if isinstance(item, str) and parse_active_window(item) is not None:
-                hours.append(item.strip())
-    zone = _stored_str(config, "timezone", "Asia/Shanghai")
-    care = _stored_str(config, "autonomy_care_min_zone", "familiar")
-    if care not in {"familiar", "close"}:
-        care = "close"
-    return AutonomyRuntime(
-        active_hours=tuple(hours),
-        timezone=zone,
-        interval_minutes=_stored_int(config, "autonomy_interval_minutes", 45, 15, 720),
-        care_min_zone=care,
-    )
-
-
-def autonomy_settings_from_mapping(payload: Mapping[str, object]) -> tuple[AutonomySettings | None, str]:
-    """从控制台请求里取出要改的自主行动字段。没有这些键时返回 None。"""
-    if not any(key in payload for key in _AUTONOMY_PAYLOAD_KEYS):
-        return None, ""
-    hours, hours_error = _read_str_list(payload, "active_hours")
-    timezone, timezone_error = _read_str(payload, "timezone")
-    care, care_error = _read_str(payload, "autonomy_care_min_zone")
-    interval, interval_error = _read_int(payload, "autonomy_interval_minutes")
-    for error in (hours_error, timezone_error, care_error, interval_error):
-        if error:
-            return None, error
-    settings = AutonomySettings(
-        active_hours=hours,
-        timezone=timezone,
-        interval_minutes=interval,
-        care_min_zone=care,
-    )
-    return settings, autonomy_settings_error(settings)
-
-
-def autonomy_settings_error(settings: AutonomySettings) -> str:
-    if settings.active_hours is not None:
-        if not settings.active_hours:
-            return "作息至少要有一段"
-        for item in settings.active_hours:
-            if parse_active_window(item) is None:
-                return "作息时段要写成 HH:MM-HH:MM"
-    if settings.timezone is not None and not _zone_ok(settings.timezone):
-        return "时区名称无效"
-    if settings.interval_minutes is not None and not _in_int(settings.interval_minutes, 15, 720):
-        return "自主行动间隔要在 15 到 720 分钟"
-    if settings.care_min_zone is not None and settings.care_min_zone not in {"familiar", "close"}:
-        return "关心温区只能是 familiar 或 close"
-    return ""
-
-
-_AUTONOMY_PAYLOAD_KEYS = (
-    "active_hours",
-    "timezone",
-    "autonomy_interval_minutes",
-    "autonomy_care_min_zone",
-)
-
-
-def _read_str(payload: Mapping[str, object], key: str) -> tuple[str | None, str]:
-    if key not in payload:
-        return None, ""
-    value = payload[key]
-    if not isinstance(value, str):
-        return None, f"字段 {key} 必须是字符串"
-    return value, ""
-
-
-def _read_int(payload: Mapping[str, object], key: str) -> tuple[int | None, str]:
-    if key not in payload:
-        return None, ""
-    value = payload[key]
+def _validate_int_range(
+    value: object,
+    label: str,
+    low: int,
+    high: int,
+    *,
+    unit: str = "",
+) -> tuple[int | None, str]:
     if isinstance(value, bool) or not isinstance(value, int):
-        return None, f"字段 {key} 必须是整数"
+        return None, f"{label}必须是整数"
+    if value < low or value > high:
+        suffix = f" {unit}" if unit else " "
+        return None, f"{label}必须在 {low} 到 {high}{suffix}之间"
     return value, ""
 
 
-def _read_str_list(payload: Mapping[str, object], key: str) -> tuple[list[str] | None, str]:
-    if key not in payload:
-        return None, ""
-    value = payload[key]
-    if not isinstance(value, list):
-        return None, f"字段 {key} 必须是字符串列表"
-    found: list[str] = []
-    for item in value:
-        if not isinstance(item, str):
-            return None, f"字段 {key} 必须是字符串列表"
-        found.append(item)
-    return found, ""
+def _conflict_error(conflicts: Mapping[str, list[str]]) -> str | None:
+    if conflicts["group"]:
+        return f"无法设为全部群聊，因为 '{conflicts['group'][0]}' 已占用群聊全局范围"
+    if conflicts["private"]:
+        return f"无法设为全部私聊，因为 '{conflicts['private'][0]}' 已占用私聊全局范围"
+    return None
 
 
-def _zone_ok(name: str) -> bool:
+def _apply_gsc(item: GSC, value: _ConfigScalar, *, commit: bool) -> bool:
+    if isinstance(item, GsBoolConfig) and isinstance(value, bool):
+        if commit:
+            item.data = value
+        return True
+    if isinstance(item, GsIntConfig) and isinstance(value, int) and not isinstance(value, bool):
+        if commit:
+            item.data = value
+        return True
+    if isinstance(item, GsFloatConfig) and isinstance(value, (int, float)) and not isinstance(value, bool):
+        if commit:
+            item.data = float(value)
+        return True
+    if isinstance(item, GsStrConfig) and isinstance(value, str):
+        if commit:
+            item.data = value
+        return True
+    if isinstance(item, GsListStrConfig) and isinstance(value, list):
+        if commit:
+            item.data = list(value)
+        return True
+    return False
+
+
+def _gsc_dict(key: str, data: str | list[str]) -> dict[str, object]:
+    built: object = to_builtins(DEFAULT_PERSONA_CONFIG[key])
+    entry: dict[str, object] = dict(built) if isinstance(built, dict) else {}
+    entry["data"] = data
+    return entry
+
+
+def rewrite_config_bytes_with_deployment(
+    raw_bytes: bytes,
+    snapshot: ChannelDeploymentSnapshot,
+) -> bytes | None:
+    """在内存中改写 config.json 的部署态字段，供整包导入/导出一次落盘且避免伪迁移。"""
     try:
-        ZoneInfo(name.strip())
-    except ZoneInfoNotFoundError:
+        raw_obj: object = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(raw_obj, dict):
+        return None
+    raw_obj["group_scope"] = _gsc_dict("group_scope", snapshot.group_scope)
+    raw_obj["private_scope"] = _gsc_dict("private_scope", snapshot.private_scope)
+    raw_obj["scope"] = _gsc_dict("scope", derive_legacy_scope(snapshot.group_scope, snapshot.private_scope))
+    raw_obj["target_groups"] = _gsc_dict("target_groups", list(snapshot.target_groups))
+    raw_obj["target_users"] = _gsc_dict("target_users", list(snapshot.target_users))
+    return json.dumps(raw_obj, indent=4, ensure_ascii=False).encode("utf-8")
+
+
+def _write_channel_scopes(config: StringConfig, group_scope: str, private_scope: str) -> bool:
+    """一次性写入双通道与派生旧 scope，单次落盘避免半写入。"""
+    if "group_scope" not in config.config or "private_scope" not in config.config or "scope" not in config.config:
         return False
-    return bool(name.strip())
+    group_item = config.config["group_scope"]
+    private_item = config.config["private_scope"]
+    legacy_item = config.config["scope"]
+    if (
+        not isinstance(group_item, GsStrConfig)
+        or not isinstance(private_item, GsStrConfig)
+        or not isinstance(legacy_item, GsStrConfig)
+    ):
+        return False
+    group_item.data = group_scope
+    private_item.data = private_scope
+    legacy_item.data = derive_legacy_scope(group_scope, private_scope)
+    config.write_config()
+    return True
 
 
-def _in_int(value: int, low: int, high: int) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+def _rollback_channel_scopes(released: Sequence[tuple[StringConfig, str, str]]) -> None:
+    for prev_cfg, prev_g, prev_p in reversed(released):
+        _write_channel_scopes(prev_cfg, prev_g, prev_p)
 
 
-def _stored_str(config: StringConfig, key: str, default: str) -> str:
-    if key not in config.config:
-        return default
-    raw = config.get_config(key).data
-    return raw if isinstance(raw, str) else default
+def _migrate_legacy_scope_file(config_path: Path) -> bool:
+    """加载前原位迁移旧 scope 到双通道字段（方案 A），避免 reconcile_config 先补 off。"""
+    if not config_path.is_file():
+        return False
+    try:
+        raw_obj: object = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    if (
+        not isinstance(raw_obj, dict)
+        or "group_scope" in raw_obj
+        or "private_scope" in raw_obj
+        or "scope" not in raw_obj
+    ):
+        return False
 
+    legacy_scope = "disabled"
+    scope_entry: object = raw_obj["scope"]
+    if isinstance(scope_entry, dict) and "data" in scope_entry and isinstance(scope_entry["data"], str):
+        legacy_scope = scope_entry["data"]
 
-def _stored_int(config: StringConfig, key: str, default: int, low: int, high: int) -> int:
-    if key not in config.config:
-        return default
-    raw = config.get_config(key).data
-    if isinstance(raw, bool) or not isinstance(raw, int):
-        return default
-    if raw < low or raw > high:
-        return default
-    return raw
+    channels = legacy_scope_to_channels(legacy_scope)
+    raw_obj["group_scope"] = _gsc_dict("group_scope", channels.group_scope)
+    raw_obj["private_scope"] = _gsc_dict("private_scope", channels.private_scope)
+    if "target_users" not in raw_obj:
+        raw_obj["target_users"] = _gsc_dict("target_users", [])
+    raw_obj["scope"] = _gsc_dict("scope", derive_legacy_scope(channels.group_scope, channels.private_scope))
+
+    payload = json.dumps(raw_obj, indent=4, ensure_ascii=False).encode("utf-8")
+    # 复用 Windows 文件锁退避重试，写盘失败必须抛错，防止后续 reconcile_config 静默重置为 off
+    last_err: OSError | None = None
+    for attempt in range(5):
+        try:
+            with atomic_save(
+                str(config_path),
+                text_mode=False,
+                overwrite=True,
+                overwrite_part=True,
+                file_perms=0o644,
+            ) as handle:
+                if handle is None:
+                    raise OSError(f"atomic_save returned None for {config_path}")
+                handle.write(payload)
+                last_err = None
+                break
+        except OSError as exc:
+            last_err = exc
+            if attempt < 4:
+                time.sleep(0.25 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+    persona_name = config_path.parent.name
+    logger.info(
+        t(
+            "log.persona.scope_migrated",
+            persona_name=persona_name,
+            old_scope=legacy_scope,
+            group_scope=channels.group_scope,
+            private_scope=channels.private_scope,
+        )
+    )
+    if legacy_scope == "specific" and "target_groups" in raw_obj:
+        tg_entry: object = raw_obj["target_groups"]
+        if (
+            isinstance(tg_entry, dict)
+            and "data" in tg_entry
+            and isinstance(tg_entry["data"], list)
+            and tg_entry["data"]
+        ):
+            logger.warning(
+                t(
+                    "log.persona.scope_migrated_specific_dm_hint",
+                    persona_name=persona_name,
+                    count=len(tg_entry["data"]),
+                )
+            )
+    return True
 
 
 class PersonaConfigManager(ConfigSetManager):
-    """
-    Persona 配置管理器
+    """Persona 配置管理器（``StringConfig`` 落盘 + 双通道全局互斥校验）。"""
 
-    继承自 ConfigSetManager，使用 StringConfig 对象进行配置管理。
-    全局范围互斥：global / global_group / global_private 只能有一个。
-    """
-
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(
             base_path=PERSONA_PATH,
             config_template=DEFAULT_PERSONA_CONFIG,
@@ -530,185 +450,315 @@ class PersonaConfigManager(ConfigSetManager):
         )
 
     def _get_config_path(self, config_name: str) -> Path:
-        """获取指定 persona 的配置文件路径（目录结构）"""
+        """获取指定 persona 的配置文件路径（目录结构）。"""
         from gsuid_core.utils.path_safety import safe_join
 
         return safe_join(self._base_path, config_name, "config.json")
 
+    def _create_string_config(self, config_name: str) -> StringConfig:
+        _migrate_legacy_scope_file(self._get_config_path(config_name))
+        return super()._create_string_config(config_name)
+
     def _list_configs(self) -> List[str]:
-        """列出所有 Persona 配置"""
+        """列出所有 Persona 配置。"""
         if not self._base_path.exists():
             return []
-
-        configs = []
-        for item in self._base_path.iterdir():
-            if item.is_dir():
-                configs.append(item.name)
-        return sorted(configs)
+        return sorted(item.name for item in self._base_path.iterdir() if item.is_dir())
 
     def get_all_configs(self) -> Dict[str, StringConfig]:
-        """
-        获取所有 Persona 的配置
-
-        Returns:
-            字典，key 为 persona 名称，value 为 StringConfig 实例
-        """
-        configs = {}
+        """获取所有 Persona 的配置（key 为 persona 名称，value 为 StringConfig）。"""
         if not self._base_path.exists():
-            return configs
+            return {}
+        return {
+            p.name: self.get_config(p.name)
+            for p in sorted(self._base_path.iterdir(), key=lambda p: p.name)
+            if p.is_dir()
+        }
 
-        for persona_dir in sorted(self._base_path.iterdir(), key=lambda p: p.name):
-            if persona_dir.is_dir():
-                persona_name = persona_dir.name
-                configs[persona_name] = self.get_config(persona_name)
-        return configs
+    def _write_field(
+        self,
+        persona_name: str,
+        key: str,
+        value: _ConfigScalar,
+        log_msg: str,
+    ) -> tuple[bool, str]:
+        if not self.get_config(persona_name).set_config(key, value):
+            return False, "配置写入失败"
+        logger.info(log_msg)
+        return True, "ok"
 
     def get_global_persona(self) -> Optional[str]:
-        """
-        获取当前配置为 "global" (对所有群/私聊启用) 的 Persona 名称
-
-        不含 ``global_group`` / ``global_private``。需要通道回退时用
-        ``get_fallback_persona``。
-
-        Returns:
-            Persona 名称，如果没有则返回 None
-        """
+        """获取同时占群聊与私聊全部通道的 Persona；单通道回退请用 get_fallback_persona。"""
         for persona_name, config in self.get_all_configs().items():
-            scope = config.get_config("scope").data
-            if scope == "global":
+            scopes = read_channel_scopes(config)
+            if scopes.group_scope == "all" and scopes.private_scope == "all":
                 return persona_name
         return None
 
     def get_fallback_persona(self, *, is_private: bool) -> Optional[str]:
-        """按会话类型取全局回退人格：优先 ``global``，否则通道专属。"""
-        global_persona: Optional[str] = None
-        channel_persona: Optional[str] = None
+        """按会话类型取通道全局回退人格（group_scope=all / private_scope=all）。"""
         for persona_name, config in self.get_all_configs().items():
-            scope = config.get_config("scope").data
-            if scope == "global":
-                global_persona = persona_name
-            elif scope_covers_session(scope, is_private=is_private):
-                channel_persona = persona_name
-        return global_persona or channel_persona
+            scopes = read_channel_scopes(config)
+            if (scopes.private_scope if is_private else scopes.group_scope) == "all":
+                return persona_name
+        return None
 
-    def find_conflicting_global_personas(self, persona_name: str, scope: str) -> List[str]:
-        """返回其他已占用任一全局范围（global / global_group / global_private）的人格。"""
-        if scope not in GLOBAL_LIKE_SCOPES:
-            return []
-        conflicts: List[str] = []
+    def find_channel_conflicts(
+        self,
+        persona_name: str,
+        *,
+        group_scope: str | None = None,
+        private_scope: str | None = None,
+    ) -> dict[str, list[str]]:
+        """按通道检查全局互斥：仅当某通道设为 all 时检查该通道占用者。"""
+        group_conflicts: list[str] = []
+        private_conflicts: list[str] = []
+        if group_scope != "all" and private_scope != "all":
+            return {"group": group_conflicts, "private": private_conflicts}
         for other_name, config in self.get_all_configs().items():
             if other_name == persona_name:
                 continue
-            other_scope = config.get_config("scope").data
-            if other_scope in GLOBAL_LIKE_SCOPES:
-                conflicts.append(other_name)
-        return conflicts
+            other = read_channel_scopes(config)
+            if group_scope == "all" and other.group_scope == "all":
+                group_conflicts.append(other_name)
+            if private_scope == "all" and other.private_scope == "all":
+                private_conflicts.append(other_name)
+        return {"group": group_conflicts, "private": private_conflicts}
 
-    def validate_global_uniqueness(self, persona_name: str, scope: str) -> tuple[bool, Optional[str]]:
-        """
-        验证全局范围互斥
+    def snapshot_channel_deployment(self, persona_name: str) -> ChannelDeploymentSnapshot:
+        """抓取人格本地部署态范围与目标列表，供覆盖导入前留底。"""
+        cfg = self.get_config(persona_name)
+        scopes = read_channel_scopes(cfg)
+        return ChannelDeploymentSnapshot(
+            group_scope=scopes.group_scope,
+            private_scope=scopes.private_scope,
+            target_groups=tuple(read_target_list(cfg, "target_groups")),
+            target_users=tuple(read_target_list(cfg, "target_users")),
+        )
 
-        Args:
-            persona_name: 要设置的 Persona 名称
-            scope: 启用范围
+    def restore_channel_deployment(
+        self,
+        persona_name: str,
+        snapshot: ChannelDeploymentSnapshot,
+    ) -> bool:
+        """一次性恢复双通道范围、派生旧 scope 与目标列表，单次写盘避免中间态。"""
+        self.drop_cache(persona_name)
+        cfg = self.get_config(persona_name)
+        if any(k not in cfg.config for k in ("group_scope", "private_scope", "scope", "target_groups", "target_users")):
+            return False
+        group_item = cfg.config["group_scope"]
+        private_item = cfg.config["private_scope"]
+        legacy_item = cfg.config["scope"]
+        groups_item = cfg.config["target_groups"]
+        users_item = cfg.config["target_users"]
+        if (
+            not isinstance(group_item, GsStrConfig)
+            or not isinstance(private_item, GsStrConfig)
+            or not isinstance(legacy_item, GsStrConfig)
+            or not isinstance(groups_item, GsListStrConfig)
+            or not isinstance(users_item, GsListStrConfig)
+        ):
+            return False
+        derived = derive_legacy_scope(snapshot.group_scope, snapshot.private_scope)
+        next_groups = list(snapshot.target_groups)
+        next_users = list(snapshot.target_users)
+        if (
+            group_item.data == snapshot.group_scope
+            and private_item.data == snapshot.private_scope
+            and legacy_item.data == derived
+            and groups_item.data == next_groups
+            and users_item.data == next_users
+        ):
+            return True
+        group_item.data = snapshot.group_scope
+        private_item.data = snapshot.private_scope
+        legacy_item.data = derived
+        groups_item.data = next_groups
+        users_item.data = next_users
+        cfg.write_config()
+        return True
 
-        Returns:
-            (是否有效, 冲突的 Persona 名称)
-            disabled/specific 总是 (True, None)
-        """
-        conflicts = self.find_conflicting_global_personas(persona_name, scope)
-        if conflicts:
-            return False, conflicts[0]
-        return True, None
+    def validate_channel_scopes(
+        self,
+        persona_name: str,
+        *,
+        group_scope: str | None = None,
+        private_scope: str | None = None,
+        legacy_scope: str | None = None,
+        takeover_conflicts: bool = False,
+    ) -> tuple[bool, str]:
+        """校验双通道或兼容旧 scope 的取值与通道全局互斥（不写盘）。"""
+        if group_scope is not None or private_scope is not None:
+            if group_scope is not None and group_scope not in CHANNEL_SCOPE_VALUES:
+                return False, f"无效的群聊启用范围: {group_scope}"
+            if private_scope is not None and private_scope not in CHANNEL_SCOPE_VALUES:
+                return False, f"无效的私聊启用范围: {private_scope}"
+            if takeover_conflicts:
+                return True, "ok"
+            err = _conflict_error(
+                self.find_channel_conflicts(persona_name, group_scope=group_scope, private_scope=private_scope)
+            )
+            return (False, err) if err else (True, "ok")
 
-    def set_scope(self, persona_name: str, scope: str) -> tuple[bool, str]:
-        """
-        设置 Persona 的启用范围
+        if legacy_scope is not None:
+            if legacy_scope not in PERSONA_SCOPE_VALUES:
+                return False, f"无效的启用范围: {legacy_scope}"
+            if takeover_conflicts:
+                return True, "ok"
+            current = read_channel_scopes(self.get_config(persona_name))
+            if derive_legacy_scope(current.group_scope, current.private_scope) == legacy_scope:
+                return True, "ok"
+            mapped = legacy_scope_to_channels(legacy_scope)
+            err = _conflict_error(
+                self.find_channel_conflicts(
+                    persona_name,
+                    group_scope=mapped.group_scope if mapped.group_scope == "all" else None,
+                    private_scope=mapped.private_scope if mapped.private_scope == "all" else None,
+                )
+            )
+            return (False, err) if err else (True, "ok")
+        return True, "ok"
 
-        会自动处理全局范围互斥
+    def set_channel_scopes(
+        self,
+        persona_name: str,
+        *,
+        group_scope: str | None = None,
+        private_scope: str | None = None,
+        takeover_conflicts: bool = False,
+    ) -> tuple[bool, str]:
+        """设置群聊/私聊通道范围，按通道独立校验全局互斥并同步派生旧 scope。"""
+        ok, err = self.validate_channel_scopes(
+            persona_name,
+            group_scope=group_scope,
+            private_scope=private_scope,
+            takeover_conflicts=takeover_conflicts,
+        )
+        if not ok:
+            return False, err
 
-        Args:
-            persona_name: Persona 名称
-            scope: 启用范围，见 ``PERSONA_SCOPE_VALUES``
+        config = self.get_config(persona_name)
+        current = read_channel_scopes(config)
+        final_group = group_scope if group_scope is not None else current.group_scope
+        final_private = private_scope if private_scope is not None else current.private_scope
 
-        Returns:
-            (是否成功, 消息)
-        """
+        released: list[tuple[StringConfig, str, str]] = []
+        if takeover_conflicts:
+            conflicts = self.find_channel_conflicts(
+                persona_name,
+                group_scope=final_group if group_scope is not None else None,
+                private_scope=final_private if private_scope is not None else None,
+            )
+            # 仅关闭冲突人格的对应通道，保留其另一通道配置
+            release_map: dict[str, set[str]] = {}
+            for name in conflicts["group"]:
+                release_map.setdefault(name, set()).add("group")
+            for name in conflicts["private"]:
+                release_map.setdefault(name, set()).add("private")
+            for other_name, channels in release_map.items():
+                other_cfg = self.get_config(other_name)
+                other_cur = read_channel_scopes(other_cfg)
+                next_g = "off" if "group" in channels else other_cur.group_scope
+                next_p = "off" if "private" in channels else other_cur.private_scope
+                if not _write_channel_scopes(other_cfg, next_g, next_p):
+                    _rollback_channel_scopes(released)
+                    return False, f"释放 '{other_name}' 通道冲突失败"
+                released.append((other_cfg, other_cur.group_scope, other_cur.private_scope))
+                logger.info(
+                    t(
+                        "log.persona.personaconfig_updated_name_channels",
+                        persona_name=other_name,
+                        group_scope=next_g,
+                        private_scope=next_p,
+                    )
+                )
+
+        if _write_channel_scopes(config, final_group, final_private):
+            logger.info(
+                t(
+                    "log.persona.personaconfig_updated_name_channels",
+                    persona_name=persona_name,
+                    group_scope=final_group,
+                    private_scope=final_private,
+                )
+            )
+            return True, "ok"
+        # 目标写入失败时回滚已释放的旧兜底，避免全系统失去通道覆盖
+        _rollback_channel_scopes(released)
+        return False, "配置写入失败"
+
+    def apply_field_updates(self, persona_name: str, updates: Mapping[str, _ConfigScalar]) -> tuple[bool, str]:
+        """一次性写入多个非通道配置项并单次落盘，避免逐键多次写盘和半写入。"""
+        if not updates:
+            return True, "ok"
+        config = self.get_config(persona_name)
+        for key, value in updates.items():
+            if key not in config.config:
+                return False, f"配置项不存在: {key}"
+            if not _apply_gsc(config.config[key], value, commit=False):
+                return False, f"配置项类型不匹配: {key}"
+        for key, value in updates.items():
+            _apply_gsc(config.config[key], value, commit=True)
+        config.write_config()
+        return True, "ok"
+
+    def set_scope(
+        self,
+        persona_name: str,
+        scope: str,
+        *,
+        takeover_conflicts: bool = False,
+    ) -> tuple[bool, str]:
+        """兼容接口：按旧单字段 scope 映射并写入双通道启用范围。"""
         if scope not in PERSONA_SCOPE_VALUES:
             return False, f"无效的启用范围: {scope}"
-
-        config = self.get_config(persona_name)
-
-        is_valid, conflict_persona = self.validate_global_uniqueness(persona_name, scope)
-        if not is_valid:
-            return False, f"无法设置为该启用范围，因为 '{conflict_persona}' 已占用全局范围"
-
-        # 设置配置
-        success = config.set_config("scope", scope)
-        if success:
-            logger.info(t("log.persona.personaconfig_updated_name_enabled", persona_name=persona_name, scope=scope))
+        # 有损投影幂等保护：旧客户端原样回传派生 scope 时不覆写双通道
+        current = read_channel_scopes(self.get_config(persona_name))
+        if derive_legacy_scope(current.group_scope, current.private_scope) == scope:
             return True, "ok"
-        else:
-            return False, "配置写入失败"
+        channels = legacy_scope_to_channels(scope)
+        ok, msg = self.set_channel_scopes(
+            persona_name,
+            group_scope=channels.group_scope,
+            private_scope=channels.private_scope,
+            takeover_conflicts=takeover_conflicts,
+        )
+        if ok:
+            logger.info(t("log.persona.personaconfig_updated_name_enabled", persona_name=persona_name, scope=scope))
+        return ok, msg
 
     def set_target_groups(self, persona_name: str, target_groups: List[str]) -> tuple[bool, str]:
-        """
-        设置 Persona 的目标群聊
+        """设置 Persona 的目标群聊列表。"""
+        cleaned = _dedupe_str_list(target_groups)
+        return self._write_field(
+            persona_name,
+            "target_groups",
+            cleaned,
+            t("log.persona.personaconfig_updated_name_target", persona_name=persona_name, target_groups=cleaned),
+        )
 
-        Args:
-            persona_name: Persona 名称
-            target_groups: 目标群聊列表
-
-        Returns:
-            (是否成功, 消息)
-        """
-        config = self.get_config(persona_name)
-
-        success = config.set_config("target_groups", target_groups)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_target",
-                    persona_name=persona_name,
-                    target_groups=target_groups,
-                )
-            )
-            return True, "ok"
-        else:
-            return False, "配置写入失败"
+    def set_target_users(self, persona_name: str, target_users: List[str]) -> tuple[bool, str]:
+        """设置 Persona 的目标私聊用户列表。"""
+        cleaned = _dedupe_str_list(target_users)
+        return self._write_field(
+            persona_name,
+            "target_users",
+            cleaned,
+            t("log.persona.personaconfig_updated_name_target_users", persona_name=persona_name, target_users=cleaned),
+        )
 
     def set_ai_mode(self, persona_name: str, ai_mode: List[str]) -> tuple[bool, str]:
-        """
-        设置 Persona 的 AI 行动模式
-
-        Args:
-            persona_name: Persona 名称
-            ai_mode: AI 行动模式列表
-
-        Returns:
-            (是否成功, 消息)
-        """
-        config = self.get_config(persona_name)
-
-        # 验证选项有效性
-        ai_mode = normalize_ai_modes(ai_mode)
-        valid_options = list(AI_MODE_OPTIONS)
-        for mode in ai_mode:
-            if mode not in valid_options:
+        """设置 Persona 的 AI 行动模式。"""
+        normalized = normalize_ai_modes(ai_mode)
+        for mode in normalized:
+            if mode not in AI_MODE_OPTIONS:
                 return False, f"无效的 AI 行动模式: {mode}"
-
-        success = config.set_config("ai_mode", ai_mode)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_ai",
-                    persona_name=persona_name,
-                    ai_mode=ai_mode,
-                )
-            )
-            return True, "ok"
-        else:
-            return False, "配置写入失败"
+        return self._write_field(
+            persona_name,
+            "ai_mode",
+            normalized,
+            t("log.persona.personaconfig_updated_name_ai", persona_name=persona_name, ai_mode=normalized),
+        )
 
     def set_autonomy_settings(self, persona_name: str, settings: AutonomySettings) -> tuple[bool, str]:
         """保存自主行动和作息。任一字段不合法就整单不写。"""
@@ -734,241 +784,154 @@ class PersonaConfigManager(ConfigSetManager):
 
     def set_aside_probability(self, persona_name: str, field: str, value: float) -> tuple[bool, str]:
         """命令补充的三种触发概率。field 是配置键，value 必须在 0 到 1。"""
-        allowed = {
-            "aside_image_probability",
-            "aside_text_probability",
-            "aside_mixed_probability",
-        }
-        if field not in allowed:
+        if field not in _ASIDE_PROB_FIELDS:
             return False, "未知的命令补充概率项"
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False, "命令补充概率必须是 0 到 1 的数字"
         number = float(value)
         if number < 0 or number > 1:
             return False, "命令补充概率必须在 0 到 1 之间"
-        config = self.get_config(persona_name)
-        success = config.set_config(field, number)
-        if not success:
-            return False, "配置写入失败"
-        logger.info(
-            t(
-                "log.persona.personaconfig_updated_aside",
-                persona_name=persona_name,
-                field=field,
-                value=number,
-            )
+        return self._write_field(
+            persona_name,
+            field,
+            number,
+            t("log.persona.personaconfig_updated_aside", persona_name=persona_name, field=field, value=number),
         )
-        return True, "ok"
 
     def set_aside_allow_tools(self, persona_name: str, allow_tools: bool) -> tuple[bool, str]:
         """命令补充能不能使用工具。"""
         if not isinstance(allow_tools, bool):
             return False, "命令补充允许工具必须是布尔值"
-        config = self.get_config(persona_name)
-        success = config.set_config("aside_allow_tools", allow_tools)
-        if not success:
-            return False, "配置写入失败"
-        logger.info(
+        return self._write_field(
+            persona_name,
+            "aside_allow_tools",
+            allow_tools,
             t(
                 "log.persona.personaconfig_updated_aside",
                 persona_name=persona_name,
                 field="aside_allow_tools",
                 value=allow_tools,
-            )
+            ),
         )
-        return True, "ok"
 
     def set_allow_meme_reply(self, persona_name: str, allow: bool) -> tuple[bool, str]:
         """这个人格能不能在回复里发表情。"""
         if not isinstance(allow, bool):
             return False, "允许表情回复必须是布尔值"
-        config = self.get_config(persona_name)
-        success = config.set_config("allow_meme_reply", allow)
-        if not success:
-            return False, "配置写入失败"
-        logger.info(t("log.persona.allow_meme_reply", persona_name=persona_name, value=allow))
-        return True, "ok"
+        return self._write_field(
+            persona_name,
+            "allow_meme_reply",
+            allow,
+            t("log.persona.allow_meme_reply", persona_name=persona_name, value=allow),
+        )
 
     def set_meme_frequency(self, persona_name: str, value: object) -> tuple[bool, str]:
         """设置表情频率（0 到 100）。0 禁用表情发送；其余档位同时派生默认发图冷却。"""
         from gsuid_core.ai_core.persona.meme_style import MEME_FREQUENCY_MAX, MEME_FREQUENCY_MIN
 
-        if isinstance(value, bool) or not isinstance(value, int):
-            return False, "表情频率必须是整数"
-        if value < MEME_FREQUENCY_MIN or value > MEME_FREQUENCY_MAX:
-            return False, f"表情频率必须在 {MEME_FREQUENCY_MIN} 到 {MEME_FREQUENCY_MAX} 之间"
-        config = self.get_config(persona_name)
-        if not config.set_config("meme_frequency", value):
-            return False, "配置写入失败"
-        logger.info(t("log.persona.meme_frequency_set", persona_name=persona_name, value=value))
-        return True, "ok"
+        parsed, err = _validate_int_range(value, "表情频率", MEME_FREQUENCY_MIN, MEME_FREQUENCY_MAX)
+        if parsed is None:
+            return False, err
+        return self._write_field(
+            persona_name,
+            "meme_frequency",
+            parsed,
+            t("log.persona.meme_frequency_set", persona_name=persona_name, value=parsed),
+        )
 
     def set_meme_send_cooldown_sec(self, persona_name: str, value: object) -> tuple[bool, str]:
         """设置表情发送冷却（秒）。0 表示跟随档位自适应，>0 为固定秒数。"""
-        if isinstance(value, bool) or not isinstance(value, int):
-            return False, "表情发送冷却必须是整数"
-        if value < 0 or value > 3600:
-            return False, "表情发送冷却必须在 0 到 3600 秒之间"
-        config = self.get_config(persona_name)
-        if not config.set_config("meme_send_cooldown_sec", value):
-            return False, "配置写入失败"
-        logger.info(t("log.persona.meme_cooldown_set", persona_name=persona_name, value=value))
-        return True, "ok"
+        parsed, err = _validate_int_range(value, "表情发送冷却", 0, 3600, unit="秒")
+        if parsed is None:
+            return False, err
+        return self._write_field(
+            persona_name,
+            "meme_send_cooldown_sec",
+            parsed,
+            t("log.persona.meme_cooldown_set", persona_name=persona_name, value=parsed),
+        )
 
     def set_inspect_interval(self, persona_name: str, inspect_interval: int) -> tuple[bool, str]:
-        """
-        设置 Persona 的定时巡检间隔
-
-        Args:
-            persona_name: Persona 名称
-            inspect_interval: 巡检间隔（分钟）
-
-        Returns:
-            (是否成功, 消息)
-        """
-        if inspect_interval not in [5, 10, 15, 30, 60]:
+        """设置 Persona 的定时巡检间隔（分钟）。"""
+        if inspect_interval not in _INSPECT_INTERVAL_VALUES:
             return False, "无效的巡检间隔，可选值: 5, 10, 15, 30, 60"
-
-        config = self.get_config(persona_name)
-
-        success = config.set_config("inspect_interval", inspect_interval)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_inspection",
-                    persona_name=persona_name,
-                    inspect_interval=inspect_interval,
-                )
-            )
-            return True, "ok"
-        else:
-            return False, "配置写入失败"
+        return self._write_field(
+            persona_name,
+            "inspect_interval",
+            inspect_interval,
+            t(
+                "log.persona.personaconfig_updated_name_inspection",
+                persona_name=persona_name,
+                inspect_interval=inspect_interval,
+            ),
+        )
 
     def set_chat_style(self, persona_name: str, chat_style: int) -> tuple[bool, str]:
         """设置说话强度。0 到 100。新会话才用新的档。"""
         from gsuid_core.ai_core.persona.chat_style import CHAT_STYLE_MAX, CHAT_STYLE_MIN
 
-        if isinstance(chat_style, bool) or not isinstance(chat_style, int):
-            return False, "说话强度必须是整数"
-        if chat_style < CHAT_STYLE_MIN or chat_style > CHAT_STYLE_MAX:
-            return False, f"说话强度必须在 {CHAT_STYLE_MIN} 到 {CHAT_STYLE_MAX} 之间"
-        config = self.get_config(persona_name)
-        if not config.set_config("chat_style", chat_style):
-            return False, "配置写入失败"
-        logger.info(
-            t(
-                "log.persona.chat_style_set",
-                persona_name=persona_name,
-                chat_style=chat_style,
-            )
+        parsed, err = _validate_int_range(chat_style, "说话强度", CHAT_STYLE_MIN, CHAT_STYLE_MAX)
+        if parsed is None:
+            return False, err
+        return self._write_field(
+            persona_name,
+            "chat_style",
+            parsed,
+            t("log.persona.chat_style_set", persona_name=persona_name, chat_style=parsed),
         )
-        return True, "ok"
 
     def set_speech_len_soft(self, persona_name: str, count: int) -> tuple[bool, str]:
         """设置建议字数。等于模板默认时，发送仍跟随说话强度。"""
         from gsuid_core.ai_core.persona.chat_style import SPEECH_LEN_MAX, SPEECH_LEN_MIN
 
-        if isinstance(count, bool) or not isinstance(count, int):
-            return False, "字数必须是整数"
-        if count < SPEECH_LEN_MIN or count > SPEECH_LEN_MAX:
-            return False, f"字数必须在 {SPEECH_LEN_MIN} 到 {SPEECH_LEN_MAX} 之间"
-        config = self.get_config(persona_name)
-        if not config.set_config("speech_len_soft", count):
-            return False, "配置写入失败"
-        logger.info(t("log.persona.speech_len_soft_set", persona_name=persona_name, count=count))
-        return True, "ok"
+        parsed, err = _validate_int_range(count, "字数", SPEECH_LEN_MIN, SPEECH_LEN_MAX)
+        if parsed is None:
+            return False, err
+        return self._write_field(
+            persona_name,
+            "speech_len_soft",
+            parsed,
+            t("log.persona.speech_len_soft_set", persona_name=persona_name, count=parsed),
+        )
 
     def set_keywords(self, persona_name: str, keywords: List[str]) -> tuple[bool, str]:
-        """
-        设置 Persona 的唤醒关键词
-
-        Args:
-            persona_name: Persona 名称
-            keywords: 唤醒关键词列表
-
-        Returns:
-            (是否成功, 消息)
-        """
-        config = self.get_config(persona_name)
-
-        success = config.set_config("keywords", keywords)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_wake",
-                    persona_name=persona_name,
-                    keywords=keywords,
-                )
-            )
-            return True, "ok"
-        else:
-            return False, "配置写入失败"
+        """设置 Persona 的唤醒关键词。"""
+        return self._write_field(
+            persona_name,
+            "keywords",
+            keywords,
+            t("log.persona.personaconfig_updated_name_wake", persona_name=persona_name, keywords=keywords),
+        )
 
     def set_enabled_tools(self, persona_name: str, enabled_tools: List[str]) -> tuple[bool, str]:
-        """设置该人格进入向量检索池的插件名单（含 * / !插件名）。
-
-        不做注册表强校验：插件可能晚于本次写入才加载，未知插件名由
-        ToolScope 在运行时自然不匹配任何工具。
-        """
-        cleaned = list(dict.fromkeys(n.strip() for n in enabled_tools if n.strip()))
-        config = self.get_config(persona_name)
-        success = config.set_config("enabled_tools", cleaned)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_enabled_tools",
-                    persona_name=persona_name,
-                    cleaned=cleaned,
-                )
-            )
-            return True, "ok"
-        return False, "配置写入失败"
+        """设置该人格进入向量检索池的插件名单（含 * / !插件名）。不做注册表强校验。"""
+        cleaned = _dedupe_str_list(enabled_tools)
+        return self._write_field(
+            persona_name,
+            "enabled_tools",
+            cleaned,
+            t("log.persona.personaconfig_updated_name_enabled_tools", persona_name=persona_name, cleaned=cleaned),
+        )
 
     def set_tool_names(self, persona_name: str, tool_names: List[str]) -> tuple[bool, str]:
-        """
-        设置 Persona 的显式工具白名单
-
-        不校验工具是否已注册：gs_agent 装配层按名查 find_tool_base，
-        未注册的名字自然跳过（插件工具可能晚于本次写入才加载）。
-
-        Args:
-            persona_name: Persona 名称
-            tool_names: 工具名列表（并入保底池，不经向量检索）
-
-        Returns:
-            (是否成功, 消息)
-        """
-        cleaned = list(dict.fromkeys(n.strip() for n in tool_names if n.strip()))
-        config = self.get_config(persona_name)
-
-        success = config.set_config("tool_names", cleaned)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_explicit",
-                    persona_name=persona_name,
-                    cleaned=cleaned,
-                )
-            )
-            return True, "ok"
-        else:
-            return False, "配置写入失败"
+        """设置 Persona 的显式工具白名单（并入保底池，不校验工具是否已注册）。"""
+        cleaned = _dedupe_str_list(tool_names)
+        return self._write_field(
+            persona_name,
+            "tool_names",
+            cleaned,
+            t("log.persona.personaconfig_updated_name_explicit", persona_name=persona_name, cleaned=cleaned),
+        )
 
     def set_capability_agents(self, persona_name: str, agents: List[str]) -> tuple[bool, str]:
         """设置该人格可委派的能力代理 node_id（含 * / !node_id）。"""
-        cleaned = list(dict.fromkeys(n.strip() for n in agents if n.strip()))
-        config = self.get_config(persona_name)
-        success = config.set_config("capability_agents", cleaned)
-        if success:
-            logger.info(
-                t(
-                    "log.persona.personaconfig_updated_name_agents",
-                    persona_name=persona_name,
-                    cleaned=cleaned,
-                )
-            )
-            return True, "ok"
-        return False, "配置写入失败"
+        cleaned = _dedupe_str_list(agents)
+        return self._write_field(
+            persona_name,
+            "capability_agents",
+            cleaned,
+            t("log.persona.personaconfig_updated_name_agents", persona_name=persona_name, cleaned=cleaned),
+        )
 
     def set_prompt_group(self, persona_name: str, group_name: str) -> tuple[bool, str]:
         """绑定该人格使用的系统提示词组。组必须已存在。"""
@@ -977,116 +940,127 @@ class PersonaConfigManager(ConfigSetManager):
         name = group_name.strip()
         if not group_exists(name):
             return False, "系统提示词组不存在"
-        config = self.get_config(persona_name)
-        success = config.set_config("prompt_group", name)
-        if success:
-            logger.info(t("log.persona.prompt_group_bound", persona_name=persona_name, group=name))
-            return True, "ok"
-        return False, "配置写入失败"
+        return self._write_field(
+            persona_name,
+            "prompt_group",
+            name,
+            t("log.persona.prompt_group_bound", persona_name=persona_name, group=name),
+        )
 
     def get_persona_for_session(self, session_id: str) -> Optional[str]:
-        """
-        根据 Session ID 获取应该使用的 Persona
-
-        Session ID 格式:
-        - 群聊: "{WS_BOT_ID}:{bot_id}:{bot_self_id}:group:{group_id}"
-        - 私聊: "{WS_BOT_ID}:{bot_id}:{bot_self_id}:private:{user_id}"
-
-        匹配规则：
-        1. 会话级 override（若存在且人格仍在）
-        2. scope=specific 且 target_groups 含该 group_id / user_id
-        3. 回退：``global``，否则群聊用 ``global_group``、私聊用 ``global_private``
-        4. 没有则返回 None
-
-        Args:
-            session_id: Session ID
-
-        Returns:
-            Persona 名称，如果没有匹配的则返回 None
-        """
+        """根据 Session ID 路由人格：HTTP 钉选 → 私聊租约 → 通道精准匹配 → 通道全局兜底。"""
         group_id: Optional[str] = None
         user_id: Optional[str] = None
         is_private_chat = False
 
-        # 解析 session_id 提取群聊 group_id 或私聊 user_id。
         parts = session_id.split(":", 4)
-        if len(parts) == 5:
-            target_type = parts[3]
-            target_id = parts[4]
-            if target_type == "group":
-                group_id = target_id
-            elif target_type == "private":
-                user_id = target_id
-                is_private_chat = True
-            else:
-                raise ValueError(f"Invalid session_id format: {session_id}")
-        else:
-            # 无法解析格式
+        if len(parts) != 5 or parts[3] not in ("group", "private"):
             raise ValueError(f"Invalid session_id format: {session_id}")
-
-        try:
-            from gsuid_core.buildin_plugins.core_command.core_ai_control.state import get_persona_override
-
-            override_persona = get_persona_override(session_id)
-            if override_persona and override_persona in self.get_all_configs():
-                return override_persona
-        except Exception:
-            pass
+        if parts[3] == "group":
+            group_id = parts[4]
+        else:
+            user_id = parts[4]
+            is_private_chat = True
 
         all_configs = self.get_all_configs()
 
-        # 私聊租约优先：主动私聊签约的人格承接后续私聊回复（回复黑洞修复）
+        if parts[0] == "HTTP_AGENT":
+            from gsuid_core.ai_core.http_agent.runtime import get_http_persona_override
+
+            override_persona = get_http_persona_override(session_id)
+            if override_persona and override_persona in all_configs:
+                return override_persona
+
+        # 私聊租约优先：主动私聊签约的人格承接后续私聊回复（私聊范围不再覆盖该用户时失效）
         if is_private_chat and user_id:
             from gsuid_core.ai_core.proactive.dm_lease import get_active_dm_lease
 
-            bot_id = parts[1] if len(parts) > 1 else ""
-            lease = get_active_dm_lease(user_id, bot_id)
+            lease = get_active_dm_lease(user_id, parts[1])
             if lease is not None and lease.persona_name in all_configs:
-                lease_cfg = all_configs[lease.persona_name]
-                if lease_cfg.get_config("scope").data != "disabled":
+                if persona_covers_session(all_configs[lease.persona_name], user_id=user_id):
                     return lease.persona_name
 
         for persona_name, config in all_configs.items():
-            scope = config.get_config("scope").data
-            target_groups = config.get_config("target_groups").data
-
-            if scope == "specific":
-                if group_id and group_id in target_groups:
+            scopes = read_channel_scopes(config)
+            if group_id and scopes.group_scope == "specific":
+                if group_id in read_target_list(config, "target_groups"):
                     return persona_name
-                if user_id and user_id in target_groups:
+            if is_private_chat and user_id and scopes.private_scope == "specific":
+                if user_id in read_target_list(config, "target_users"):
                     return persona_name
 
         return self.get_fallback_persona(is_private=is_private_chat)
 
-    def get_persona_config_dict(self, persona_name: str) -> Optional[Dict]:
-        """
-        获取指定 Persona 的配置字典（用于 API 返回）
+    def assign_target_to_persona(
+        self,
+        persona_name: str,
+        target_id: str,
+        *,
+        is_private: bool,
+    ) -> tuple[bool, str]:
+        """将群聊或私聊目标切换绑定到指定人格（等价于控制台调整目标列表）。"""
+        tid = target_id.strip()
+        if not tid:
+            return False, "未获取到当前群聊或用户 ID，无法切换人格。"
 
-        Args:
-            persona_name: Persona 名称
+        all_configs = self.get_all_configs()
+        if persona_name not in all_configs:
+            return False, f"未找到人格：{persona_name}"
 
-        Returns:
-            配置字典，如果 persona 不存在则返回 None
-        """
-        config_path = self._get_config_path(persona_name)
-        if not config_path.exists():
+        target_cfg = all_configs[persona_name]
+        target_scopes = read_channel_scopes(target_cfg)
+        if not target_scopes.is_enabled:
+            return False, f"人格「{persona_name}」当前未启用，请先在控制台启用后再切换。"
+
+        channel_scope = target_scopes.private_scope if is_private else target_scopes.group_scope
+        if channel_scope == "off":
+            channel_label = "私聊" if is_private else "群聊"
+            return False, f"人格「{persona_name}」未在{channel_label}通道启用，无法在{channel_label}中绑定。"
+
+        target_key = "target_users" if is_private else "target_groups"
+        setter = self.set_target_users if is_private else self.set_target_groups
+
+        for other_name, other_cfg in all_configs.items():
+            if other_name == persona_name:
+                continue
+            other_scopes = read_channel_scopes(other_cfg)
+            if (other_scopes.private_scope if is_private else other_scopes.group_scope) != "specific":
+                continue
+            current_other = read_target_list(other_cfg, target_key)
+            if tid in current_other:
+                ok, msg = setter(other_name, [g for g in current_other if g != tid])
+                if not ok:
+                    return False, msg
+
+        if channel_scope == "specific":
+            current_target = read_target_list(target_cfg, target_key)
+            if tid not in current_target:
+                ok, msg = setter(persona_name, [*current_target, tid])
+                if not ok:
+                    return False, msg
+
+        return True, "ok"
+
+    def get_persona_config_dict(self, persona_name: str) -> Optional[Dict[str, object]]:
+        """获取指定 Persona 的配置字典（用于 API 返回）；不存在则返回 None。"""
+        if not self._get_config_path(persona_name).exists():
             return None
 
         config = self.get_config(persona_name)
-        from gsuid_core.ai_core.persona.chat_style import (
-            DEFAULT_CHAT_STYLE,
-            stored_int,
-            speech_shape_spec,
-        )
+        from gsuid_core.ai_core.persona.chat_style import DEFAULT_CHAT_STYLE, stored_int, speech_shape_spec
         from gsuid_core.ai_core.persona.meme_style import DEFAULT_MEME_FREQUENCY
 
         shape = speech_shape_spec()
         autonomy = read_autonomy_runtime(config)
         traits = read_drive_traits(config)
+        scopes = read_channel_scopes(config)
         return {
             "ai_mode": normalize_ai_modes(list(config.get_config("ai_mode").data)),
-            "scope": config.get_config("scope").data,
-            "target_groups": config.get_config("target_groups").data,
+            "group_scope": scopes.group_scope,
+            "private_scope": scopes.private_scope,
+            "scope": derive_legacy_scope(scopes.group_scope, scopes.private_scope),
+            "target_groups": read_target_list(config, "target_groups"),
+            "target_users": read_target_list(config, "target_users"),
             "inspect_interval": config.get_config("inspect_interval").data,
             "keywords": config.get_config("keywords").data,
             "active_hours": list(autonomy.active_hours),
@@ -1122,15 +1096,7 @@ class PersonaConfigManager(ConfigSetManager):
         }
 
     def delete_persona_config(self, persona_name: str) -> bool:
-        """
-        删除 Persona 的配置文件
-
-        Args:
-            persona_name: Persona 名称
-
-        Returns:
-            是否成功删除
-        """
+        """删除 Persona 的配置文件。"""
         if persona_name in self._cache:
             del self._cache[persona_name]
 

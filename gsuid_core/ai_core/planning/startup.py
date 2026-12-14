@@ -28,14 +28,13 @@ async def init_planning() -> None:
     # 导入即注册 Kanban LLM 工具 + 落盘检索工具
     import gsuid_core.ai_core.planning.kanban_tools  # noqa: F401
     import gsuid_core.ai_core.planning.handle_resolver  # noqa: F401
-    import gsuid_core.ai_core.planning.tool_output_index  # noqa: F401
     import gsuid_core.ai_core.planning.tool_output_store  # noqa: F401
     import gsuid_core.ai_core.planning.tool_output_tools  # noqa: F401
 
     # 向统一审批中心注册 kanban_subtask 领域（插件安装审批同属此领域）
     _register_kanban_approval_category()
 
-    # 注册框架内置能力代理画像（6 个通用画像）
+    # 注册框架内置能力代理画像（5 个通用画像）
     try:
         from gsuid_core.ai_core.capability_agents.profiles import register_builtin_profiles
 
@@ -107,8 +106,10 @@ async def init_planning() -> None:
     try:
         import asyncio as _asyncio
 
-        from gsuid_core.ai_core.planning.artifact_index import ensure_artifact_collection
-        from gsuid_core.ai_core.planning.tool_output_index import ensure_tool_output_collection
+        from gsuid_core.ai_core.planning.tool_output_store import (
+            ensure_artifact_collection,
+            ensure_tool_output_collection,
+        )
 
         _asyncio.create_task(ensure_tool_output_collection())
         _asyncio.create_task(ensure_artifact_collection())
@@ -145,17 +146,6 @@ def _register_kanban_approval_category() -> None:
     from . import kanban
     from .models import AIAgentTask
 
-    def _payload_str(raw: str, key: str) -> str:
-        import json
-
-        data = json.loads(raw or "{}")
-        if not isinstance(data, dict) or key not in data:
-            return ""
-        val = data[key]
-        if isinstance(val, str):
-            return val
-        return ""
-
     async def _on_resolve(req: AIApprovalRequest, approved: bool, note: str) -> str:
         task = await AIAgentTask.get_by_id(req.ref_key)
         if task is None:
@@ -174,12 +164,6 @@ def _register_kanban_approval_category() -> None:
         if not approved:
             await kanban.approve_subtask(task, False, note)
             return f"已拒绝 #{req.short_id}。"
-        action = _payload_str(req.payload_json, "plugin_action")
-        plugin_name = _payload_str(req.payload_json, "plugin_name")
-        if action and plugin_name:
-            from gsuid_core.ai_core.buildin_tools.plugin_developer import perform_approved_install
-
-            return await perform_approved_install(task, plugin_name, action)
         from .models import AIAgentTaskLog
 
         await AIAgentTaskLog.add_log(task.id, "approval", f"主人批准：{note}"[:400])
@@ -222,12 +206,10 @@ def _schedule_artifact_ttl_cleanup() -> None:
 def _schedule_tool_output_ttl_cleanup() -> None:
     from gsuid_core.aps import scheduler
 
-    from .tool_output_store import AIToolOutputRecord
+    from .tool_output_store import AIToolOutputRecord, delete_tool_output_index
 
     async def _job2() -> None:
         try:
-            from .tool_output_index import delete_tool_output_index
-
             n, rids = await AIToolOutputRecord.delete_expired()
             if rids:
                 await delete_tool_output_index(rids)

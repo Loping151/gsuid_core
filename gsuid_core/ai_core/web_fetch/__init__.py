@@ -2,11 +2,11 @@
 Web Fetch 模块
 
 提供网页内容抓取并转换为文本格式的功能。
-支持 Jina、DeepSeek、Exa Contents 与本机 aiohttp 等多源提供方。
+支持 Jina、DeepSeek、Exa Contents、AnySearch Extract、Keenable 与本机 aiohttp 等多源提供方。
 
 注意：不同提供方返回的文本格式有所差异：
-- Jina Reader 与 local 模式返回结构化的 Markdown 文本；
-- Exa Contents 或 DeepSeek 抓取返回经过服务端清洗提取的网页正文文本（纯文本），
+- Jina Reader、Keenable Fetch 与 local 模式返回结构化的 Markdown 文本；
+- Exa Contents、AnySearch Extract 或 DeepSeek 抓取返回经过服务端清洗提取的网页正文文本，
   并不一定包含 Markdown 标记（如二级标题、超链接等）。
 调用方应按网页文本处理，勿强假设其包含 Markdown 语法结构。
 
@@ -22,8 +22,10 @@ import asyncio
 import itertools
 import threading
 from typing import Any, Dict, List, Tuple, Optional
+from urllib.parse import urljoin
+from urllib.request import getproxies
 
-import httpx
+import httpx2
 import aiohttp
 from bs4 import Comment, BeautifulSoup
 from markdownify import markdownify as md
@@ -36,7 +38,14 @@ from gsuid_core.ai_core.configs.ai_config import (
     deepseek_config,
     web_fetch_config,
 )
+from gsuid_core.ai_core.web_fetch.url_safety import (
+    PublicOnlyResolver,
+    validate_public_url_dns,
+    validate_public_url_syntax,
+)
 from gsuid_core.ai_core.web_search.exa_search import exa_fetch_markdown
+from gsuid_core.ai_core.web_search.keenable_search import keenable_fetch_markdown
+from gsuid_core.ai_core.web_search.anysearch_search import anysearch_fetch_markdown
 
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -141,11 +150,15 @@ def _normalize_fetch_provider(raw: Any) -> str:
         return "local"
     if lowered == "exa" or s == "Exa":
         return "Exa"
+    if lowered == "anysearch" or s == "AnySearch":
+        return "AnySearch"
+    if lowered == "keenable" or s == "Keenable":
+        return "Keenable"
     return "Jina"
 
 
 def _webfetch_provider() -> str:
-    """主用源：local | Jina | DeepSeek | Exa；控制台热改，无需重启。默认 Jina。"""
+    """主用源：local | Jina | DeepSeek | Exa | AnySearch | Keenable；控制台热改，无需重启。默认 Jina。"""
     raw = ai_config.get_config("webfetch_provider", "Jina").data
     return _normalize_fetch_provider(raw)
 
@@ -440,12 +453,22 @@ def _html_to_markdown(html_content: str, url: str) -> str:
     return "\n".join(cleaned_lines).strip()
 
 
+def _uses_proxy(proxy: Optional[str], trust_env: bool) -> bool:
+    if proxy:
+        return True
+    if not trust_env:
+        return False
+    env_proxies = getproxies()
+    return any(scheme in env_proxies and bool(env_proxies[scheme]) for scheme in ("http", "https", "all"))
+
+
 async def _fetch_via_local(
     url: str,
     timeout: Optional[int] = None,
     max_length: Optional[int] = None,
 ) -> str:
     """本机 aiohttp 直连 + HTML→Markdown。"""
+    await validate_public_url_dns(url)
     timeout_sec, max_md, max_dl, headers, proxy, trust_env = _resolve_runtime_settings(timeout, max_length)
 
     proxy_hint = f"proxy={proxy[:60]}" if proxy else "proxy=off"
@@ -467,49 +490,74 @@ async def _fetch_via_local(
             sock_connect=min(10, timeout_sec),
             sock_read=timeout_sec,
         )
-        async with aiohttp.ClientSession(
-            headers=headers,
-            timeout=client_timeout,
-            trust_env=trust_env,
-        ) as session:
-            async with session.get(url, proxy=proxy) as response:
-                if response.status != 200:
-                    raise ValueError(t("请求失败，状态码: {p0}，URL: {url}", p0=response.status, url=url))
-
-                content_type = response.content_type or ""
-                if "text" not in content_type and "html" not in content_type:
-                    raise ValueError(
-                        t(
-                            "不支持的内容类型: {content_type}，仅支持 HTML/文本页面",
-                            content_type=content_type,
-                        )
-                    )
-
-                cl_hdr = response.headers.get("Content-Length")
-                if cl_hdr is not None and cl_hdr.isdigit() and int(cl_hdr) > max_dl:
-                    raise ValueError(
-                        t(
-                            "响应体过大（Content-Length={cl}），上限 {max_b} 字节",
-                            cl=cl_hdr,
-                            max_b=max_dl,
-                        )
-                    )
-
-                chunks: list[bytes] = []
-                size = 0
-                async for chunk in response.content.iter_chunked(64 * 1024):
-                    size += len(chunk)
-                    if size > max_dl:
-                        raise ValueError(
-                            t(
-                                "响应体过大（已读 {size} 字节），上限 {max_b} 字节",
-                                size=size,
-                                max_b=max_dl,
+        current_url = url
+        # 直连模式在建连解析器内校验 IP 消除 DNS 重绑定 TOCTOU；显式或环境代理可能位于本机域名
+        connector = aiohttp.TCPConnector(resolver=PublicOnlyResolver()) if not _uses_proxy(proxy, trust_env) else None
+        try:
+            async with aiohttp.ClientSession(
+                headers=headers,
+                timeout=client_timeout,
+                trust_env=trust_env,
+                connector=connector,
+                connector_owner=False,
+            ) as session:
+                for _hop in range(6):
+                    async with session.get(current_url, proxy=proxy, allow_redirects=False) as response:
+                        if response.status in (301, 302, 303, 307, 308):
+                            loc = response.headers.get("Location")
+                            if not loc:
+                                raise ValueError(
+                                    t("请求失败，状态码: {p0}，URL: {url}", p0=response.status, url=current_url)
+                                )
+                            next_url = urljoin(current_url, loc)
+                            await validate_public_url_dns(next_url)
+                            current_url = next_url
+                            continue
+                        if response.status != 200:
+                            raise ValueError(
+                                t("请求失败，状态码: {p0}，URL: {url}", p0=response.status, url=current_url)
                             )
-                        )
-                    chunks.append(chunk)
-                raw = b"".join(chunks)
-                html_content = raw.decode(response.charset or "utf-8", errors="replace")
+
+                        content_type = response.content_type or ""
+                        if "text" not in content_type and "html" not in content_type:
+                            raise ValueError(
+                                t(
+                                    "不支持的内容类型: {content_type}，仅支持 HTML/文本页面",
+                                    content_type=content_type,
+                                )
+                            )
+
+                        cl_hdr = response.headers.get("Content-Length")
+                        if cl_hdr is not None and cl_hdr.isdigit() and int(cl_hdr) > max_dl:
+                            raise ValueError(
+                                t(
+                                    "响应体过大（Content-Length={cl}），上限 {max_b} 字节",
+                                    cl=cl_hdr,
+                                    max_b=max_dl,
+                                )
+                            )
+
+                        chunks: list[bytes] = []
+                        size = 0
+                        async for chunk in response.content.iter_chunked(64 * 1024):
+                            size += len(chunk)
+                            if size > max_dl:
+                                raise ValueError(
+                                    t(
+                                        "响应体过大（已读 {size} 字节），上限 {max_b} 字节",
+                                        size=size,
+                                        max_b=max_dl,
+                                    )
+                                )
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        html_content = raw.decode(response.charset or "utf-8", errors="replace")
+                        break
+                else:
+                    raise ValueError(t("重定向次数过多，URL: {url}", url=current_url))
+        finally:
+            if connector is not None:
+                await connector.close()
 
     except asyncio.TimeoutError as e:
         logger.error(t("log.ai.webfetch_network_request_url_fail", url=url, e=e))
@@ -551,6 +599,10 @@ async def _invoke_fetch_provider(
         return await _fetch_via_deepseek(url, max_md)
     if provider == "Exa":
         return await exa_fetch_markdown(url, max_md)
+    if provider == "AnySearch":
+        return await anysearch_fetch_markdown(url, max_md)
+    if provider == "Keenable":
+        return await keenable_fetch_markdown(url, max_md)
     return await _fetch_via_local(url, timeout=timeout, max_length=max_length)
 
 
@@ -562,12 +614,12 @@ async def fetch_webpage_as_markdown(
     """
     抓取指定 URL 的网页内容并转换为文本格式。
 
-    按 ``webfetch_provider`` + ``webfetch_lb_strategy`` 在 Jina / DeepSeek / Exa / local 间切换或分流。
-    配置热读，控制台修改后无需重启。
+    按 ``webfetch_provider`` + ``webfetch_lb_strategy`` 在 Jina / DeepSeek / Exa / AnySearch / Keenable / local
+    间切换或分流。配置热读，控制台修改后无需重启。
 
     注意：
-        Jina 与 local 模式输出 Markdown 格式；Exa Contents 与 DeepSeek 等提供方返回清洗后的
-        网页正文纯文本，并不保证带有 Markdown 标记。返回内容均适于模型阅读与提炼。
+        Jina 与 local 模式输出 Markdown 格式；Exa Contents、AnySearch Extract 与 DeepSeek
+        等提供方返回清洗后的网页正文纯文本，并不保证带有 Markdown 标记。返回内容均适于模型阅读与提炼。
 
     Args:
         url: 要抓取的网页 URL
@@ -580,8 +632,7 @@ async def fetch_webpage_as_markdown(
     Raises:
         ValueError: URL 无效、响应异常、网络/超时失败
     """
-    if not url.startswith(("http://", "https://")):
-        raise ValueError(t("无效的 URL: {url}，必须以 http:// 或 https:// 开头", url=url))
+    validate_public_url_syntax(url)
 
     _, max_md, _, _, _, _ = _resolve_runtime_settings(timeout, max_length)
 
@@ -606,7 +657,7 @@ async def fetch_webpage_as_markdown(
                     )
                 )
             return result
-        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError, OSError, httpx.HTTPError) as e:
+        except (ValueError, aiohttp.ClientError, asyncio.TimeoutError, OSError, httpx2.HTTPError) as e:
             errors.append(f"{provider}: {e}")
             logger.warning(
                 t(
@@ -626,4 +677,11 @@ async def fetch_webpage_as_markdown(
     raise ValueError(t("网页抓取全部源失败: {p0}", p0=detail))
 
 
-__all__ = ["fetch_webpage_as_markdown", "DEFAULT_TIMEOUT", "MAX_CONTENT_LENGTH"]
+__all__ = [
+    "PublicOnlyResolver",
+    "fetch_webpage_as_markdown",
+    "validate_public_url_syntax",
+    "validate_public_url_dns",
+    "DEFAULT_TIMEOUT",
+    "MAX_CONTENT_LENGTH",
+]

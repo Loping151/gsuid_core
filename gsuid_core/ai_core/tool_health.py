@@ -82,16 +82,21 @@ _FROZEN_CALLS: Dict[str, int] = {}
 
 def frozen_tool_message(tool_name: str) -> str:
     """冻结期的统一短路文案（不泄漏内部机制，给模型换路指引）。"""
-    return f"⚠️ {tool_name} 已临时停用（连续失败，稍后自动恢复）。请换其他工具；不要再硬调这个工具。"
+    return f"⚠️ {tool_name} 已临时停用（连续失败已暂时熔断，稍后自动恢复）。请换其他工具；不要再硬调这个工具。"
 
 
 async def frozen_tool_reply(tool_name: str, extra: Dict[str, Any], need: str) -> str:
     """第 1 次只回停用；第 2 次框架代查替代，无命中则登记缺口并止损。"""
-    n = _FROZEN_CALLS.get(tool_name, 0) + 1
+    _ = extra
+    n = _FROZEN_CALLS[tool_name] + 1 if tool_name in _FROZEN_CALLS else 1
     _FROZEN_CALLS[tool_name] = n
     base = frozen_tool_message(tool_name)
     if n < 2:
         return base + "可用 find_tools 找替代。"
+    from gsuid_core.ai_core.rag.base import client, embedding_model
+
+    if client is None or embedding_model is None:
+        return base
     from gsuid_core.ai_core.rag.tools import search_tools_with_entity_routing
 
     query = (need or tool_name).strip() or tool_name
@@ -131,3 +136,19 @@ def get_tool_health_snapshot(limit: int = 30) -> list[dict[str, object]]:
             }
         )
     return items
+
+
+# 有持久实体才该进池的族：核内种子不闭合同族（避免闲聊/旁观提前挂上变更工具）。
+STATE_DRIVEN_FAMILY_DOMAINS: frozenset[str] = frozenset({"长期任务编排", "产物", "定时任务", "结构化记录"})
+
+
+async def user_has_active_schedules(user_id: str) -> bool:
+    """用户是否存在未完成(pending/paused)的定时任务。"""
+    from gsuid_core.ai_core.scheduled_task.models import AIScheduledTask
+
+    rows = await AIScheduledTask.select_rows(user_id=user_id)
+    for row in rows or []:
+        task = row if isinstance(row, AIScheduledTask) else AIScheduledTask(**row)
+        if task.status in ("pending", "paused"):
+            return True
+    return False

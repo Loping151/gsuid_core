@@ -16,15 +16,14 @@ AI Core Statistics 数据库模型
 """
 
 import time
-from typing import Any, List, Optional
+from typing import List, Optional
 from datetime import datetime
+from dataclasses import dataclass
 
 from sqlmodel import Field, col, and_, select
-from sqlalchemy import Index, UniqueConstraint
+from sqlalchemy import Index, UniqueConstraint, func, select as sa_select, distinct
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from gsuid_core.i18n import t
-from gsuid_core.logger import logger
 from gsuid_core.utils.database.base_models import BaseIDModel, with_session, with_read_session
 
 
@@ -130,7 +129,7 @@ class AIDailyStatistics(BaseIDModel, table=True):
         date: str,
     ) -> Optional["AIDailyStatistics"]:
         """获取指定日期的统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return result.scalars().first()
 
@@ -151,7 +150,7 @@ class AIDailyStatistics(BaseIDModel, table=True):
 
         老库的索引和列由 `startup.exec_list` 补（create_all 只建新表）。
         """
-        stmt = select(cls).where(and_(cls.date >= start_date, cls.date <= end_date)).order_by(col(cls.date))
+        stmt = select(cls).where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date)).order_by(col(cls.date))
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
@@ -161,27 +160,26 @@ class AIDailyStatistics(BaseIDModel, table=True):
         cls,
         session: AsyncSession,
         date: str,
-        **kwargs,
+        **kwargs: int | float | str | datetime | None,
     ) -> bool:
-        """创建或更新每日统计数据"""
-        try:
-            existing = await cls.get_daily_stats(date)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date},
-                    update_data={**kwargs, "updated_at": int(time.time())},
-                )
-            else:
-                await cls.full_insert_data(
-                    date=date,
-                    created_at=int(time.time()),
-                    updated_at=int(time.time()),
-                    **kwargs,
-                )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aidailystatistics_update_statistics", e=e))
-            return False
+        """创建或更新每日统计数据（同 session 直接读写，异常交由 @with_session 回滚与重试）。"""
+        stmt = select(cls).where(col(cls.date) == date)
+        existing = (await session.execute(stmt)).scalars().first()
+        now = int(time.time())
+        if existing is not None:
+            for field_name, field_val in kwargs.items():
+                if field_name in cls.model_fields:
+                    setattr(existing, field_name, field_val)
+            existing.updated_at = now
+            session.add(existing)
+        else:
+            row = cls(date=date, created_at=now, updated_at=now)
+            for field_name, field_val in kwargs.items():
+                if field_name in cls.model_fields:
+                    setattr(row, field_name, field_val)
+            session.add(row)
+        await session.flush()
+        return True
 
 
 class AITokenUsageByType(BaseIDModel, table=True):
@@ -200,21 +198,22 @@ class AITokenUsageByType(BaseIDModel, table=True):
     output_tokens: int = Field(default=0, title="输出Token")
     cache_read_tokens: int = Field(default=0, title="缓存读取Token")
     cache_write_tokens: int = Field(default=0, title="缓存写入Token")
+    request_count: int = Field(default=0, title="请求次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AITokenUsageByType"]:
         """获取指定日期的统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_type(
         cls,
         session: AsyncSession,
@@ -224,8 +223,8 @@ class AITokenUsageByType(BaseIDModel, table=True):
         """获取指定类型在某日的统计"""
         stmt = select(cls).where(
             and_(
-                cls.date == date,
-                cls.chat_type == chat_type,
+                col(cls.date) == date,
+                col(cls.chat_type) == chat_type,
             )
         )
         result = await session.execute(stmt)
@@ -246,7 +245,7 @@ class AITokenUsageByType(BaseIDModel, table=True):
         由调用方按 date 分组。date 上有 (date, chat_type) 唯一约束（自带索引），
         字符串日期的字典序即时间序，BETWEEN 直接走索引。
         """
-        stmt = select(cls).where(and_(cls.date >= start_date, cls.date <= end_date)).order_by(col(cls.date))
+        stmt = select(cls).where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date)).order_by(col(cls.date))
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
@@ -261,33 +260,32 @@ class AITokenUsageByType(BaseIDModel, table=True):
         output_tokens: int,
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
+        request_count: int = 1,
     ) -> bool:
-        """创建或更新 Token 使用统计"""
-        try:
-            existing = await cls.get_by_type(date, chat_type)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date, "chat_type": chat_type},
-                    update_data={
-                        "input_tokens": existing.input_tokens + input_tokens,
-                        "output_tokens": existing.output_tokens + output_tokens,
-                        "cache_read_tokens": existing.cache_read_tokens + cache_read_tokens,
-                        "cache_write_tokens": existing.cache_write_tokens + cache_write_tokens,
-                    },
-                )
-            else:
-                await cls.full_insert_data(
+        """创建或更新 Token 使用统计（同 session 直接读写）。"""
+        stmt = select(cls).where(and_(col(cls.date) == date, col(cls.chat_type) == chat_type))
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.input_tokens += input_tokens
+            existing.output_tokens += output_tokens
+            existing.cache_read_tokens += cache_read_tokens
+            existing.cache_write_tokens += cache_write_tokens
+            existing.request_count = (existing.request_count or 0) + request_count
+            session.add(existing)
+        else:
+            session.add(
+                cls(
                     date=date,
                     chat_type=chat_type,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     cache_read_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
+                    request_count=request_count,
                 )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aitokenusagebytype_update_token_usage", e=e))
-            return False
+            )
+        await session.flush()
+        return True
 
 
 class AITokenUsageByModel(BaseIDModel, table=True):
@@ -308,14 +306,14 @@ class AITokenUsageByModel(BaseIDModel, table=True):
     cache_write_tokens: int = Field(default=0, title="缓存写入Token")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AITokenUsageByModel"]:
         """获取指定日期的统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all()) or []
 
@@ -331,12 +329,12 @@ class AITokenUsageByModel(BaseIDModel, table=True):
 
         Why: 同 AITokenUsageByType.get_data_between —— 区间看板一次查完，调用方按 date 分组。
         """
-        stmt = select(cls).where(and_(cls.date >= start_date, cls.date <= end_date)).order_by(col(cls.date))
+        stmt = select(cls).where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date)).order_by(col(cls.date))
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_model(
         cls,
         session: AsyncSession,
@@ -344,12 +342,7 @@ class AITokenUsageByModel(BaseIDModel, table=True):
         model_name: str,
     ) -> Optional["AITokenUsageByModel"]:
         """获取指定模型在某日的统计"""
-        stmt = select(cls).where(
-            and_(
-                cls.date == date,
-                cls.model_name == model_name,
-            )
-        )
+        stmt = select(cls).where(and_(col(cls.date) == date, col(cls.model_name) == model_name))
         result = await session.execute(stmt)
         return result.scalars().first()
 
@@ -365,21 +358,18 @@ class AITokenUsageByModel(BaseIDModel, table=True):
         cache_read_tokens: int = 0,
         cache_write_tokens: int = 0,
     ) -> bool:
-        """创建或更新 Token 使用统计"""
-        try:
-            existing = await cls.get_by_model(date, model_name)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date, "model_name": model_name},
-                    update_data={
-                        "input_tokens": existing.input_tokens + input_tokens,
-                        "output_tokens": existing.output_tokens + output_tokens,
-                        "cache_read_tokens": existing.cache_read_tokens + cache_read_tokens,
-                        "cache_write_tokens": existing.cache_write_tokens + cache_write_tokens,
-                    },
-                )
-            else:
-                await cls.full_insert_data(
+        """创建或更新 Token 使用统计（同 session 直接读写）。"""
+        stmt = select(cls).where(and_(col(cls.date) == date, col(cls.model_name) == model_name))
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.input_tokens += input_tokens
+            existing.output_tokens += output_tokens
+            existing.cache_read_tokens += cache_read_tokens
+            existing.cache_write_tokens += cache_write_tokens
+            session.add(existing)
+        else:
+            session.add(
+                cls(
                     date=date,
                     model_name=model_name,
                     input_tokens=input_tokens,
@@ -387,10 +377,23 @@ class AITokenUsageByModel(BaseIDModel, table=True):
                     cache_read_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
                 )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aitokenusagebymodel_update_token_usage", e=e))
-            return False
+            )
+        await session.flush()
+        return True
+
+
+@dataclass(frozen=True)
+class ActivityPeriodSummary:
+    """时间窗内的群组或个人活跃聚合结果（纯 SQL 汇总）。"""
+
+    min_date: str
+    max_date: str
+    active_days: int
+    active_users: int
+    total_messages: int
+    total_ai_interactions: int
+    monthly_totals: list[tuple[str, int, int]]
+    top_users: list[tuple[str, int, int]]
 
 
 class AIGroupUserActivityStats(BaseIDModel, table=True):
@@ -410,7 +413,7 @@ class AIGroupUserActivityStats(BaseIDModel, table=True):
     message_count: int = Field(default=0, title="消息总数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_user(
         cls,
         session: AsyncSession,
@@ -421,25 +424,130 @@ class AIGroupUserActivityStats(BaseIDModel, table=True):
         """获取指定用户在某日的统计"""
         stmt = select(cls).where(
             and_(
-                cls.date == date,
-                cls.group_id == group_id,
-                cls.user_id == user_id,
+                col(cls.date) == date,
+                col(cls.group_id) == group_id,
+                col(cls.user_id) == user_id,
             )
         )
         result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIGroupUserActivityStats"]:
         """获取指定日期的所有活跃统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all()) or []
+
+    @classmethod
+    @with_read_session
+    async def get_top_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        limit: int = 50,
+        exclude_date: str | None = None,
+    ) -> list[tuple[str, str, int, int]]:
+        """闭区间内按群组/用户聚合活跃排行（SQL GROUP BY，避免全表回传）。"""
+        ai_sum = func.sum(col(cls.ai_interaction_count))
+        msg_sum = func.sum(col(cls.message_count))
+        conditions = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if exclude_date is not None:
+            conditions.append(col(cls.date) != exclude_date)
+        stmt = (
+            select(col(cls.group_id), col(cls.user_id), ai_sum, msg_sum)
+            .where(and_(*conditions))
+            .group_by(col(cls.group_id), col(cls.user_id))
+            .order_by(ai_sum.desc(), msg_sum.desc())
+            .limit(max(1, limit))
+        )
+        result = await session.execute(stmt)
+        rows: list[tuple[str, str, int, int]] = []
+        for group_id, user_id, ai_cnt, msg_cnt in result.all():
+            rows.append((str(group_id or ""), str(user_id or ""), int(ai_cnt or 0), int(msg_cnt or 0)))
+        return rows
+
+    @classmethod
+    @with_read_session
+    async def get_period_summary(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        *,
+        group_id: str = "",
+        user_id: str = "",
+        top_n: int = 10,
+    ) -> ActivityPeriodSummary:
+        """闭区间内按群组或个人做纯 SQL 周期汇总（覆盖区间、按月趋势与活跃榜）。"""
+        if not group_id and not user_id:
+            return ActivityPeriodSummary("", "", 0, 0, 0, 0, [], [])
+        conds = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if group_id:
+            conds.append(col(cls.group_id) == group_id)
+        if user_id:
+            conds.append(col(cls.user_id) == user_id)
+
+        tot_stmt = sa_select(
+            func.min(col(cls.date)),
+            func.max(col(cls.date)),
+            func.count(distinct(col(cls.date))),
+            func.count(distinct(col(cls.user_id))),
+            func.coalesce(func.sum(col(cls.message_count)), 0),
+            func.coalesce(func.sum(col(cls.ai_interaction_count)), 0),
+        ).where(and_(*conds))
+        tot_row = (await session.execute(tot_stmt)).first()
+        if tot_row is None or not tot_row[0]:
+            return ActivityPeriodSummary("", "", 0, 0, 0, 0, [], [])
+
+        month_col = func.substr(col(cls.date), 1, 7)
+        month_stmt = (
+            select(
+                month_col,
+                func.coalesce(func.sum(col(cls.message_count)), 0),
+                func.coalesce(func.sum(col(cls.ai_interaction_count)), 0),
+            )
+            .where(and_(*conds))
+            .group_by(month_col)
+            .order_by(month_col.asc())
+        )
+        monthly: list[tuple[str, int, int]] = [
+            (str(m or ""), int(mc or 0), int(ac or 0)) for m, mc, ac in (await session.execute(month_stmt)).all() if m
+        ]
+
+        top_users: list[tuple[str, int, int]] = []
+        if group_id and not user_id and top_n > 0:
+            msg_sum = func.coalesce(func.sum(col(cls.message_count)), 0)
+            ai_sum = func.coalesce(func.sum(col(cls.ai_interaction_count)), 0)
+            top_stmt = (
+                select(col(cls.user_id), msg_sum, ai_sum)
+                .where(and_(*conds))
+                .group_by(col(cls.user_id))
+                .order_by(msg_sum.desc(), ai_sum.desc())
+                .limit(top_n)
+            )
+            top_users = [
+                (str(uid or ""), int(mc or 0), int(ac or 0))
+                for uid, mc, ac in (await session.execute(top_stmt)).all()
+                if uid
+            ]
+
+        return ActivityPeriodSummary(
+            min_date=str(tot_row[0] or ""),
+            max_date=str(tot_row[1] or ""),
+            active_days=int(tot_row[2] or 0),
+            active_users=int(tot_row[3] or 0),
+            total_messages=int(tot_row[4] or 0),
+            total_ai_interactions=int(tot_row[5] or 0),
+            monthly_totals=monthly,
+            top_users=top_users,
+        )
 
     @classmethod
     @with_session
@@ -452,29 +560,27 @@ class AIGroupUserActivityStats(BaseIDModel, table=True):
         ai_interaction_count: int = 0,
         message_count: int = 0,
     ) -> bool:
-        """创建或更新活跃统计"""
-        try:
-            existing = await cls.get_by_user(date, group_id, user_id)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date, "group_id": group_id, "user_id": user_id},
-                    update_data={
-                        "ai_interaction_count": existing.ai_interaction_count + ai_interaction_count,
-                        "message_count": existing.message_count + message_count,
-                    },
-                )
-            else:
-                await cls.full_insert_data(
+        """创建或更新活跃统计（同 session 直接读写）。"""
+        stmt = select(cls).where(
+            and_(col(cls.date) == date, col(cls.group_id) == group_id, col(cls.user_id) == user_id)
+        )
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.ai_interaction_count += ai_interaction_count
+            existing.message_count += message_count
+            session.add(existing)
+        else:
+            session.add(
+                cls(
                     date=date,
                     group_id=group_id,
                     user_id=user_id,
                     ai_interaction_count=ai_interaction_count,
                     message_count=message_count,
                 )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aigroupuseractivitys_update_activity_statistics", e=e))
-            return False
+            )
+        await session.flush()
+        return True
 
 
 class AIHeartbeatMetrics(BaseIDModel, table=True):
@@ -493,7 +599,7 @@ class AIHeartbeatMetrics(BaseIDModel, table=True):
     should_not_speak_count: int = Field(default=0, title="不应该发言次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_group(
         cls,
         session: AsyncSession,
@@ -501,26 +607,67 @@ class AIHeartbeatMetrics(BaseIDModel, table=True):
         group_id: str,
     ) -> Optional["AIHeartbeatMetrics"]:
         """获取指定群组在某日的统计"""
-        stmt = select(cls).where(
-            and_(
-                cls.date == date,
-                cls.group_id == group_id,
-            )
-        )
+        stmt = select(cls).where(and_(col(cls.date) == date, col(cls.group_id) == group_id))
         result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIHeartbeatMetrics"]:
         """获取指定日期的所有 Heartbeat 统计数据"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def get_daily_totals_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+    ) -> list[tuple[str, int, int]]:
+        """闭区间内按日聚合 Heartbeat 发言/静默次数（每日至多一行）。"""
+        stmt = (
+            select(
+                col(cls.date),
+                func.sum(col(cls.should_speak_count)),
+                func.sum(col(cls.should_not_speak_count)),
+            )
+            .where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date))
+            .group_by(col(cls.date))
+            .order_by(col(cls.date).asc())
+        )
+        result = await session.execute(stmt)
+        return [(str(d or ""), int(s or 0), int(ns or 0)) for d, s, ns in result.all()]
+
+    @classmethod
+    @with_read_session
+    async def get_group_totals_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+        exclude_date: str | None = None,
+    ) -> list[tuple[str, int, int]]:
+        """闭区间内按群组聚合 Heartbeat 巡检计数。"""
+        speak_sum = func.sum(col(cls.should_speak_count))
+        quiet_sum = func.sum(col(cls.should_not_speak_count))
+        conditions = [col(cls.date) >= start_date, col(cls.date) <= end_date]
+        if exclude_date is not None:
+            conditions.append(col(cls.date) != exclude_date)
+        stmt = (
+            select(col(cls.group_id), speak_sum, quiet_sum)
+            .where(and_(*conditions))
+            .group_by(col(cls.group_id))
+            .order_by((speak_sum + quiet_sum).desc())
+        )
+        result = await session.execute(stmt)
+        return [(str(g or ""), int(s or 0), int(ns or 0)) for g, s, ns in result.all()]
 
     @classmethod
     @with_session
@@ -531,30 +678,26 @@ class AIHeartbeatMetrics(BaseIDModel, table=True):
         group_id: str,
         should_speak: bool,
     ) -> bool:
-        """创建或更新 Heartbeat 决策统计"""
-        try:
-            existing = await cls.get_by_group(date, group_id)
-            if existing:
-                update_data = {}
-                if should_speak:
-                    update_data["should_speak_count"] = existing.should_speak_count + 1
-                else:
-                    update_data["should_not_speak_count"] = existing.should_not_speak_count + 1
-                await cls.update_data_by_data(
-                    select_data={"date": date, "group_id": group_id},
-                    update_data=update_data,
-                )
+        """创建或更新 Heartbeat 决策统计（同 session 直接读写）。"""
+        stmt = select(cls).where(and_(col(cls.date) == date, col(cls.group_id) == group_id))
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            if should_speak:
+                existing.should_speak_count += 1
             else:
-                await cls.full_insert_data(
+                existing.should_not_speak_count += 1
+            session.add(existing)
+        else:
+            session.add(
+                cls(
                     date=date,
                     group_id=group_id,
                     should_speak_count=1 if should_speak else 0,
                     should_not_speak_count=1 if not should_speak else 0,
                 )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aiheartbeatmetrics_update_heartbeat_decision_fai", e=e))
-            return False
+            )
+        await session.flush()
+        return True
 
 
 class AIRAGMissStatistics(BaseIDModel, table=True):
@@ -573,48 +716,58 @@ class AIRAGMissStatistics(BaseIDModel, table=True):
     miss_count: int = Field(default=0, title="未命中次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(cls, session: AsyncSession, date: str) -> Optional["AIRAGMissStatistics"]:
         """获取指定日期的统计"""
-        stmt = select(cls).where(and_(cls.date == date))
+        stmt = select(cls).where(col(cls.date) == date)
         result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
+    @with_read_session
+    async def get_data_between(
+        cls,
+        session: AsyncSession,
+        start_date: str,
+        end_date: str,
+    ) -> list["AIRAGMissStatistics"]:
+        """闭区间内按日 RAG 命中/未命中统计（走 idx_airagmissstatistics_date）。"""
+        stmt = (
+            select(cls)
+            .where(and_(col(cls.date) >= start_date, col(cls.date) <= end_date))
+            .order_by(col(cls.date).asc())
+        )
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
     @with_session
     async def upsert_rag_miss(cls, session: AsyncSession, date: str) -> bool:
-        """创建或更新 RAG 未命中统计（仅增加 miss 计数）"""
-        try:
-            existing = await cls.get_daily_data(date)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date},
-                    update_data={"miss_count": existing.miss_count + 1},
-                )
-            else:
-                await cls.full_insert_data(date=date, miss_count=1)
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.airagmissstatistics_update_rag_miss_fail", e=e))
-            return False
+        """创建或更新 RAG 未命中统计（同 session 直接读写）。"""
+        stmt = select(cls).where(col(cls.date) == date)
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.miss_count += 1
+            session.add(existing)
+        else:
+            session.add(cls(date=date, miss_count=1))
+        await session.flush()
+        return True
 
     @classmethod
     @with_session
     async def upsert_rag_stats(cls, session: AsyncSession, date: str, hit_count: int, miss_count: int) -> bool:
-        """创建或更新 RAG 统计数据（设置绝对值）"""
-        try:
-            existing = await cls.get_daily_data(date)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"date": date},
-                    update_data={"hit_count": hit_count, "miss_count": miss_count},
-                )
-            else:
-                await cls.full_insert_data(date=date, hit_count=hit_count, miss_count=miss_count)
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.airagmissstatistics_update_rag_statistics", e=e))
-            return False
+        """创建或更新 RAG 统计数据（同 session 直接读写）。"""
+        stmt = select(cls).where(col(cls.date) == date)
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.hit_count = hit_count
+            existing.miss_count = miss_count
+            session.add(existing)
+        else:
+            session.add(cls(date=date, hit_count=hit_count, miss_count=miss_count))
+        await session.flush()
+        return True
 
 
 class AIRAGDocumentStatistics(BaseIDModel, table=True):
@@ -628,15 +781,15 @@ class AIRAGDocumentStatistics(BaseIDModel, table=True):
     hit_count: int = Field(default=0, title="命中次数")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_by_document(cls, session: AsyncSession, document_name: str) -> Optional["AIRAGDocumentStatistics"]:
         """获取指定文档的统计"""
-        stmt = select(cls).where(cls.document_name == document_name)
+        stmt = select(cls).where(col(cls.document_name) == document_name)
         result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_all_data(cls, session: AsyncSession) -> list["AIRAGDocumentStatistics"]:
         """获取所有文档统计"""
         stmt = select(cls)
@@ -646,38 +799,30 @@ class AIRAGDocumentStatistics(BaseIDModel, table=True):
     @classmethod
     @with_session
     async def upsert_rag_hit(cls, session: AsyncSession, document_name: str) -> bool:
-        """创建或更新 RAG 命中统计（仅增加计数）"""
-        try:
-            existing = await cls.get_by_document(document_name)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"document_name": document_name},
-                    update_data={"hit_count": existing.hit_count + 1},
-                )
-            else:
-                await cls.full_insert_data(document_name=document_name, hit_count=1)
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.airagdocumentstatist_update_rag_hit_fail", e=e))
-            return False
+        """创建或更新 RAG 命中统计（同 session 直接读写，避免嵌套写锁死锁）。"""
+        stmt = select(cls).where(col(cls.document_name) == document_name)
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.hit_count += 1
+            session.add(existing)
+        else:
+            session.add(cls(document_name=document_name, hit_count=1))
+        await session.flush()
+        return True
 
     @classmethod
     @with_session
     async def upsert_rag_hit_count(cls, session: AsyncSession, document_name: str, hit_count: int) -> bool:
-        """创建或更新 RAG 命中统计（设置绝对值）"""
-        try:
-            existing = await cls.get_by_document(document_name)
-            if existing:
-                await cls.update_data_by_data(
-                    select_data={"document_name": document_name},
-                    update_data={"hit_count": hit_count},
-                )
-            else:
-                await cls.full_insert_data(document_name=document_name, hit_count=hit_count)
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.airagdocumentstatist_update_rag_hit_fail", e=e))
-            return False
+        """创建或更新 RAG 命中统计绝对值（同 session 直接读写，避免嵌套写锁死锁）。"""
+        stmt = select(cls).where(col(cls.document_name) == document_name)
+        existing = (await session.execute(stmt)).scalars().first()
+        if existing is not None:
+            existing.hit_count = hit_count
+            session.add(existing)
+        else:
+            session.add(cls(document_name=document_name, hit_count=hit_count))
+        await session.flush()
+        return True
 
 
 class AIHourlyPerformance(BaseIDModel, table=True):
@@ -721,7 +866,7 @@ class AIHourlyPerformance(BaseIDModel, table=True):
     updated_at: int = Field(default=0, title="更新时间戳")
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_hourly_data(
         cls,
         session: AsyncSession,
@@ -733,29 +878,29 @@ class AIHourlyPerformance(BaseIDModel, table=True):
         """获取指定日期-小时-提供商-模型的统计"""
         stmt = select(cls).where(
             and_(
-                cls.date == date,
-                cls.hour == hour,
-                cls.provider == provider,
-                cls.model_name == model_name,
+                col(cls.date) == date,
+                col(cls.hour) == hour,
+                col(cls.provider) == provider,
+                col(cls.model_name) == model_name,
             )
         )
         result = await session.execute(stmt)
         return result.scalars().first()
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_daily_data(
         cls,
         session: AsyncSession,
         date: str,
     ) -> list["AIHourlyPerformance"]:
         """获取指定日期的所有小时统计数据"""
-        stmt = select(cls).where(cls.date == date).order_by(col(cls.hour).asc())
+        stmt = select(cls).where(col(cls.date) == date).order_by(col(cls.hour).asc())
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
     @classmethod
-    @with_session
+    @with_read_session
     async def get_range_data(
         cls,
         session: AsyncSession,
@@ -767,8 +912,8 @@ class AIHourlyPerformance(BaseIDModel, table=True):
             select(cls)
             .where(
                 and_(
-                    cls.date >= start_date,
-                    cls.date <= end_date,
+                    col(cls.date) >= start_date,
+                    col(cls.date) <= end_date,
                 )
             )
             .order_by(col(cls.date).asc(), col(cls.hour).asc())
@@ -806,47 +951,40 @@ class AIHourlyPerformance(BaseIDModel, table=True):
         计数与总和累加，min/max 取两侧极值。调用方负责在成功后清空对应增量，
         否则增量语义会重复累加。
         """
-        try:
-            existing = await cls.get_hourly_data(date, hour, provider, model_name)
-            if existing:
-                update_data: dict[str, Any] = {
-                    "request_count": existing.request_count + request_count,
-                    "input_tokens": existing.input_tokens + input_tokens,
-                    "output_tokens": existing.output_tokens + output_tokens,
-                    "cache_read_tokens": existing.cache_read_tokens + cache_read_tokens,
-                    "cache_write_tokens": existing.cache_write_tokens + cache_write_tokens,
-                    "tool_call_count": existing.tool_call_count + tool_call_count,
-                    "updated_at": int(time.time()),
-                }
-                # TTFT 合并：以 sample_count == 0 判定已有行是否有有效样本
-                if ttft_sample_count > 0:
-                    update_data["ttft_min_ms"] = (
-                        ttft_min_ms if existing.ttft_sample_count == 0 else min(existing.ttft_min_ms, ttft_min_ms)
-                    )
-                    update_data["ttft_max_ms"] = max(existing.ttft_max_ms, ttft_max_ms)
-                    update_data["ttft_sum_ms"] = existing.ttft_sum_ms + ttft_sum_ms
-                    update_data["ttft_sample_count"] = existing.ttft_sample_count + ttft_sample_count
-                # TPS 合并
-                if tps_sample_count > 0:
-                    update_data["tps_min"] = (
-                        tps_min if existing.tps_sample_count == 0 else min(existing.tps_min, tps_min)
-                    )
-                    update_data["tps_max"] = max(existing.tps_max, tps_max)
-                    update_data["tps_sum"] = existing.tps_sum + tps_sum
-                    update_data["tps_sample_count"] = existing.tps_sample_count + tps_sample_count
-
-                await cls.update_data_by_data(
-                    select_data={
-                        "date": date,
-                        "hour": hour,
-                        "provider": provider,
-                        "model_name": model_name,
-                    },
-                    update_data=update_data,
+        stmt = select(cls).where(
+            and_(
+                col(cls.date) == date,
+                col(cls.hour) == hour,
+                col(cls.provider) == provider,
+                col(cls.model_name) == model_name,
+            )
+        )
+        existing = (await session.execute(stmt)).scalars().first()
+        now = int(time.time())
+        if existing is not None:
+            existing.request_count += request_count
+            existing.input_tokens += input_tokens
+            existing.output_tokens += output_tokens
+            existing.cache_read_tokens += cache_read_tokens
+            existing.cache_write_tokens += cache_write_tokens
+            existing.tool_call_count += tool_call_count
+            existing.updated_at = now
+            if ttft_sample_count > 0:
+                existing.ttft_min_ms = (
+                    ttft_min_ms if existing.ttft_sample_count == 0 else min(existing.ttft_min_ms, ttft_min_ms)
                 )
-            else:
-                now = int(time.time())
-                await cls.full_insert_data(
+                existing.ttft_max_ms = max(existing.ttft_max_ms, ttft_max_ms)
+                existing.ttft_sum_ms += ttft_sum_ms
+                existing.ttft_sample_count += ttft_sample_count
+            if tps_sample_count > 0:
+                existing.tps_min = tps_min if existing.tps_sample_count == 0 else min(existing.tps_min, tps_min)
+                existing.tps_max = max(existing.tps_max, tps_max)
+                existing.tps_sum += tps_sum
+                existing.tps_sample_count += tps_sample_count
+            session.add(existing)
+        else:
+            session.add(
+                cls(
                     date=date,
                     hour=hour,
                     provider=provider,
@@ -868,7 +1006,6 @@ class AIHourlyPerformance(BaseIDModel, table=True):
                     created_at=now,
                     updated_at=now,
                 )
-            return True
-        except Exception as e:
-            logger.exception(t("log.ai.aihourlyperformance_update_hourly_performance_fa", e=e))
-            return False
+            )
+        await session.flush()
+        return True

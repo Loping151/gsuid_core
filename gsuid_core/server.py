@@ -9,7 +9,7 @@ import importlib
 import subprocess
 import importlib.util
 from types import ModuleType
-from typing import Any, Set, Dict, List, Tuple, Union, Literal, TypeVar, Callable, Optional, overload
+from typing import Any, Set, Dict, List, Tuple, Union, TypeVar, Callable, Optional, overload
 from pathlib import Path
 from importlib import metadata
 from itertools import groupby
@@ -38,6 +38,21 @@ from gsuid_core.i18n import t, discover_and_register_plugin_locales
 from gsuid_core.config import core_config, plugin_config_store
 from gsuid_core.logger import logger, hl_plugin
 from gsuid_core.gs_logger import GsLogger
+from gsuid_core.plugin_registry import (
+    PluginScope,
+    PluginDepSpec,
+    PluginKindMeta,
+    max_min_version,
+    plugin_registry,
+    plugin_alias_keys,
+    scan_disk_plugins,
+    read_plugin_manifest,
+    is_valid_plugin_entry,
+    read_meta_plugin_info,
+    compare_plugin_version,
+    is_loadable_plugin_dir,
+)
+from gsuid_core.plugin_package_finder import install_plugin_package_finder
 from gsuid_core.utils.plugins_config.gs_config import core_plugins_config
 
 F = TypeVar("F", bound=Callable[..., Any])
@@ -60,61 +75,6 @@ BUILDIN_PLUGIN_PATH = Path(__file__).parent / "buildin_plugins"
 
 if not PLUGIN_PATH.exists():
     PLUGIN_PATH.mkdir(parents=True, exist_ok=True)
-
-
-@dataclass(frozen=True)
-class PluginKindMeta:
-    """发现期读到的基础设施插件元数据（早于 import，不能靠 Plugins()）。"""
-
-    kind: Literal["meta"]
-    provides: str
-    plugin_name: str
-
-
-def _read_pyproject_table(pyproject: Path) -> Optional[dict]:
-    """读插件 pyproject。读失败返回 None，由调用方决定是否仍当 meta。"""
-    try:
-        with open(pyproject, "r", encoding="utf-8") as fh:
-            raw: object = toml.loads(fh.read())
-    except (OSError, UnicodeDecodeError, toml.TomlDecodeError) as e:
-        logger.error(t("log.server.pyproject_parse_fail", pyproject=pyproject, error=e))
-        return None
-    if not isinstance(raw, dict):
-        logger.error(t("log.server.pyproject_parse_fail", pyproject=pyproject, error="root is not a table"))
-        return None
-    return raw
-
-
-def read_meta_plugin_info(plugin: Path) -> Optional[PluginKindMeta]:
-    """目录是 meta plugin 则返回元数据，否则 None。
-
-    识别：根目录 ``__meta_plugin__.py``，或 ``pyproject.toml`` 的
-    ``[tool.gsuid] kind = "meta"``。``provides`` 缺省为目录名。
-    """
-    if not plugin.is_dir():
-        return None
-
-    is_meta = (plugin / "__meta_plugin__.py").is_file()
-    provides = plugin.stem
-    pyproject = plugin / "pyproject.toml"
-    if pyproject.is_file():
-        toml_data = _read_pyproject_table(pyproject)
-        if toml_data is None:
-            if not is_meta:
-                return None
-        else:
-            tool = toml_data["tool"] if "tool" in toml_data and isinstance(toml_data["tool"], dict) else {}
-            gsuid = tool["gsuid"] if "gsuid" in tool and isinstance(tool["gsuid"], dict) else {}
-            kind = gsuid["kind"] if "kind" in gsuid else None
-            if kind == "meta":
-                is_meta = True
-            raw_provides = gsuid["provides"] if "provides" in gsuid else None
-            if isinstance(raw_provides, str) and raw_provides.strip():
-                provides = raw_provides.strip()
-
-    if not is_meta:
-        return None
-    return PluginKindMeta(kind="meta", provides=provides, plugin_name=plugin.stem)
 
 
 def should_load_plugin(plugin: Path, dev_mode: bool) -> bool:
@@ -163,6 +123,28 @@ _pending_install: List[str] = []
 _pending_update: List[str] = []
 # 插件导入耗时记录 (插件名, 耗时秒)，用于启动耗时归因
 _import_durations: List[Tuple[str, float]] = []
+# 插件导入 RSS 内存增量汇总 {插件名: MB}，用于启动内存归因
+_import_memory_mb: Dict[str, float] = {}
+
+
+def _current_rss_mb() -> float:
+    import psutil
+
+    return psutil.Process(os.getpid()).memory_info().rss / (1024.0 * 1024.0)
+
+
+def _plugin_owner_name(module_name: str, filepath: Path, _type: str) -> str:
+    parts = module_name.split(".")
+    if len(parts) >= 2 and parts[0] in ("plugins", "buildin_plugins"):
+        return parts[1]
+    if _type == "single":
+        return filepath.stem
+    return filepath.parent.stem
+
+
+def get_plugin_import_memory() -> dict[str, float]:
+    """返回各插件启动导入阶段的 RSS 内存增量快照（MB）。"""
+    return {name: round(mb, 2) for name, mb in _import_memory_mb.items()}
 
 
 @overload
@@ -301,6 +283,8 @@ class GsServer:
 
     def __init__(self):
         if not self.is_initialized:
+            # 嵌套插件的 plugins.<目录> 中间包不经过正常 import，插件内 from .. 需要它
+            install_plugin_package_finder({"plugins": PLUGIN_PATH, "buildin_plugins": BUILDIN_PLUGIN_PATH})
             self.active_ws: Dict[str, WebSocket] = {}
             self.active_bot: Dict[str, _Bot] = {}
             self.is_initialized = True
@@ -350,31 +334,32 @@ class GsServer:
                         _p = f"{plugin_parent}.{name1}.{name2}.{sub_plugin.name}"
                     else:
                         _p = f"{plugin_parent}.{name1}.{sub_plugin.name}"
-                    module_list.append(
-                        (
-                            f"{_p}",
-                            plugin_path,
-                            "module",
-                        )
-                    )
+                    module_list.append((_p, plugin_path, "module"))
         return module_list
 
     @staticmethod
     def resolve_plugin_path(plugin_name: str) -> Optional[Path]:
         """按插件名解析磁盘路径：先 ``plugins/``，再 ``buildin_plugins/``。
 
-        支持目录插件与单文件插件（如 ``gs_test.py``）。热重载 ``reload_plugin`` 只传
-        字符串名，若不解析 buildin 路径，会先清理 SL/定时任务再因「插件不存在」加载失败，
-        导致 ``core_command`` 等内置插件从列表中消失直至重启。
+        支持目录插件与单文件插件（如 ``gs_test.py``），跳过非法保留条目（如历史残留
+        ``plugins/core_command``），并优先返回可加载布局，避免空壳目录遮蔽内置插件。
         """
-        for base in (PLUGIN_PATH, BUILDIN_PLUGIN_PATH):
+        roots: tuple[tuple[Path, PluginScope], ...] = (
+            (PLUGIN_PATH, "plugin"),
+            (BUILDIN_PLUGIN_PATH, "buildin"),
+        )
+        fallback: Optional[Path] = None
+        for base, scope in roots:
             candidate = base / plugin_name
-            if candidate.exists():
-                return candidate
+            if candidate.exists() and is_valid_plugin_entry(candidate, scope=scope):
+                if candidate.is_file() or is_loadable_plugin_dir(candidate):
+                    return candidate
+                if fallback is None:
+                    fallback = candidate
             single = base / f"{plugin_name}.py"
-            if single.is_file():
+            if single.is_file() and is_valid_plugin_entry(single, scope=scope):
                 return single
-        return None
+        return fallback
 
     def load_plugin(self, plugin: Union[str, Path], dev_mode: bool = False):
         if isinstance(plugin, str):
@@ -416,7 +401,10 @@ class GsServer:
 
                 # 统一添加路径
                 if plugin_path.exists():
-                    sys.path.append(str(plugin.parent))
+                    plugin_parent_path = str(plugin.parent)
+                    if plugin_parent_path not in _added_paths:
+                        _added_paths.add(plugin_parent_path)
+                        sys.path.append(plugin_parent_path)
 
                 # 检查依赖
                 pyproject = plugin / "pyproject.toml"
@@ -469,6 +457,7 @@ class GsServer:
             return module
 
         start_time = time.time()
+        rss_before = _current_rss_mb()
         spec = importlib.util.spec_from_file_location(module_name, filepath)
         if spec is None or spec.loader is None:
             raise ImportError(f"Could not load spec for {module_name}")
@@ -487,6 +476,10 @@ class GsServer:
 
         end_time = time.time()
         duration = round(end_time - start_time, 2)
+        rss_delta = _current_rss_mb() - rss_before
+        owner = _plugin_owner_name(module_name, filepath, _type)
+        prev_mb = _import_memory_mb[owner] if owner in _import_memory_mb else 0.0
+        _import_memory_mb[owner] = prev_mb + rss_delta
 
         if _type == "plugin":
             name = filepath.parent.stem
@@ -504,11 +497,22 @@ class GsServer:
         return module
 
     def _import_module_list(self, modules: List[Tuple[str, Path, str]]) -> None:
+        owner_errors: Dict[str, str] = {}
+        owners_seen: Set[str] = set()
         for module_name, filepath, _type in modules:
+            owner = _plugin_owner_name(module_name, filepath, _type)
+            owners_seen.add(owner)
             try:
                 self.cached_import(module_name, filepath, _type)
             except Exception as e:
+                if owner not in owner_errors:
+                    owner_errors[owner] = str(e)
                 logger.exception(t("log.server.plugin_import_fail", stem=filepath.stem, error=e))
+        for owner in owners_seen:
+            if owner in owner_errors:
+                plugin_registry.mark_load_result(owner, "failed", owner_errors[owner])
+            else:
+                plugin_registry.mark_load_result(owner, "loaded")
 
     def bind_loaded_meta_plugin(self, info: PluginKindMeta, modules: List[Tuple[str, Path, str]]) -> None:
         """import 完一个 meta plugin 后挂 ``<目录名>.api`` 别名。"""
@@ -532,6 +536,328 @@ class GsServer:
             )
         )
 
+    def _topo_order_meta_groups(
+        self,
+        meta_groups: List[Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]],
+    ) -> List[Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]]:
+        from gsuid_core.utils.plugins_update.install_plan import topo_sort_plugins
+
+        if len(meta_groups) <= 1:
+            return meta_groups
+
+        by_node: Dict[str, Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]] = {}
+        display_names: Dict[str, str] = {}
+        alias_to_nodes: Dict[str, List[str]] = {}
+        node_keys: List[str] = []
+
+        def _bind_alias(alias: str, node: str) -> None:
+            norm = alias.strip().lower()
+            if not norm:
+                return
+            if norm not in alias_to_nodes:
+                alias_to_nodes[norm] = [node]
+            elif node not in alias_to_nodes[norm]:
+                alias_to_nodes[norm].append(node)
+
+        for idx, entry in enumerate(meta_groups):
+            plugin_path, _mods, info = entry
+            raw_name = plugin_path.name
+            node = f"n{idx}"
+            by_node[node] = entry
+            display_names[node] = raw_name
+            node_keys.append(node)
+            low = raw_name.lower()
+            _bind_alias(low, node)
+            if low.endswith("-dev"):
+                _bind_alias(low.removesuffix("-dev"), node)
+            if info.provides:
+                _bind_alias(info.provides, node)
+            meta_entry = plugin_registry.get(raw_name)
+            if meta_entry is not None:
+                for alias in plugin_alias_keys(meta_entry):
+                    _bind_alias(alias, node)
+
+        deps_map: Dict[str, List[str]] = {}
+        for node, (plugin_path, _mods, _info) in by_node.items():
+            manifest = read_plugin_manifest(plugin_path)
+            resolved_deps: List[str] = []
+            for spec in manifest.require_plugins:
+                dep_key = spec.id.lower()
+                if dep_key in alias_to_nodes:
+                    for target_node in alias_to_nodes[dep_key]:
+                        if target_node != node:
+                            resolved_deps.append(target_node)
+            deps_map[node] = resolved_deps
+
+        ordered, cycle_nodes = topo_sort_plugins(node_keys, deps_map)
+        if cycle_nodes:
+            logger.warning(
+                t(
+                    "log.server.dep_cycle_detected",
+                    plugins=", ".join(display_names[k] for k in cycle_nodes),
+                )
+            )
+            ordered.extend(cycle_nodes)
+        return [by_node[k] for k in ordered if k in by_node]
+
+    def _topo_order_regular_groups(
+        self,
+        regular_groups: List[Tuple[Path, List[Tuple[str, Path, str]]]],
+    ) -> List[Tuple[Path, List[Tuple[str, Path, str]]]]:
+        from gsuid_core.utils.plugins_update.install_plan import topo_sort_plugins
+
+        if len(regular_groups) <= 1:
+            return regular_groups
+
+        by_node: Dict[str, Tuple[Path, List[Tuple[str, Path, str]]]] = {}
+        display_names: Dict[str, str] = {}
+        alias_to_nodes: Dict[str, List[str]] = {}
+        node_keys: List[str] = []
+
+        def _bind_alias(alias: str, node: str) -> None:
+            norm = alias.strip().lower()
+            if not norm:
+                return
+            if norm not in alias_to_nodes:
+                alias_to_nodes[norm] = [node]
+            elif node not in alias_to_nodes[norm]:
+                alias_to_nodes[norm].append(node)
+
+        for idx, entry in enumerate(regular_groups):
+            plugin_path, _mods = entry
+            raw_name = plugin_path.stem if plugin_path.is_file() else plugin_path.name
+            node = f"n{idx}"
+            by_node[node] = entry
+            display_names[node] = raw_name
+            node_keys.append(node)
+            low = raw_name.lower()
+            _bind_alias(low, node)
+            if low.endswith("-dev"):
+                _bind_alias(low.removesuffix("-dev"), node)
+            reg_entry = plugin_registry.get(raw_name, include_buildin=True)
+            if reg_entry is not None:
+                for alias in plugin_alias_keys(reg_entry):
+                    _bind_alias(alias, node)
+
+        deps_map: Dict[str, List[str]] = {}
+        for node, (plugin_path, _mods) in by_node.items():
+            if not plugin_path.is_dir():
+                deps_map[node] = []
+                continue
+            manifest = read_plugin_manifest(plugin_path)
+            resolved_deps: List[str] = []
+            for spec in manifest.require_plugins:
+                dep_key = spec.id.lower()
+                if dep_key in alias_to_nodes:
+                    for target_node in alias_to_nodes[dep_key]:
+                        if target_node != node:
+                            resolved_deps.append(target_node)
+            deps_map[node] = resolved_deps
+
+        ordered, cycle_nodes = topo_sort_plugins(node_keys, deps_map)
+        if cycle_nodes:
+            logger.warning(
+                t(
+                    "log.server.dep_cycle_detected",
+                    plugins=", ".join(display_names[k] for k in cycle_nodes),
+                )
+            )
+            ordered.extend(cycle_nodes)
+        return [by_node[k] for k in ordered if k in by_node]
+
+    async def _heal_required_plugins_on_startup(
+        self,
+        discovered_paths: List[Path],
+        meta_groups: List[Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]],
+        regular_groups: List[Tuple[Path, List[Tuple[str, Path, str]]]],
+        dev_mode: bool,
+    ) -> None:
+        """阶段 1.5：只要插件声明了 require_plugins，即自动补装/升级官方商店白名单依赖（不装第三方）。"""
+        pending_specs: Dict[str, PluginDepSpec] = {}
+        for path in discovered_paths:
+            if not path.is_dir():
+                continue
+            manifest = read_plugin_manifest(path)
+            for spec in manifest.require_plugins:
+                key = spec.id.lower()
+                if key in pending_specs:
+                    prev = pending_specs[key]
+                    merged_min = max_min_version(prev.min_version, spec.min_version)
+                    pending_specs[key] = PluginDepSpec(
+                        id=prev.id,
+                        min_version=merged_min,
+                        reason=prev.reason or spec.reason,
+                        repo=prev.repo or spec.repo,
+                        branch=prev.branch or spec.branch,
+                        version_error=prev.version_error or spec.version_error,
+                        repo_error=prev.repo_error or spec.repo_error,
+                    )
+                else:
+                    pending_specs[key] = spec
+
+        if not pending_specs:
+            return
+
+        from gsuid_core.utils.plugins_update._plugins import (
+            clone_plugin_only,
+            upgrade_plugin_for_min_version,
+        )
+        from gsuid_core.utils.plugins_update.git_async import GIT_CLONE_TIMEOUT
+        from gsuid_core.utils.plugins_update.install_plan import (
+            MAX_DEP_DEPTH,
+            load_store_map,
+            lookup_store_plugin,
+        )
+
+        # 检查是否真有缺失或版本不达标项，全满足时零网络开销直接返回。
+        needs_action = False
+        for spec in pending_specs.values():
+            local = plugin_registry.find_by_identifier(spec.id, include_disabled=True)
+            if local is None or local.disabled or compare_plugin_version(local.version, spec.min_version) != "ok":
+                needs_action = True
+                break
+        if not needs_action:
+            return
+
+        store_map = await load_store_map(allow_network=True)
+        known_paths: Set[Path] = {p.resolve() for p in discovered_paths}
+        processed_min: Dict[str, str] = {}
+
+        # 按规范键合并同源依赖（如 store ID 与 meta provides 指向同一插件）。
+        merged_queue_map: Dict[str, PluginDepSpec] = {}
+        for spec in pending_specs.values():
+            loc = plugin_registry.find_by_identifier(spec.id, include_disabled=True)
+            st = lookup_store_plugin(store_map, spec.id)
+            canon = st.id.lower() if st is not None else (loc.name.lower() if loc is not None else spec.id.lower())
+            if canon in merged_queue_map:
+                prev = merged_queue_map[canon]
+                merged_queue_map[canon] = PluginDepSpec(
+                    id=prev.id,
+                    min_version=max_min_version(prev.min_version, spec.min_version),
+                    reason=prev.reason or spec.reason,
+                    repo=prev.repo or spec.repo,
+                    branch=prev.branch or spec.branch,
+                    version_error=prev.version_error or spec.version_error,
+                    repo_error=prev.repo_error or spec.repo_error,
+                )
+            else:
+                merged_queue_map[canon] = spec
+
+        queue: List[Tuple[PluginDepSpec, int]] = [(spec, 1) for spec in merged_queue_map.values()]
+
+        def _upsert_discovered_plugin(plugin_dir: Path) -> None:
+            resolved = plugin_dir.resolve()
+            discovered_mods = self.load_plugin(plugin_dir, dev_mode and plugin_dir.name.endswith("-dev"))
+            if not isinstance(discovered_mods, list):
+                return
+            meta_groups[:] = [g for g in meta_groups if g[0].resolve() != resolved]
+            regular_groups[:] = [g for g in regular_groups if g[0].resolve() != resolved]
+            meta_info = read_meta_plugin_info(plugin_dir)
+            if meta_info is not None:
+                meta_groups.append((plugin_dir, discovered_mods, meta_info))
+            else:
+                regular_groups.append((plugin_dir, discovered_mods))
+            known_paths.add(resolved)
+
+        while queue:
+            spec, depth = queue.pop(0)
+            if depth > MAX_DEP_DEPTH:
+                continue
+
+            local = plugin_registry.find_by_identifier(spec.id, include_disabled=True)
+            store_info = lookup_store_plugin(store_map, spec.id)
+            canon_key = (
+                store_info.id.lower()
+                if store_info is not None
+                else (local.name.lower() if local is not None else spec.id.lower())
+            )
+            if canon_key in processed_min:
+                prev_min = processed_min[canon_key]
+                merged_min = max_min_version(prev_min, spec.min_version)
+                if merged_min == prev_min:
+                    continue
+                spec = PluginDepSpec(
+                    id=spec.id,
+                    min_version=merged_min,
+                    reason=spec.reason,
+                    repo=spec.repo,
+                    branch=spec.branch,
+                    version_error=spec.version_error,
+                    repo_error=spec.repo_error,
+                )
+            processed_min[canon_key] = spec.min_version
+
+            if local is not None:
+                if local.disabled:
+                    logger.warning(t("log.server.dep_required_disabled", plugin=local.name))
+                    continue
+                if compare_plugin_version(local.version, spec.min_version) != "ok":
+                    if not local.is_git or not local.has_remote:
+                        logger.warning(
+                            t(
+                                "log.server.dep_required_outdated_local",
+                                plugin=local.name,
+                                current=local.version or "unknown",
+                                required=spec.min_version,
+                            )
+                        )
+                        continue
+                    try:
+                        upgraded = await asyncio.wait_for(
+                            upgrade_plugin_for_min_version(local.name, spec.min_version),
+                            timeout=float(GIT_CLONE_TIMEOUT),
+                        )
+                    except Exception as exc:
+                        logger.error(t("log.server.dep_required_install_fail", plugin=local.name, error=exc))
+                        continue
+                    if upgraded.ok:
+                        logger.success(
+                            t(
+                                "log.server.dep_required_upgraded",
+                                plugin=upgraded.plugin_name,
+                                old_version=upgraded.old_version or "unknown",
+                                new_version=upgraded.new_version or "latest",
+                            )
+                        )
+                        _upsert_discovered_plugin(local.path)
+                        child_manifest = read_plugin_manifest(local.path)
+                        for child_spec in child_manifest.require_plugins:
+                            queue.append((child_spec, depth + 1))
+                    else:
+                        logger.error(t("log.server.dep_required_install_fail", plugin=local.name, error=upgraded.msg))
+                continue
+
+            if store_info is None:
+                if spec.repo:
+                    logger.warning(t("log.server.dep_required_third_party_blocked", plugin=spec.id, repo=spec.repo))
+                else:
+                    logger.warning(t("log.server.dep_required_unresolvable", plugin=spec.id))
+                continue
+
+            try:
+                cloned = await asyncio.wait_for(
+                    clone_plugin_only(
+                        store_info.link,
+                        branch=store_info.branch,
+                    ),
+                    timeout=float(GIT_CLONE_TIMEOUT),
+                )
+            except Exception as exc:
+                logger.error(t("log.server.dep_required_install_fail", plugin=store_info.id, error=exc))
+                continue
+
+            if not cloned.ok or cloned.path is None:
+                logger.error(t("log.server.dep_required_install_fail", plugin=store_info.id, error=cloned.msg))
+                continue
+
+            logger.success(t("log.server.dep_required_installed", plugin=cloned.plugin_name))
+            resolved_dir = cloned.path.resolve()
+            if resolved_dir not in known_paths:
+                _upsert_discovered_plugin(cloned.path)
+                child_manifest = read_plugin_manifest(cloned.path)
+                for child_spec in child_manifest.require_plugins:
+                    queue.append((child_spec, depth + 1))
+
     async def load_plugins(self, dev_mode: bool = False):
         logger.info(t("log.server.load_start"))
         _load_start = time.time()
@@ -544,16 +870,33 @@ class GsServer:
         if root_path not in sys.path:
             sys.path.append(root_path)
 
-        plug_path_list = [
+        # 预填磁盘插件初始快照，后续导入成败即时写回 load_status
+        plugin_registry.seed_sync(
+            scan_disk_plugins(
+                include_buildin=True,
+                include_core=True,
+                plugins_path=PLUGIN_PATH,
+                buildin_path=BUILDIN_PLUGIN_PATH,
+            )
+        )
+
+        scan_roots: tuple[tuple[Path, PluginScope], ...] = (
+            (BUILDIN_PLUGIN_PATH, "buildin"),
+            (PLUGIN_PATH, "plugin"),
+        )
+        plug_path_list: List[Path] = [
             p
-            for p in list(BUILDIN_PLUGIN_PATH.iterdir()) + list(PLUGIN_PATH.iterdir())
-            if p.is_dir() or (p.is_file() and p.suffix == ".py")
+            for base, scope in scan_roots
+            if base.is_dir()
+            for p in base.iterdir()
+            if is_valid_plugin_entry(p, scope=scope)
         ]
 
         # 阶段一：发现插件 + 收集缺失依赖（不立即安装）
         _discover_start = time.time()
         meta_groups: List[Tuple[Path, List[Tuple[str, Path, str]], PluginKindMeta]] = []
-        regular_modules: List[Tuple[str, Path, str]] = []
+        regular_groups: List[Tuple[Path, List[Tuple[str, Path, str]]]] = []
+        discovered_paths: List[Path] = []
         for plugin in plug_path_list:
             if not should_load_plugin(plugin, dev_mode):
                 continue
@@ -561,26 +904,39 @@ class GsServer:
             # 只有目录名带 -dev 才改模块名前缀，避免 meta 与 <name>-dev 抢同一 sys.modules 键
             d = self.load_plugin(plugin, dev_mode and plugin.name.endswith("-dev"))
             if isinstance(d, str):
+                if d.lstrip().startswith("❌"):
+                    plugin_key = plugin.stem if plugin.is_file() else plugin.name
+                    plugin_registry.mark_load_result(plugin_key, "failed", d)
                 continue
+            if not d:
+                continue
+            discovered_paths.append(plugin)
             info = read_meta_plugin_info(plugin)
             if info is not None:
                 meta_groups.append((plugin, d, info))
             else:
-                regular_modules.extend(d)
+                regular_groups.append((plugin, d))
         logger.info(t("log.server.discover_done", elapsed=time.time() - _discover_start))
+
+        # 阶段 1.5：按 pyproject.toml 的 require_plugins 自动补装/升级官方商店白名单依赖
+        await self._heal_required_plugins_on_startup(discovered_paths, meta_groups, regular_groups, dev_mode)
 
         # 阶段二：合并安装所有插件收集到的缺失依赖（一次性 pip 调用）
         flush_pending_installs()
 
-        # 阶段三：先 import 基础设施插件并挂短 import 别名，再 import 常规插件
+        # 阶段三：按依赖拓扑序先 import 基础设施插件并挂短别名，再按拓扑序 import 常规插件
         _import_start = time.time()
         _import_durations.clear()
+        _import_memory_mb.clear()
+        meta_groups = self._topo_order_meta_groups(meta_groups)
+        regular_groups = self._topo_order_regular_groups(regular_groups)
         if meta_groups:
             logger.info(t("log.server.meta_plugin_import_start", count=len(meta_groups)))
         for _plugin, modules, info in meta_groups:
             self._import_module_list(modules)
             self.bind_loaded_meta_plugin(info, modules)
-        self._import_module_list(regular_modules)
+        for _plugin, modules in regular_groups:
+            self._import_module_list(modules)
         logger.info(t("log.server.import_done", elapsed=time.time() - _import_start))
 
         # 启动耗时归因：输出导入最慢的插件 Top 10
@@ -590,6 +946,15 @@ class GsServer:
             logger.info(t("log.server.import_slow_header", count=len(_import_durations), total=total))
             for name, dur in top:
                 logger.info(t("log.server.import_slow_item", dur=dur, name=hl_plugin(name)))
+
+        # 启动内存归因：输出 RSS 增量最高的插件 Top 10（≥0.5 MB）
+        heavy_mem = [(name, mb) for name, mb in _import_memory_mb.items() if mb >= 0.5]
+        if heavy_mem:
+            top_mem = sorted(heavy_mem, key=lambda x: x[1], reverse=True)[:10]
+            total_mem = sum(mb for _, mb in _import_memory_mb.items() if mb > 0.0)
+            logger.info(t("log.server.import_mem_header", count=len(_import_memory_mb), total=total_mem))
+            for name, mb in top_mem:
+                logger.info(t("log.server.import_mem_item", mb=mb, name=hl_plugin(name)))
 
         plugin_config_store.save_all()
         core_config.lazy_write_config()
@@ -881,6 +1246,11 @@ def process_dependencies(dependency_list: List[str], update: bool = False, alway
 
         except Exception as e:
             logger.warning(t("log.server.dep_parse_fail", dep_str=dep_str, error=e))
+
+
+def has_pending_installs() -> bool:
+    """是否存在待合并安装的缺失/更新 Python 依赖。"""
+    return bool(_pending_install or _pending_update)
 
 
 def flush_pending_installs():

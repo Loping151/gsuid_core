@@ -18,6 +18,7 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.relationship.view import RelationshipView, view_from_score
 from gsuid_core.ai_core.relationship.zones import Zone, zone_of, is_at_least
+from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 from gsuid_core.ai_core.relationship.signals import (
     NEG_WEIGHTS,
     POS_WEIGHTS,
@@ -47,20 +48,20 @@ class SettleOutcome:
     wrote: bool = False
 
 
+FAVOR_FLOOR: int = -100
+FAVOR_CEIL: int = 100
+FAVOR_DAILY_DECAY: int = 1
+FAVOR_IDLE_DAYS: int = 3
+FAVOR_DAILY_GAIN_CAP: int = 3
+FAVOR_SESSION_GAIN_CAP: int = 2
+FAVOR_SESSION_WINDOW_MINUTES: int = 30
+FAVOR_HIGH_ZONE_DIMINISH: bool = True
+FAVOR_MEANINGFUL_MIN_LEN: int = 4
+FAVOR_CARE_SIGNAL_ENABLE: bool = True
+
+
 def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
-
-
-def _cfg_int(key: str) -> int:
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    return int(ai_config.get_config(key).data)
-
-
-def _cfg_bool(key: str) -> bool:
-    from gsuid_core.ai_core.configs.ai_config import ai_config
-
-    return bool(ai_config.get_config(key).data)
 
 
 def engine_enabled() -> bool:
@@ -73,7 +74,7 @@ def engine_enabled() -> bool:
 
 
 def _clamp(score: int) -> int:
-    return max(_cfg_int("favor_floor"), min(_cfg_int("favor_ceil"), score))
+    return max(FAVOR_FLOOR, min(FAVOR_CEIL, score))
 
 
 def plan_delta(
@@ -103,10 +104,10 @@ def plan_delta(
         positives: List[PosSignal] = []
         if first_meaningful_today and signals.meaningful:
             positives.append(PosSignal.FIRST_MEANINGFUL)
-        if signals.care and _cfg_bool("favor_care_signal_enable"):
+        if signals.care and FAVOR_CARE_SIGNAL_ENABLE:
             positives.append(PosSignal.CARE)
         # 高分段递减：familiar 及以上忽略普通正信号，只保留显著正信号（care）
-        if _cfg_bool("favor_high_zone_diminish") and is_at_least(zone, Zone.FAMILIAR):
+        if FAVOR_HIGH_ZONE_DIMINISH and is_at_least(zone, Zone.FAMILIAR):
             positives = [p for p in positives if p is PosSignal.CARE]
         # 会话窗节流：30min 内普通正信号已用满则不再加
         if session_gain_used:
@@ -134,7 +135,7 @@ def clip_to_budget(
 ) -> int:
     """日预算裁剪。返回实际可应用的 delta（可能为 0）。"""
     if raw_delta > 0:
-        remaining = _cfg_int("favor_daily_gain_cap") - daily_gain
+        remaining = FAVOR_DAILY_GAIN_CAP - daily_gain
         return max(0, min(raw_delta, remaining))
     if raw_delta < 0:
         remaining = _DAILY_LOSS_CAP - daily_loss
@@ -170,10 +171,10 @@ async def settle_turn(
         effective=effective and not silenced,
         is_master=is_master,
         guard=guard_flags,
-        meaningful_min_len=_cfg_int("favor_meaningful_min_len"),
+        meaningful_min_len=FAVOR_MEANINGFUL_MIN_LEN,
     )
 
-    if not engine_enabled():
+    if not engine_enabled() or is_persona_frozen(persona_name):
         view = await _read_view(user_id, bot_id, persona_name, is_master)
         return SettleOutcome(0, REASON_NO_SIGNAL, view.score, view.score, view, signals, wrote=False)
 
@@ -194,12 +195,12 @@ async def settle_turn(
     first_meaningful_today = daily_gain == 0
 
     # 会话窗节流：距最近一次正向互动不足窗口且当日已吃满窗口配额 → 普通正信号不再加
-    window_seconds = _cfg_int("favor_session_window_minutes") * 60
+    window_seconds = FAVOR_SESSION_WINDOW_MINUTES * 60
     session_gain_used = (
         existing is not None
         and existing.last_positive_interact_at > 0
         and now_ts - existing.last_positive_interact_at < window_seconds
-        and daily_gain >= _cfg_int("favor_session_gain_cap")
+        and daily_gain >= FAVOR_SESSION_GAIN_CAP
     )
 
     raw_delta, reason, hits = plan_delta(
@@ -280,65 +281,6 @@ async def _read_view(user_id: str, bot_id: str, persona_name: str, is_master: bo
     )
 
 
-async def apply_model_delta(
-    *,
-    user_id: str,
-    bot_id: str,
-    delta: int,
-    user_name: str = "",
-    persona_name: str = "",
-) -> SettleOutcome:
-    """内部增量（吃与框架结算同一份日预算）。模型侧增量工具已删除，勿再接回工具表。"""
-    from gsuid_core.ai_core.database.models import UserFavorability
-
-    if not engine_enabled() or delta == 0:
-        view = await _read_view(user_id, bot_id, persona_name, False)
-        return SettleOutcome(0, REASON_NO_SIGNAL, view.score, view.score, view, None, wrote=False)
-
-    record = await UserFavorability.get_or_create_user_favorability(user_id, bot_id, persona_name, user_name)
-    before = record.favorability
-    now_ts = int(time.time())
-    today = _today()
-    day_rolled = record.daily_ymd != today
-    daily_gain = 0 if day_rolled else record.daily_gain
-    daily_loss = 0 if day_rolled else record.daily_loss
-
-    applied_raw = clip_to_budget(delta, daily_gain=daily_gain, daily_loss=daily_loss)
-    new_score = _clamp(before + applied_raw)
-    applied = new_score - before
-    reason = "model.delta" if applied else REASON_BUDGET
-    await UserFavorability.apply_settlement(
-        user_id,
-        bot_id,
-        persona_name,
-        new_score=new_score,
-        delta=applied,
-        reason=reason,
-        now_ts=now_ts,
-        daily_ymd=today,
-        daily_gain=daily_gain + max(0, applied),
-        daily_loss=daily_loss + max(0, -applied),
-        bump_interaction=False,
-        refresh_positive=False,
-        user_name=user_name,
-    )
-    logger.info(t("log.ai.relationship_model_delta", user=user_id, delta=applied, score=new_score))
-    return SettleOutcome(
-        applied,
-        reason,
-        before,
-        new_score,
-        view_from_score(
-            new_score,
-            False,
-            vibe=record.interaction_vibe or "",
-            callbacks=tuple(record.shared_callbacks_list),
-        ),
-        None,
-        wrote=True,
-    )
-
-
 async def apply_admin_set(
     *,
     user_id: str,
@@ -355,6 +297,9 @@ async def apply_admin_set(
     """
     from gsuid_core.ai_core.database.models import UserFavorability
 
+    if is_persona_frozen(persona_name):
+        view = await _read_view(user_id, bot_id, persona_name, is_master_target)
+        return SettleOutcome(0, REASON_NO_SIGNAL, view.score, view.score, view, None, wrote=False)
     record = await UserFavorability.get_or_create_user_favorability(user_id, bot_id, persona_name, user_name)
     before = record.favorability
     new_score = _clamp(value)
@@ -414,7 +359,7 @@ async def settle_semantic(
     clean_uid = user_id.strip()
     clean_bot = bot_id.strip()
     clean_persona = persona_name.strip()
-    if not clean_uid or not clean_bot or not clean_persona or not engine_enabled():
+    if not clean_uid or not clean_bot or not clean_persona or not engine_enabled() or is_persona_frozen(clean_persona):
         view = await _read_view(clean_uid, clean_bot, clean_persona, False)
         return SettleOutcome(0, REASON_NO_SIGNAL, view.score, view.score, view, None, wrote=False)
 

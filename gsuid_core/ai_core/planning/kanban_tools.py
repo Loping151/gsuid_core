@@ -33,6 +33,7 @@ from gsuid_core.ai_core.register import ai_tools
 from . import kanban
 from .models import AIAgentTask, AIAgentArtifact
 from .runtime import PlanRunContext, get_plan_context
+from .trigger import TriggerMeta, normalize_trigger_source
 from .resolver import resolve_task_ref
 from .workspace import put_artifact
 from ..capability_agents.evaluator import _FUZZY_MIN_OVERLAP
@@ -137,8 +138,7 @@ def _diagnose_register_loop(owner_id: str) -> str:
     if top_code == "master_only":
         return (
             "**最近多次拒绝原因 = 能力代理仅主人可触发**：本轮说话人不是主人。"
-            "不要再派 code_agent / plugin_developer_agent，也不要派白名单里带"
-            " execute_file / execute_shell_command / run_command 的节点。"
+            "不要再派仅主人节点，也不要派白名单里带 run_command / run_skill_script 的节点。"
             "改用公开节点，或直接拒绝该请求。"
         )
     return "**停下来检查 args**：按上一次工具拒绝文本里的具体原因修正后再试。"
@@ -265,7 +265,7 @@ async def register_kanban_task(
     """创建一棵 Kanban 任务树（主任务 + N 个子任务节点）。
 
     **⚠️ 周期任务请直接传 `recurring_trigger`（cron / interval 两种格式），
-    不要枚举 add_once_task —— 后者一定撞 20 个待执行任务硬上限。**
+    不要枚举 schedule_task(mode="once") —— 后者一定撞 20 个待执行任务硬上限。**
 
     使用前必须先调用 evaluate_agent_mesh_capability，且最近一次评估 covered=true。
     每个子任务必须分配一个**已注册**的 agent_profile。
@@ -284,7 +284,7 @@ async def register_kanban_task(
        克隆出实例时**不复制 not_before**——周期 cron 已决定开火时间，子任务级
        再叠 not_before 没意义。
 
-    **周期触发示范**（最容易被错走 add_once_task 枚举的场景）：
+    **周期触发示范**（最容易被错走 schedule_task(mode=once) 枚举的场景）：
 
         # 「持久化状态 + 周期更新 + 最终汇总」三棵树模板（与具体业务无关）： ⓐ 一次性初始化主集合 → ⓑ
 
@@ -293,7 +293,7 @@ async def register_kanban_task(
             subtasks=[
                 {"description": "用 record_put 建本任务要维护的所有集合 "
                                 "（账户 / 打卡日历 / 进度表 / 客户名单等）",
-                 "agent_profile": "code_agent"},
+                 "agent_profile": "research_agent"},
             ],
         )
         register_kanban_task(  # ⓑ 周期模板：每个触发点克隆一棵实例执行一次
@@ -309,14 +309,13 @@ async def register_kanban_task(
         register_kanban_task(  # ⓒ 一次性：截止日后用 not_before 自动派出
             goal="<任务简称> 最终汇总",
             subtasks=[
-                {"description": "record_list 拉流水 + record_summary 算关键指标 "
-                                "→ create_subagent(render_agent) 出报告图",
-                 "agent_profile": "internal_reporter",
+                {"description": "仅查内部 record_list 拉流水 + record_summary 算关键指标产出事实包",
+                 "agent_profile": "research_agent",
                  "not_before": "<结算时刻 ISO>"},
             ],
         )
         # ⚠ 禁忌：① 把"初始化"塞进周期模板——每次开火都会清空主集合；
-        # ② 用 20 个 add_once_task 枚举每个触发点——撞 20 个任务硬上限；
+        # ② 用 20 个 schedule_task(mode=once) 枚举每个触发点——撞 20 个任务硬上限；
 
     Args:
         goal: 任务树总目标。
@@ -324,7 +323,7 @@ async def register_kanban_task(
         broadcast_to_group: 是否允许把进展播报到当前群。
         recurring_trigger: 周期触发规则，留空表示一次性任务。**只要用户描述含
             "每 / 每天 / 每隔 / 每工作日 / 持续 N 天"等周期意图，必须传本字段**——
-            不要外挂 add_once_task / add_interval_task。格式：
+            不要外挂 schedule_task（once / interval）。格式：
             - ``"interval:<seconds>"``（最小 60 秒，防过密）
             - ``"cron:<minute> <hour> <day> <month> <day_of_week>"``（标准 5 段 cron）
         recurring_until: 周期模式下的失效时间（ISO 字符串，如 "2026-06-21T15:00:00"）；
@@ -592,6 +591,14 @@ async def register_kanban_task(
             except ValueError:
                 return f"⚠️ recurring_until 必须是 ISO 时间字符串（如 2026-06-21T15:00:00），收到：{recurring_until!r}"
 
+    trigger_source = normalize_trigger_source(ctx.deps.create_by)
+    trigger_actor = persona_name or ""
+    if "persona_name" in ctx.deps.extra and isinstance(ctx.deps.extra["persona_name"], str):
+        trigger_actor = ctx.deps.extra["persona_name"] or trigger_actor
+    trigger_ref = ctx.deps.parent_session_id or ev.session_id or ""
+    plan_ctx = get_plan_context()
+    if trigger_source in ("kanban", "subagent") and plan_ctx is not None and plan_ctx.task_id:
+        trigger_ref = plan_ctx.task_id
     root, children = await kanban.create_kanban_tree(
         goal=goal,
         owner_user_id=owner_id,
@@ -609,6 +616,11 @@ async def register_kanban_task(
         subtasks=spec_dicts,
         recurring_trigger=recurring_trigger,
         recurring_until=parsed_until,
+        trigger=TriggerMeta(
+            source=trigger_source,
+            actor=trigger_actor,
+            ref=trigger_ref,
+        ),
     )
 
     # 4) 周期模板 → 挂 APScheduler，不直接 kick；一次性任务 → 立刻 kick
@@ -660,13 +672,26 @@ async def register_kanban_task(
         else:
             ready = "ready 立即派出"
         subtask_lines.append(f"  {i}) [{s.agent_profile}] {s.description[:40]}{dep_part}（{ready}）")
+    has_immediate_kick = any(
+        not (s.recurring_trigger or "").strip() and child.not_before is None and not s.depends_on
+        for s, child in zip(subtasks, children)
+    )
+    if has_immediate_kick:
+        from gsuid_core.ai_core.agent_run.speech_policy import note_async_dispatch_user
+
+        note_async_dispatch_user(ctx.deps.extra, owner_id)
+    kick_line = (
+        "\n所有无依赖一次性子任务已立刻派出后台执行（完成后将自动回灌），预计 5-60 秒内有进展。"
+        if has_immediate_kick
+        else "\n子任务已登记就绪，按依赖或设定时刻自动派出。"
+    )
     text = (
         f"✅ 已创建 Kanban 任务树【任务#{root.ordinal}｜{root.display_name}】，"
         f"共 {len(children)} 个子任务：\n"
         + "\n".join(subtask_lines)
-        + "\n所有无依赖一次性子任务已立刻派出运行，预计 5-60 秒内有进展。**不要立刻 fail "
-        "重建**：要等结果就用 webconsole 看进度或主动让主人追问；要改 args 用 "
-        "respawn_subtask；要彻底放弃才用 fail_task_tree。"
+        + kick_line
+        + "**不要立刻 fail 重建**：要等结果就用 webconsole 看进度或主动让主人追问；"
+        "要改 args 用 respawn_subtask；要彻底放弃才用 fail_task_tree。"
     )
     if has_any_subtask_recurring:
         text += (
@@ -699,33 +724,37 @@ async def _resolve_subtask(ev, subtask_ref: str) -> Optional[AIAgentTask]:
     直接返回根任务本身——主人格可以用 ``"<root_ref>"`` 或 ``"<root_ref>#sub1"``
     都能命中。
     """
-    if not subtask_ref:
-        return None
-    ref = subtask_ref.strip()
+    ref = (subtask_ref or "").strip()
     if "#sub" in ref:
         root_ref, sub_part = ref.split("#sub", 1)
     else:
         root_ref, sub_part = ref, ""
     candidates = await resolve_task_ref(root_ref, str(ev.user_id)) if root_ref else []
-    if not candidates:
+    if not candidates and not root_ref:
         roots = await AIAgentTask.list_for_owner(str(ev.user_id), only_active=True, root_only=True)
+        if not roots:
+            roots = await AIAgentTask.list_for_owner(str(ev.user_id), root_only=True)
         candidates = roots[:1]
     if not candidates:
         return None
     root = candidates[0]
     _, children = await kanban.get_task_tree(root.id)
-    # 叶子根：根任务自身就是执行节点，没有子任务时直接返回根任务
+    # 叶子根或无子步骤周期根：直接返回根任务本身
     if not children:
-        if kanban.is_leaf_root(root, 0):
+        if kanban.is_leaf_root(root, 0) or bool(root.recurring_trigger):
             return root
         return None
-    try:
-        idx = int(sub_part.strip()) if sub_part.strip() else 1
-    except ValueError:
-        idx = 1
-    if 1 <= idx <= len(children):
-        return children[idx - 1]
-    return children[0]
+    sub_str = sub_part.strip()
+    if sub_str:
+        idx = int(sub_str) if sub_str.isdigit() else 1
+        if 1 <= idx <= len(children):
+            return children[idx - 1]
+        return children[0]
+    for st_group in (("failed", "waiting_approval"), ("running", "paused"), ("pending",)):
+        hits = [c for c in children if c.status in st_group]
+        if hits:
+            return hits[0]
+    return children[-1]
 
 
 @ai_tools(category="planning", capability_domain=_CAP, code_callable=False)
@@ -733,19 +762,18 @@ async def respawn_subtask(
     ctx: RunContext[ToolContext],
     subtask_ref: str,
     new_description: Optional[str] = None,
-    new_params: Optional[Dict[str, Any]] = None,
+    new_params: Optional[Dict[str, object]] = None,
     new_agent_profile: Optional[str] = None,
 ) -> str:
-    """加载并重新派发某个 failed 子任务。
+    """修改或重新派发进行中/已暂停/已失败的任务节点（立即取消旧在途执行并按新描述重跑）。
 
     Args:
-        subtask_ref: 子任务引用句柄；形如 "周报任务#sub2" 或 "#sub2"（默认取最近根任务）。
+        subtask_ref: 任务引用句柄（支持 ``#序号``、``dlg_…``、关键词或 ``任务名#sub2``；留空取最近活跃任务）。
         new_description: 修正后的任务描述（覆盖原 goal）。
         new_params: 修正后的参数（覆盖 params_override）。
         new_agent_profile: 改派给其它 profile（必须已注册）。
 
-    超过 3 次重派会强制转 waiting_approval。主人用私聊确认码或审批中心批准。
-    群里说「同意」不会通过。
+    对失败重试超过 3 次会转 waiting_approval；对运行中/已暂停任务的修改会立即中断旧执行并按新参数启动。
     """
     ev = ctx.deps.ev
     if ev is None:
@@ -772,12 +800,15 @@ async def respawn_subtask(
         new_params=new_params,
         new_agent_profile=new_agent_profile,
     )
-    if ok and task.root_task_id:
+    root_id = task.root_task_id or task.id
+    if ok and root_id:
         import asyncio
 
-        from .kanban_executor import kick_root
+        from .kanban_executor import kick_root, mark_deferred_main_delivery
 
-        asyncio.create_task(kick_root(task.root_task_id))
+        if (task.session_id or "").strip() and kanban.is_leaf_root(task, 0):
+            mark_deferred_main_delivery(root_id)
+        asyncio.create_task(kick_root(root_id))
     return ("✅ " if ok else "ℹ️ ") + msg
 
 
@@ -819,7 +850,7 @@ async def fail_task_tree(ctx: RunContext[ToolContext], task_ref_text: str, reaso
 # Artifact Hub 工具
 
 
-@ai_tools(category="planning", capability_domain="产物", code_callable=False)
+@ai_tools(category="planning", capability_domain="产物", code_callable=True)
 async def artifact_put(
     ctx: RunContext[ToolContext],
     payload: str = "",
@@ -909,7 +940,7 @@ async def artifact_put(
                 return f"⚠️ 登记 artifact 失败：文件 `{file_path}` 超出允许的沙盒工作区，且不属于受信任的产物输出目录。"
             return (
                 f"⚠️ 登记 artifact 失败：找不到文件 `{file_path}`（相对路径默认相对"
-                f" workspace）。请先确认 `list_directory` 能看到这个文件再登记。"
+                f" workspace）。请先确认该文件已落盘到当前工作区再登记。"
             )
         return "⚠️ 登记 artifact 失败（payload 与 file_path 均为空？）。"
     # 同步更新当前任务的 output_artifact_id（仅当处于真实 Kanban 任务中时）
@@ -918,8 +949,10 @@ async def artifact_put(
             select_data={"id": plan_ctx.task_id},
             update_data={"output_artifact_id": art.id},
         )
+    from gsuid_core.ai_core.planning.tool_output_store import is_raster_image_mime
+
     binary_hint = ""
-    if art.payload_path and art.mime and art.mime.startswith("image/"):
+    if art.payload_path and art.mime and is_raster_image_mime(art.mime):
         binary_hint = "（真实图片文件，主人格可 send_message_by_ai 直发）"
     elif art.payload_path:
         binary_hint = "（落盘文件）"
@@ -1121,26 +1154,17 @@ def _format_artifact(
     limit: int = 8000,
 ) -> str:
     """格式化 artifact；与 FileOS 共用分页读协议。"""
-    from gsuid_core.ai_core.planning.tool_output_protocol import (
-        load_payload_text,
-        format_paginated_body,
-    )
+    from gsuid_core.ai_core.planning.tool_output_store import format_payload_paginated
 
     head = f"artifact {art.id} | kind={art.artifact_kind} | mime={art.mime}\nsummary: {art.summary}\n"
-    text, err = load_payload_text(
+    return format_payload_paginated(
+        head=head,
         payload_inline=art.payload_inline,
         payload_path=art.payload_path or "",
-    )
-    if err:
-        return head + f"⚠️ {err}"
-    if not text:
-        return head + "（无 inline / 落盘内容）"
-    return format_paginated_body(
-        head=head,
-        text=text,
         offset=offset,
         limit=limit,
         read_hint="artifact_get(res_id, offset, limit)",
+        empty_label="（无 inline / 落盘内容）",
     )
 
 
@@ -1206,14 +1230,14 @@ async def list_my_kanban_tasks(
     if not roots:
         return f"ℹ️ 过滤后无任务（goal_filter={goal_filter!r}, status={status}）。"
 
-    lines = [f"📋 任务树（owner={owner}，{len(roots)} 棵）：", ""]
-    lines.append("| # | goal | 状态 | 周期 | 错误 |")
-    lines.append("|---|------|------|------|------|")
+    lines = [f"📋 任务树（owner={owner}，{len(roots)} 棵，句柄仅进工具参数、严禁写入台词）：", ""]
+    lines.append("| # | 句柄 | goal | 状态 | 周期 | 错误 |")
+    lines.append("|---|------|------|------|------|------|")
     safe_bits: list[str] = []
     for r in roots[:30]:
         trig = (r.recurring_trigger or "-")[:24]
         err = (r.failure_reason or "")[:40]
-        lines.append(f"| #{r.ordinal} | {(r.goal or '')[:50]} | {r.status} | {trig} | {err} |")
+        lines.append(f"| #{r.ordinal} | dlg_{r.id} | {(r.goal or '')[:50]} | {r.status} | {trig} | {err} |")
         # 聊天通道转述：状态人话，禁止原样念 goal/节点
         _sc = {
             "pending": "还没开始",
@@ -1268,13 +1292,25 @@ async def pause_my_kanban_tree(
             return f"⏸️ 已暂停周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】：{reason or '无原因'}"
         return f"⚠️ disarm 失败: 任务#{root.ordinal}"
 
-    # 一次性任务 → 改状态
-    from .models import AIAgentTask
+    # 一次性任务 → 暂停根与活跃子节点，并立即中断在途协程
+    from datetime import datetime as _dt
 
+    from .models import AIAgentTask
+    from .kanban_executor import cancel_running_root
+
+    now = _dt.now()
+    _, children = await kanban.get_task_tree(root.id)
     await AIAgentTask.update_data_by_data(
         select_data={"id": root.id},
-        update_data={"status": "paused", "failure_reason": reason or "paused by owner"},
+        update_data={"status": "paused", "failure_reason": reason or "paused by owner", "updated_at": now},
     )
+    for child in children:
+        if child.status in ("pending", "running"):
+            await AIAgentTask.update_data_by_data(
+                select_data={"id": child.id},
+                update_data={"status": "paused", "updated_at": now},
+            )
+    cancel_running_root(root.id, clear_delivery=True)
     return f"⏸️ 已暂停一次性任务【任务#{root.ordinal}｜{root.display_name}】"
 
 
@@ -1286,7 +1322,7 @@ async def resume_my_kanban_tree(
     """恢复被暂停的 Kanban 任务树。
 
     周期模板：arm_recurring_subtask 重挂 APScheduler
-    一次性任务：状态置回 pending（需要 respawn_subtask 重新派发）
+    一次性任务：状态置回可执行态并重新派发执行
     """
     ev = ctx.deps.ev
     if ev is None:
@@ -1306,15 +1342,27 @@ async def resume_my_kanban_tree(
             return f"▶️ 已恢复周期 Kanban 树【任务#{root.ordinal}｜{root.display_name}】"
         return f"⚠️ arm 失败: {msg}"
 
-    from .models import AIAgentTask
-    from .kanban_executor import kick_root
+    import asyncio
+    from datetime import datetime as _dt
 
+    from .models import AIAgentTask
+    from .kanban_executor import kick_root, mark_deferred_main_delivery
+
+    now = _dt.now()
+    _, children = await kanban.get_task_tree(root.id)
+    leaf = kanban.is_leaf_root(root, len(children))
     await AIAgentTask.update_data_by_data(
         select_data={"id": root.id},
-        update_data={"status": "pending", "failure_reason": ""},
+        update_data={"status": "pending" if leaf else "running", "failure_reason": "", "updated_at": now},
     )
-    import asyncio
-
+    for child in children:
+        if child.status == "paused":
+            await AIAgentTask.update_data_by_data(
+                select_data={"id": child.id},
+                update_data={"status": "pending", "updated_at": now},
+            )
+    if leaf and (root.session_id or "").strip():
+        mark_deferred_main_delivery(root.id)
     asyncio.create_task(kick_root(root.id))
     return f"▶️ 已重新派发一次性任务【任务#{root.ordinal}｜{root.display_name}】"
 

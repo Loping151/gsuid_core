@@ -18,7 +18,7 @@
 子任务完成 / 失败后再自动 kick 下游。Kanban **不支持子任务级等待字段**（没有
 `not_before` / 节点级延时），但支持根任务 `recurring_trigger` 周期模板：模板由
 `planning/recurring.py` 桥接 APScheduler 到点克隆一次性实例树，再交给 `kick_root`
-事件驱动执行。单步提醒仍走 `add_once_task` / `add_interval_task`。
+事件驱动执行。单步提醒仍走 `schedule_task`。
 
 ---
 
@@ -38,6 +38,7 @@ GET /api/ai/kanban/board
 | `owner_user_id` | 任务发起人 |
 | `include_children` | 默认 `true`，是否同时把子任务卡片混入对应列 |
 | `status` | 只筛根任务的 `AIAgentTask.status`。命中根任务的子任务仍全部进入看板 |
+| `trigger_source` | 只筛根任务的触发来源（`chat` / `autonomy` / `proactive` / `scheduled_task` / `subagent` / `kanban` / `webconsole` / `recurring` / `other`）。命中根任务的子任务仍全部进入看板 |
 
 服务端分两次只读查询组装这 5 列：第一次取符合筛选的根任务，第二次取这些根任务的子任务。
 
@@ -111,6 +112,8 @@ GET /api/ai/kanban/board
 | `output_artifact_id` | 该节点的最终产出 `res_xxx`；点击跳 artifact 详情 |
 | `workspace_path` | 该节点的 Artifact Workspace 路径，给"打开工作区"按钮 |
 | `subtask_count` / `subtask_done_count` | 根任务子任务统计；前端进度条 |
+| `trigger_source` / `trigger_actor` / `trigger_ref` | 触发来源审计（创建时固化）：交互 / 自主行动 / 主动播报 / 旧定时任务 / 子代理 / 看板派生 / 管理端 / 周期实例 / 其他；看板或子代理派生时 `ref` 指向父任务 id，其余指向原 session；周期实例的 `ref` 指向模板。历史任务为空字符串 |
+| `recurring_trigger` / `recurring_status` | 周期模板的 cron / interval 规则与 arm 状态；实例为空 |
 
 ---
 
@@ -131,7 +134,7 @@ GET /api/ai/kanban/tasks/{task_id}?log_limit=200
     "logs": [
       { "event_type": "plan_created", "content": "Kanban 任务树创建：1 根 + 5 子任务", "timestamp": "..." },
       { "event_type": "step_started", "content": "...", "step_id": null },
-      { "event_type": "workspace_violation", "content": "工作区越界拒绝：write_file_content 越界拒绝: C:/...", "timestamp": "..." }
+      { "event_type": "workspace_violation", "content": "工作区越界拒绝：路径超出当前任务工作区边界: C:/...", "timestamp": "..." }
     ],
     "artifacts": [
       {
@@ -192,7 +195,7 @@ POST /api/ai/kanban/tasks
     },
     {
       "description": "把周报渲染成海报",
-      "agent_profile": "code_agent",
+      "agent_profile": "render_agent",
       "depends_on": [1]
     }
   ]
@@ -346,7 +349,7 @@ DELETE /api/ai/kanban/tasks?status=completed&delete_files=true
 {
   "display_name": "新的展示名",
   "goal": "新的描述",
-  "agent_profile": "code_agent",
+  "agent_profile": "render_agent",
   "dependency_task_ids": ["task_aaa", "task_bbb"],
   "params_override": { "key": "value" }
 }
@@ -380,7 +383,7 @@ POST /api/ai/capability-agents/evaluate-mesh
   "data": {
     "covered": true,
     "missing_capabilities": [],
-    "available_profiles": ["research_agent", "code_agent", "internal_reporter", ...],
+    "available_profiles": ["research_agent", "render_agent", "internal_reporter", ...],
     "suggested_subtasks": [
       {
         "description": "...",
@@ -391,7 +394,7 @@ POST /api/ai/capability-agents/evaluate-mesh
       }
     ],
     "risk_notes": [],
-    "summary": "internal_reporter + code_agent 可以覆盖",
+    "summary": "internal_reporter + render_agent 可以覆盖",
     "owner_user_id": "user_web_01",
     "user_goal": "...",
     "created_at": 1716386400.12
@@ -423,7 +426,7 @@ GET /api/ai/capability-agents/kanban-candidates
         "tool_names": [...],
         "source": "builtin"
       },
-      { "profile_id": "code_agent", "source": "builtin", ... },
+      { "profile_id": "render_agent", "source": "builtin", ... },
       { "profile_id": "internal_reporter", "source": "builtin", ... },
       { "profile_id": "memory_curator", "source": "builtin", ... },
       { "profile_id": "scheduler_assistant", "source": "builtin", ... }

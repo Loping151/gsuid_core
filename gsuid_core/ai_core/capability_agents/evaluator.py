@@ -20,12 +20,13 @@
 import re
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Mapping, Optional
 from dataclasses import field, asdict, dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.agent_node import AgentNode, list_nodes, register_agent_node
+from gsuid_core.ai_core.configs.task_kinds import TASK_CAPABILITY_EVAL
 
 _EVALUATOR_PROFILE_ID = "capability_evaluator"
 
@@ -41,7 +42,7 @@ _FUZZY_MIN_OVERLAP = 0.30
 _RECENT_EVALUATIONS_BY_OWNER: Dict[str, List["CapabilityEvaluationResult"]] = {}
 
 # 中文 stopwords（高频 / 无信息含量；防"主人 / 任务 / 需要"这种词导致虚假重叠）
-_FUZZY_STOPWORDS: frozenset = frozenset(
+_FUZZY_STOPWORDS: frozenset[str] = frozenset(
     {
         "主人",
         "用户",
@@ -73,7 +74,7 @@ class SuggestedSubtask:
     required_capability: str
     agent_profile: str
     depends_on: List[int] = field(default_factory=list)
-    params_hint: Dict[str, Any] = field(default_factory=dict)
+    params_hint: Dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -91,11 +92,11 @@ class CapabilityEvaluationResult:
     user_goal: str = ""
     created_at: float = 0.0
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> Dict[str, object]:
         return asdict(self)
 
 
-def _tokenize_for_overlap(text: str) -> set:
+def _tokenize_for_overlap(text: str) -> set[str]:
     """中英数字混合分词——按字符类切，中文按双字粒度。
 
     用于 ``get_recent_evaluation`` 的模糊匹配：让同一组任务的两种表述
@@ -137,7 +138,7 @@ def list_recent_evaluations_for_owner(
 
     供 ``register_kanban_task`` 在拒绝时给主人格回头线索使用。
     """
-    lst = _RECENT_EVALUATIONS_BY_OWNER.get(owner_user_id, [])
+    lst = _RECENT_EVALUATIONS_BY_OWNER[owner_user_id] if owner_user_id in _RECENT_EVALUATIONS_BY_OWNER else []
     now = time.time()
     valid = [r for r in lst if now - r.created_at <= _EVAL_TTL_SECONDS]
     if len(valid) != len(lst):
@@ -242,17 +243,17 @@ _EVALUATOR_PROMPT = """你是「能力评估代理（capability_evaluator）」�
        ③ 一次性 **final 子任务**（`depends_on=[]`，**严禁 depends_on 周期子任务**——
           周期永不 completed = 死锁）：带 `not_before="<结算时刻 ISO>"`，到点自动
           派出，调 `record_list` 把流水拉回来汇总并出报告。
-     时间触发条件**严禁**走 add_interval_task 在主人格侧自己写循环——必须把
+     时间触发条件**严禁**走 schedule_task 在主人格侧自己写循环——必须把
      `recurring_trigger` 写在 ② 那个 suggested_subtask 的字段里让 Kanban 自己
      克隆执行实例；任何"等到某个绝对时间再执行一次"语义请用 ③ 子任务的
      `not_before` 字段。
-     - ①初始化状态集合：`code_agent` 或对应业务画像；
+     - ①初始化状态集合：对应业务画像，无业务画像时用 `research_agent`；
        关键工具 `record_put` 建主集合；recurring_trigger 空；not_before 空。
-     - ②周期执行（每次 fire 做一次）：对应业务画像，无业务画像时用 `code_agent`；
+     - ②周期执行（每次 fire 做一次）：对应业务画像，无业务画像时用 `research_agent`；
        关键工具为业务工具 + `record_append` / `record_update`；
        recurring_trigger **必填**（cron / interval）；not_before 空。
-     - ③期末汇总：`internal_reporter`；
-       关键工具 `record_list` + `record_summary` + `render_markdown_to_image`；
+     - ③期末汇总：`research_agent`；
+       关键工具 `record_list` + `record_summary`（仅查内部产出事实包，如需出图后续交 `render_agent`）；
        recurring_trigger 空；not_before **必填**（结算时刻 ISO）。
 
    **关于 recurring_trigger 怎么定**：必须**从用户描述的时段反推 cron**，不要
@@ -273,7 +274,7 @@ _EVALUATOR_PROMPT = """你是「能力评估代理（capability_evaluator）」�
    有上下游的子任务显式给 depends_on（引用本数组下标）。Kanban 本身不持有定时器
    （周期触发由 `recurring_trigger` 字段 + APScheduler 桥接）——若任务带
    "明天/每天/N 小时后"等时间触发条件，请在 risk_notes 里提示主人格根据情况
-   选择 `add_once_task` / `add_interval_task` 唤醒，或在 `register_kanban_task`
+   选择 `schedule_task`（once / interval）唤醒，或在 `register_kanban_task`
    时直接传 `recurring_trigger`。
 5. **不要**在 suggested_subtasks 里写"先用 web_search 查一下"这种万能兜底——那是
    research_agent 自己规划的事，不是你的拆解。
@@ -307,12 +308,12 @@ JSON / 修正版 / "另一种拆法"等任何字符。重复输出多份 JSON �
 {
   "covered": true | false,
   "missing_capabilities": ["缺什么能力1", "缺什么能力2"],
-  "available_profiles": ["research_agent", "code_agent", ...],
+  "available_profiles": ["research_agent", "render_agent", ...],
   "suggested_subtasks": [
     {
       "description": "用一句话描述",
       "required_capability": "归属能力域 / 自然语言",
-      "agent_profile": "code_agent",
+      "agent_profile": "research_agent",
       "depends_on": [0, 1],
       "params_hint": {}
     }
@@ -381,7 +382,7 @@ def _build_evaluator_context(
     for cat, tools in cat_map.items():
         for _name, base in tools.items():
             dom = base.capability_domain or cat
-            domains[dom] = domains.get(dom, 0) + 1
+            domains[dom] = (domains[dom] if dom in domains else 0) + 1
     lines.append("【框架可用能力域（工具数）】")
     lines.append(", ".join(f"{k}×{v}" for k, v in sorted(domains.items(), key=lambda x: -x[1])[:20]))
     return "\n".join(lines)
@@ -416,25 +417,22 @@ def _extract_first_json_object(text: str) -> Optional[str]:
     return None
 
 
+def _field_str(data: Mapping[str, object], key: str) -> str:
+    val = data[key] if key in data else ""
+    return str(val).strip() if val is not None else ""
+
+
+def _field_str_list(data: Mapping[str, object], key: str) -> List[str]:
+    raw = data[key] if key in data else None
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
 def _parse_evaluator_output(
     raw: str,
     owner_user_id: str,
     user_goal: str,
 ) -> CapabilityEvaluationResult:
-    """解析 evaluator 返回的 JSON。失败时返回 covered=false + risk_notes 标注。
-
-    **容错点（实测会话 17ed4f85 / e05e495b 暴露）**：
-
-    1. 某些模型偶尔会在 JSON 前面加 markdown 标题（如 ``**Capability Evaluation
-       — Virtual Stock Trading Simulation**\\n\\n```json\\n{...}```）——纯 strip
-       看不到结构，``json.loads`` 直接报 ``Expecting value: line 1 column 1
-       (char 0)``。``_extract_first_json_object`` 通用兜底：先抓 ```json 围栏，
-       否则从第一个 ``{`` 截起。
-    2. 同一份 JSON 输出两次（字段顺序换、内容略变）——``json.loads`` 抛
-       ``Extra data``；``json.JSONDecoder.raw_decode`` 解析到第一个对象结束就停。
-
-    两条兜底叠加，覆盖绝大多数 LLM 输出"格式漂移"。
-    """
+    """解析 evaluator 返回的 JSON（先围栏/首 `{` 再 `raw_decode` 容错冗余文本）。"""
     text = (raw or "").strip()
     candidate = _extract_first_json_object(text)
     if candidate is None:
@@ -448,12 +446,10 @@ def _parse_evaluator_output(
             user_goal=user_goal,
         )
     try:
-        data = json.loads(candidate)
+        data: object = json.loads(candidate)
     except json.JSONDecodeError as e:
-        # 多 JSON 拼接 / 后置闲话兜底：raw_decode 取第一个完整对象，剩下的丢弃。
         try:
-            decoder = json.JSONDecoder()
-            data, end_idx = decoder.raw_decode(candidate)
+            data, end_idx = json.JSONDecoder().raw_decode(candidate)
             logger.warning(
                 t(
                     "log.ai.kanban_evaluator_output_redundant_fail",
@@ -471,26 +467,42 @@ def _parse_evaluator_output(
                 user_goal=user_goal,
             )
 
-    subtasks: List[SuggestedSubtask] = []
-    for item in data.get("suggested_subtasks") or []:
-        if not isinstance(item, dict):
-            continue
-        subtasks.append(
-            SuggestedSubtask(
-                description=str(item.get("description", "")).strip(),
-                required_capability=str(item.get("required_capability", "")).strip(),
-                agent_profile=str(item.get("agent_profile", "")).strip(),
-                depends_on=[int(x) for x in (item.get("depends_on") or []) if isinstance(x, int)],
-                params_hint=item.get("params_hint") or {},
-            )
+    if not isinstance(data, dict):
+        return CapabilityEvaluationResult(
+            covered=False,
+            risk_notes=[f"评估代理返回非 JSON 对象，已拒绝。原始片段：{candidate[:200]!r}"],
+            summary="评估失败（输出无法解析）",
+            owner_user_id=owner_user_id,
+            user_goal=user_goal,
         )
+
+    subtasks: List[SuggestedSubtask] = []
+    raw_subtasks = data["suggested_subtasks"] if "suggested_subtasks" in data else None
+    if isinstance(raw_subtasks, list):
+        for item in raw_subtasks:
+            if not isinstance(item, dict):
+                continue
+            raw_deps = item["depends_on"] if "depends_on" in item else None
+            deps = [int(x) for x in raw_deps if isinstance(x, int)] if isinstance(raw_deps, list) else []
+            raw_hint = item["params_hint"] if "params_hint" in item else None
+            hint: Dict[str, object] = {str(k): v for k, v in raw_hint.items()} if isinstance(raw_hint, dict) else {}
+            subtasks.append(
+                SuggestedSubtask(
+                    description=_field_str(item, "description"),
+                    required_capability=_field_str(item, "required_capability"),
+                    agent_profile=_field_str(item, "agent_profile"),
+                    depends_on=deps,
+                    params_hint=hint,
+                )
+            )
+    covered_val = data["covered"] if "covered" in data else False
     return CapabilityEvaluationResult(
-        covered=bool(data.get("covered", False)),
-        missing_capabilities=[str(x) for x in (data.get("missing_capabilities") or [])],
-        available_profiles=[str(x) for x in (data.get("available_profiles") or [])],
+        covered=bool(covered_val),
+        missing_capabilities=_field_str_list(data, "missing_capabilities"),
+        available_profiles=_field_str_list(data, "available_profiles"),
         suggested_subtasks=subtasks,
-        risk_notes=[str(x) for x in (data.get("risk_notes") or [])],
-        summary=str(data.get("summary", "")).strip(),
+        risk_notes=_field_str_list(data, "risk_notes"),
+        summary=_field_str(data, "summary"),
         owner_user_id=owner_user_id,
         user_goal=user_goal,
     )
@@ -514,6 +526,7 @@ async def _run_evaluator_once(
         system_prompt=system_prompt,
         max_tokens=8000,
         create_by="CapabilityEvaluator",
+        task_kind=TASK_CAPABILITY_EVAL,
         task_level="low",
         session_id=f"capeval_{owner_user_id}_{int(time.time() * 1000) % 10_000_000}",
         is_subagent=True,
@@ -544,7 +557,7 @@ async def evaluate_capability(
     标题 / 代码围栏，或干脆截断；`_parse_evaluator_output` 已有强容错，但若仍
     解析失败，本函数会自动重试一次并在 system prompt 顶部追加更严格的"裸 JSON"
     口令——只有重试也失败才返回 covered=false。**严禁**直接放过解析失败让主人格
-    走旁路（旧版行为，导致主人格在评估失败后自行 `record_put` + `add_interval_task`，
+    走旁路（旧版行为，导致主人格在评估失败后自行 `record_put` + `schedule_task`，
     完全绕过 Kanban / 能力代理体系）。
     """
     # 短期内重复评估，直接复用上一次结果（避免主人格刷工具刷出无意义评估）

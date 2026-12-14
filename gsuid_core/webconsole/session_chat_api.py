@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import json
 import asyncio
-from typing import Any, Set, Dict, List, Tuple, Optional, Sequence
-from collections import Counter
+from typing import Any, Set, Dict, List, Tuple, Optional, Sequence, TypedDict
 
 from fastapi import Body, File, Form, Depends, WebSocket, UploadFile, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from gsuid_core.bot import RecallCapabilityState, _Bot
 from gsuid_core.models import Event
 from gsuid_core.message_history import segments_preview, get_history_manager
 from gsuid_core.webconsole.app_app import app
@@ -70,7 +70,7 @@ def _ok(data: Any) -> Dict[str, Any]:
 _SEND_ERROR_PREFIX = "__send_error__:"
 
 
-def _send_error(receipts: Optional[List[str]], bot: Any) -> str:
+def _send_error(receipts: Optional[List[str]], bot: _Bot) -> str:
     """从 ``wait_recall`` 回执里读发送结果，空串表示成功。"""
     if receipts is None:
         return ""
@@ -80,7 +80,7 @@ def _send_error(receipts: Optional[List[str]], bot: Any) -> str:
             return text[len(_SEND_ERROR_PREFIX) :] or "发送失败"
     if receipts:
         return ""
-    if getattr(bot, "_supports_recall", None) is False:
+    if bot.recall_capability_state is RecallCapabilityState.UNSUPPORTED:
         return ""
     return "适配器没有返回回执，消息可能没有发出去"
 
@@ -689,12 +689,18 @@ async def get_chat_messages(
             if cached:
                 # 按条数扣减，不能只用一个 set：库里 1 条、内存 2 条同内容时，
                 # set 会把内存那两条都当重复丢掉，只剩一条
-                cached_left = Counter((item["role"], round(item["timestamp"], 3), item["content"]) for item in cached)
+                cached_by_fp: Dict[tuple[object, float, object], List[Dict[str, object]]] = {}
+                for row in cached:
+                    fp_row = (row["role"], round(row["timestamp"], 3), row["content"])
+                    cached_by_fp.setdefault(fp_row, []).append(row)
                 extra: List[Dict[str, Any]] = []
                 for item in messages:
                     fingerprint = (item["role"], round(item["timestamp"], 3), item["content"])
-                    if cached_left[fingerprint] > 0:
-                        cached_left[fingerprint] -= 1
+                    if fingerprint in cached_by_fp and cached_by_fp[fingerprint]:
+                        matched_row = cached_by_fp[fingerprint].pop(0)
+                        for k in ("link", "speech_channel", "source_label", "visual_digests"):
+                            if k in item and k not in matched_row:
+                                matched_row[k] = item[k]
                         continue
                     extra.append(item)
                 messages = sorted(cached + extra, key=lambda item: item["timestamp"])
@@ -723,6 +729,87 @@ async def get_chat_messages(
         )
     except Exception as e:
         return _fail(f"获取消息失败: {e}")
+
+
+# ── 线程视图 / 证据（§4.7 回放） ────────────────────────────────────────
+
+
+class _EvidenceObsItem(TypedDict):
+    obs_id: str
+    tool_name: str
+    service: str
+    requested_by: str
+    requested_by_seq: int
+    credential_owner: Optional[str]
+    outcome: str
+    outcome_label: str
+    stale: bool
+    observed_at: float
+    summary: str
+    handle: str
+
+
+@app.get("/api/history/chat/{session_id}/thread_view", summary="会话线程视图文本", tags=SESSION_CHAT)
+async def get_thread_view(
+    session_id: str,
+    limit: int = 40,
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """返回该会话 A 轨历史的 ``render_window`` 线程视图文本。"""
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+    from gsuid_core.ai_core.thread_view import render_window
+
+    records = get_history_manager().get_history(ev)
+    capped = max(1, min(int(limit or 40), 200))
+    return _ok(
+        {
+            "session_id": session_id,
+            "thread_view": render_window(records, limit=capped, session_id=session_id, bot_id=str(ev.bot_id or "")),
+        }
+    )
+
+
+@app.get("/api/history/chat/{session_id}/evidence", summary="出站消息证据观测明细", tags=SESSION_CHAT)
+async def get_evidence_observations(
+    session_id: str,
+    obs_ids: str = "",
+    _: Dict[str, Any] = Depends(require_auth),
+) -> Dict[str, Any]:
+    """按出站 ``link.evidence`` 的 obs_id 返回观测明细；库中已逐出的返回空。"""
+    ev = _resolve(session_id)
+    if ev is None:
+        return _fail("无效的 session_id 格式")
+    from gsuid_core.ai_core.control.lines import EVIDENCE_STALE_AUTH, EVIDENCE_OUTCOME_LABELS
+    from gsuid_core.ai_core.evidence.store import get_evidence_store
+
+    store = get_evidence_store(session_id)
+    items: List[_EvidenceObsItem] = []
+    for raw_id in (x.strip() for x in obs_ids.split(",")):
+        if not raw_id:
+            continue
+        obs = store.find(raw_id)
+        if obs is None:
+            continue
+        stale = store.is_invalidated(obs, str(ev.bot_id))
+        items.append(
+            {
+                "obs_id": obs.obs_id,
+                "tool_name": obs.tool_name,
+                "service": obs.service,
+                "requested_by": obs.requested_by,
+                "requested_by_seq": obs.requested_by_seq,
+                "credential_owner": obs.credential_owner,
+                "outcome": obs.outcome,
+                "outcome_label": EVIDENCE_STALE_AUTH if stale else EVIDENCE_OUTCOME_LABELS[obs.outcome],
+                "stale": stale,
+                "observed_at": obs.observed_at,
+                "summary": obs.summary,
+                "handle": obs.handle,
+            }
+        )
+    return _ok({"session_id": session_id, "observations": items})
 
 
 # ---------------------------------------------------------------------------

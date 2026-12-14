@@ -16,11 +16,10 @@ from gsuid_core.ai_core.hooks.markers import format_hint
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.relationship import RelationshipView
-    from gsuid_core.message_history.manager import MessageRecord
+    from gsuid_core.message_history.manager import EventLink, MessageRecord
     from gsuid_core.ai_core.relationship.engine import SettleOutcome
     from gsuid_core.ai_core.interaction_scaffold import TurnGraph
     from gsuid_core.ai_core.relationship.signals import TurnSignals
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
 
 
 class HookCapabilityError(RuntimeError):
@@ -49,22 +48,20 @@ class AgentHookContext:
     is_subagent: bool = False
     is_correction: bool = False
     is_framework: bool = False
+    inbound_link: Optional["EventLink"] = None
     query: str = ""
+    thread_view_text: str = ""
     # ── 装配 ──
     intent: Optional[str] = None
     blocks: Dict[str, str] = field(default_factory=dict)
     retrieved: Dict[str, str] = field(default_factory=dict)
     hints: List[str] = field(default_factory=list)
     has_actionable: bool = False
-    should_speak: bool = True
     # 内核每轮填好、供套件只读的事实（不是套件自己去查库）
     mood_key: str = ""
     soft_triggered: bool = False
     prev_turn_used_tools: bool = False
     recent_report_titles: Tuple[str, ...] = ()
-    memory_guide: str = ""
-    # LongMem 证据转储 / 禁工具指令；不得用「有 memory_guide」当门。
-    memory_eval: bool = False
     # H05 pack 已按覆盖抬帽时 join 必须看见，不能只靠问句或文档头再判一次。
     memory_covered: bool = False
     # True：本轮不检索、不注入记忆（同账号 U_full / 金标粘贴）。
@@ -72,11 +69,9 @@ class AgentHookContext:
     # 本轮显式时钟（评测 HTTP clock_at）。None=墙上时钟。
     clock_at: Optional[datetime] = None
     relationship: Optional["RelationshipView"] = None
-    cheap_gate: str = ""
-    prior_user_turns: List[str] = field(default_factory=list)
     gate_history: List["MessageRecord"] = field(default_factory=list)
-    # CLASSIFY 点位唯一写入：下游 Gate / Memory / Scaffold 只读，不再各自扫文本。
-    route_decision: Optional["TurnRouteDecision"] = None
+    # 本轮唤醒类型（mention / name / quote_self / followup / receipt / private）。
+    wake_kind: str = ""
     assembled_domains: List[str] = field(default_factory=list)
     priority_speakers: Set[str] = field(default_factory=set)
     turn_graph: Optional["TurnGraph"] = None
@@ -84,20 +79,12 @@ class AgentHookContext:
     settle_outcome: Optional["SettleOutcome"] = None
     enable_system2: Optional[bool] = None
     # ── 工具 ──
-    tool_name: Optional[str] = None
-    tool_args: Dict[str, object] = field(default_factory=dict)
-    tool_return_text: Optional[str] = None
     ensured_tools: List[str] = field(default_factory=list)
     dropped_tools: List[str] = field(default_factory=list)
     addr_gated: bool = False
-    # ── 出站 ──
-    text: str = ""
-    replacement_text: Optional[str] = None
     # ── 控制 ──
     decision: HookDecision = HookDecision.CONTINUE
     decision_reason: str = ""
-    correction_requested: bool = False
-    correction_reason: str = ""
     thinking_text: str = ""
     tool_names_called: Tuple[str, ...] = ()
     result_text: str = ""
@@ -142,10 +129,6 @@ class AgentHookContext:
             raise HookCapabilityError(f"intent 只允许 闲聊/工具/问答，实际 {intent!r}")
         self.intent = intent
 
-    def set_should_speak(self, flag: bool) -> None:
-        self._require(HookCapability.SET_SHOULD_SPEAK)
-        self.should_speak = flag
-
     def append_user_hint(self, text: str) -> None:
         """追加本轮 user 侧 hint（带来源前缀，不进持久 history）。"""
         self._require(HookCapability.APPEND_HINT)
@@ -166,19 +149,6 @@ class AgentHookContext:
             if name and name not in self.dropped_tools:
                 self.dropped_tools.append(name)
 
-    def replace_text(self, text: str) -> None:
-        self._require(HookCapability.REPLACE_TEXT)
-        self.replacement_text = text
-
-    def set_tool_return(self, text: str) -> None:
-        self._require(HookCapability.REPLACE_TOOL_RETURN)
-        self.tool_return_text = text
-
-    def request_correction(self, reason: str) -> None:
-        self._require(HookCapability.REQUEST_CORRECTION)
-        self.correction_requested = True
-        self.correction_reason = reason
-
     # ── 控制码 ──
 
     def abort(self, reason: str = "") -> AgentHookResult:
@@ -188,10 +158,6 @@ class AgentHookContext:
     def silence(self, reason: str = "") -> AgentHookResult:
         self._require(HookCapability.SILENCE)
         return AgentHookResult(HookDecision.SILENCE, reason)
-
-    def veto_tool(self, reason: str = "") -> AgentHookResult:
-        self._require(HookCapability.VETO_TOOL)
-        return AgentHookResult(HookDecision.VETO_TOOL, reason)
 
     # ── 只读派生 ──
 

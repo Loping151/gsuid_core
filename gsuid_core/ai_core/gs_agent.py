@@ -3,26 +3,22 @@ PydanticAI Agent 核心模块
 基于 pydantic_ai 实现的轻量级 Agent
 """
 
-import re
+import sys
 import time
 import uuid
-import base64
 import asyncio
-from typing import TYPE_CHECKING, Any, List, Tuple, Union, Literal, TypeVar, Callable, Optional, Sequence, overload
+from typing import Any, List, Tuple, Union, Literal, TypeVar, Callable, Optional, Sequence, overload
 from datetime import datetime
+from dataclasses import dataclass
 
-import httpx
+import httpx2
 from pydantic_ai import Agent
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.messages import (
-    ImageUrl,
     TextPart,
-    VideoUrl,
     UserContent,
     ModelMessage,
     ModelRequest,
-    UploadedFile,
-    BinaryContent,
     ModelResponse,
     UserPromptPart,
 )
@@ -33,32 +29,28 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core import output_gate, output_firewall, angle_bracket_guard
+from gsuid_core.ai_core import output_gate
 from gsuid_core.ai_core.const import (
     ERROR_QUOTA_EXHAUSTED,
     STALE_CHAT_REQUEST_TTL,
 )
-from gsuid_core.ai_core.utils import (
-    ERROR_TIMEOUT_TEXT,
-    ERROR_RESULT_PREFIX,
-    ERROR_CONTENT_REJECTED,
-    send_chat_result,
-    fetch_video_bytes,
-    is_silence_marker,
-    _is_content_rejected,
-    materialize_image_url,
-    _is_image_payload_error,
-    compact_session_history,
-    _is_retryable_client_error,
-    _is_non_retryable_model_error,
-    _strip_remote_images_from_history,
-)
 from gsuid_core.ai_core.models import ToolContext
+from gsuid_core.ai_core.control import angle_guard as angle_bracket_guard
+from gsuid_core.ai_core.delivery import send_chat_result
 from gsuid_core.ai_core.rag.tools import (
     ToolList,
 )
 from gsuid_core.ai_core.quota_guard import quota_breaker, classify_provider_error
+from gsuid_core.ai_core.agent_errors import (
+    ERROR_TIMEOUT_TEXT,
+    ERROR_RESULT_PREFIX,
+    ERROR_CONTENT_REJECTED,
+    _is_content_rejected,
+    _is_retryable_client_error,
+    _is_non_retryable_model_error,
+)
 from gsuid_core.ai_core.prefix_probe import PrefixSnapshot
+from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.configs.models import (
     AnyModel,
     get_model_for_task,
@@ -66,16 +58,80 @@ from gsuid_core.ai_core.configs.models import (
     get_config_name_for_task,
     get_2nd_config_name_for_task,
     get_model_fingerprint_for_task,
+    reset_shared_model_http_client_by_full_name,
 )
 from gsuid_core.ai_core.session_logger import AISessionLogger, ProactiveSource
+from gsuid_core.ai_core.history_compact import (
+    _is_image_payload_error,
+    compact_session_history,
+    _strip_remote_images_from_history,
+)
 from gsuid_core.ai_core.persona.prompts import CHARACTER_BUILDING_TEMPLATE
+
+# 兼容 re-export：单测 / 外部仍从 gs_agent 取 run-once 共享符号
+from gsuid_core.ai_core.agent_run.support import (
+    _FAKE_DONE_RE as _FAKE_DONE_RE,
+    _RENDER_TOOL_NAMES as _RENDER_TOOL_NAMES,
+    _THRASH_FUSE_NUDGE as _THRASH_FUSE_NUDGE,
+    _FAKE_DONE_CASUAL_RE as _FAKE_DONE_CASUAL_RE,
+    _SEARCHISH_TOOL_HINTS as _SEARCHISH_TOOL_HINTS,
+    _FAKE_DONE_QUESTION_RE as _FAKE_DONE_QUESTION_RE,
+    _INTERACTIVE_CREATE_BY as _INTERACTIVE_CREATE_BY,
+    _FAKE_DONE_TASK_NOUN_RE as _FAKE_DONE_TASK_NOUN_RE,
+    _MAIN_PERSONA_CREATE_BY as _MAIN_PERSONA_CREATE_BY,
+    _THRASH_SAME_TOOL_LIMIT as _THRASH_SAME_TOOL_LIMIT,
+    _FAKE_DONE_THIRD_SUBJ_RE as _FAKE_DONE_THIRD_SUBJ_RE,
+    TraceKind as TraceKind,
+    _append_user_text as _append_user_text,
+    _claims_fake_done as _claims_fake_done,
+    turn_reply_metadata as turn_reply_metadata,
+    _correction_nudge_markers as _correction_nudge_markers,
+    _format_capability_roster as _format_capability_roster,
+    _tool_return_looks_failed as _tool_return_looks_failed,
+    usage_limit_return_payload as usage_limit_return_payload,
+    _tool_return_is_async_pending as _tool_return_is_async_pending,
+    _pool_overlaps_capability_agent as _pool_overlaps_capability_agent,
+    _tool_call_targets_render_agent as _tool_call_targets_render_agent,
+    _tool_return_is_effectual_write as _tool_return_is_effectual_write,
+    _capability_exclusive_tool_names as _capability_exclusive_tool_names,
+    _matched_delegation_only_profile as _matched_delegation_only_profile,
+    _update_thrash_streak_for_response as _update_thrash_streak_for_response,
+)
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.interaction_scaffold import CheapGate, TurnGraph
+from gsuid_core.ai_core.configs.task_kinds import (
+    TASK_BUILD_PERSONA,
+    TASK_IMAGE_DESC_SUMMARY,
+    capability_agent_task_kind,
+)
+from gsuid_core.ai_core.agent_run.budget_ctx import (
+    _current_budget_scope as _current_budget_scope,
+    budget_scope_from_event as _budget_scope_from_event,
+    set_budget_scope_context as set_budget_scope_context,
+    reset_budget_scope_context as reset_budget_scope_context,
+)
+from gsuid_core.ai_core.interaction_scaffold import TurnGraph
 from gsuid_core.ai_core.configs.provider_router import (
     provider_router,
+    priority_for_create_by,
     looks_like_provider_failure,
 )
-from gsuid_core.ai_core.capability_agents.delegation_contracts import (
+from gsuid_core.ai_core.control.outbound_detectors import (
+    SOFT_JUDGE_CATEGORIES as _SOFT_JUDGE_CATEGORIES,
+    NEVER_RELEASE_CATEGORIES as _NEVER_RELEASE_CATEGORIES,
+    LAST_RESORT_SEND_ORIGINAL_CATEGORIES as _LAST_RESORT_SEND_ORIGINAL_CATEGORIES,
+    FirewallHit,
+    build_ooc_warning,
+    inspect_outbound_ooc,
+    is_ooc_firewall_enabled,
+)
+from gsuid_core.ai_core.multimodal.inbound_prepare import (
+    InboundMediaContext,
+    is_video_item,
+    prepare_user_message,
+    extract_model_support,
+    prepare_video_content,
+)
+from gsuid_core.ai_core.capability_agents.delegation_contracts import (  # noqa: F401
     POST_TOOL_FAIL_CONTRACT as _POST_TOOL_FAIL_CONTRACT,
     POST_TOOL_OUTPUT_CONTRACT as _POST_TOOL_OUTPUT_CONTRACT,
     POST_TOOL_FAIL_CONTRACT_RENDER as _POST_TOOL_FAIL_CONTRACT_RENDER,
@@ -85,148 +141,11 @@ from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     post_tool_contracts_for as _post_tool_contracts_for,
 )
 
-# 兼容 re-export：单测 / 外部仍从 gs_agent 取 POST_TOOL 契约常量
-_ = (
-    _POST_TOOL_FAIL_CONTRACT,
-    _POST_TOOL_FAIL_CONTRACT_CAPABILITY,
-    _POST_TOOL_FAIL_CONTRACT_RENDER,
-    _POST_TOOL_OUTPUT_CONTRACT,
-    _POST_TOOL_OUTPUT_CONTRACT_CAPABILITY,
-    _POST_TOOL_OUTPUT_CONTRACT_RENDER,
-    _post_tool_contracts_for,
-)
-
 _T = TypeVar("_T")
-
-# 超过 max_history 时裁到 max_history * 该比例；越低则单次腾出越多、compact 越稀。
-# compact 走 keep_prefix（保头裁中段），绝不砍头部字节——前缀缓存的前提。
 _HISTORY_TRIM_RATIO = 0.6
+_MAIN_SESSION_PREFIX_TTL_S = 1800.0
 
-# 预算 scope + run-once 共享符号（实现在 agent_run；此处 re-export 保持 import 稳定）
-from gsuid_core.ai_core.agent_run.support import (  # noqa: E402
-    _FAKE_DONE_RE,
-    _FAKE_DONE_NUDGE,
-    _RENDER_TOOL_NAMES,
-    _THRASH_FUSE_NUDGE,
-    _FAKE_DONE_CASUAL_RE,
-    _SEARCHISH_TOOL_HINTS,
-    _FAKE_DONE_QUESTION_RE,
-    _INTERACTIVE_CREATE_BY,
-    _RENDER_DELEGATE_NUDGE,
-    _FAKE_DONE_TASK_NOUN_RE,
-    _MAIN_PERSONA_CREATE_BY,
-    _THRASH_SAME_TOOL_LIMIT,
-    _FAKE_DONE_THIRD_SUBJ_RE,
-    _STRUCTURAL_ZERO_TOOL_NUDGE,
-    TraceKind,
-    _append_user_text,
-    _claims_fake_done,
-    turn_reply_metadata,
-    _correction_nudge_markers,
-    _format_capability_roster,
-    _tool_return_looks_failed,
-    usage_limit_return_payload,
-    _tool_return_is_async_pending,
-    _pool_overlaps_capability_agent,
-    _tool_call_targets_render_agent,
-    _tool_return_is_effectual_write,
-    _capability_exclusive_tool_names,
-    _matched_delegation_only_profile,
-    _update_thrash_streak_for_response,
-)
-from gsuid_core.ai_core.agent_run.budget_ctx import (  # noqa: E402
-    _current_budget_scope,
-    budget_scope_from_event as _budget_scope_from_event,
-    set_budget_scope_context,
-    reset_budget_scope_context,
-)
-
-# 阻止 ruff F401 删掉仅被测试 import 的 re-export
-_ = (
-    TraceKind,
-    _FAKE_DONE_CASUAL_RE,
-    _FAKE_DONE_NUDGE,
-    _FAKE_DONE_QUESTION_RE,
-    _FAKE_DONE_RE,
-    _FAKE_DONE_TASK_NOUN_RE,
-    _FAKE_DONE_THIRD_SUBJ_RE,
-    _INTERACTIVE_CREATE_BY,
-    _MAIN_PERSONA_CREATE_BY,
-    _RENDER_DELEGATE_NUDGE,
-    _RENDER_TOOL_NAMES,
-    _SEARCHISH_TOOL_HINTS,
-    _STRUCTURAL_ZERO_TOOL_NUDGE,
-    _THRASH_FUSE_NUDGE,
-    _THRASH_SAME_TOOL_LIMIT,
-    _append_user_text,
-    _capability_exclusive_tool_names,
-    _claims_fake_done,
-    _correction_nudge_markers,
-    _format_capability_roster,
-    _matched_delegation_only_profile,
-    _pool_overlaps_capability_agent,
-    _tool_call_targets_render_agent,
-    _tool_return_is_async_pending,
-    _tool_return_is_effectual_write,
-    usage_limit_return_payload,
-    _tool_return_looks_failed,
-    _update_thrash_streak_for_response,
-    reset_budget_scope_context,
-    set_budget_scope_context,
-    _current_budget_scope,
-    _budget_scope_from_event,
-)
-
-# OOC 修复 5.5：角色锚定消息提取
-# 结构化格式特征（markdown 表格、编号列表、加粗标题）——命中即非"在角色内"
-_STRUCTURED_FORMAT_RE = re.compile(
-    r"^\s*\|.*\|.*\|"  # markdown 表格行
-    r"|^\s*\d+[\.\)、]\s"  # 编号列表
-    r"|^\s*\*\*[^*]+\*\*\s*[:：]?"  # 加粗标题
-    r"|^\s*[-•]\s+\*\*",  # 加粗列表项
-    re.MULTILINE,
-)
-
-
-def _extract_character_anchors(history: list[ModelMessage], count: int = 2) -> list[ModelMessage]:
-    """从历史中提取最早的、最符合角色设定的 assistant 文本回复作为"锚定消息"。
-
-    选择标准（轻量规则，无 LLM）：
-    - 是 ModelResponse 且包含 TextPart（非纯 ToolCallPart）
-    - 文本长度 ≤ 150 字（角色短句）
-    - 不含结构化格式（表格/编号/加粗标题）
-    - 优先选择含语气词/省略号/角色动作描写的回复
-
-    返回最多 ``count`` 条 ModelResponse 消息（保持原始顺序）。
-    """
-    from pydantic_ai.messages import TextPart as _TP, ModelResponse as _MR
-
-    anchors = []
-    for msg in history:
-        if len(anchors) >= count:
-            break
-        if not isinstance(msg, _MR):
-            continue
-        # 提取文本内容
-        text_parts = [p.content for p in msg.parts if isinstance(p, _TP) and p.content.strip()]
-        if not text_parts:
-            continue
-        text = text_parts[0]
-        # 跳过过长回复（OOC 特征）
-        if len(text) > 150:
-            continue
-        # 跳过含结构化格式的回复
-        if _STRUCTURED_FORMAT_RE.search(text):
-            continue
-        # 跳过 <SILENCE> 和系统标记
-        if text.strip() in ("<SILENCE>", ""):
-            continue
-        anchors.append(msg)
-    return anchors
-
-
-# scope_key（记忆 scope，见 memory/scope.py）→ 可嵌进 session_id 的一段指向标识： group:789012 →
-# group-789012 / user_global:12345 → uglobal-12345 /
+# scope_key（记忆 scope，见 memory/scope.py）→ 可嵌进 session_id 的一段指向标识
 _SCOPE_SEG_CODE: dict[str, str] = {
     "group": "group",
     "user_global": "uglobal",
@@ -240,16 +159,53 @@ def _scope_id_segment(scope_key: Optional[str]) -> str:
     if not scope_key:
         return ""
     prefix, _, rest = scope_key.partition(":")
-    code = _SCOPE_SEG_CODE.get(prefix)
-    if not code or not rest:
-        return ""
-    return f"{code}-{rest}"
+    code = _SCOPE_SEG_CODE[prefix] if prefix in _SCOPE_SEG_CODE else ""
+    return f"{code}-{rest}" if code and rest else ""
+
+
+@dataclass(frozen=True, slots=True)
+class _TerminalErrorSpec:
+    """终局失败的统一记账规格（统计类目 / 返回详情 / 日志文案 / 可选日志类目）。"""
+
+    stats_type: str
+    fail_detail: str
+    log_message: str
+    session_type: str | None = None
+    is_unexpected: bool = False
+
+
+def _classify_terminal_error(exc: Exception, err_str: str, *, non_retryable: bool) -> _TerminalErrorSpec:
+    """把不可重试或重试耗尽后的异常映射为统一的记账与日志规格。"""
+    if non_retryable:
+        assert isinstance(exc, ModelHTTPError)
+        if _is_content_rejected(exc):
+            return _TerminalErrorSpec(
+                "content_rejected",
+                ERROR_CONTENT_REJECTED,
+                i18n_t("log.agent.pydanticai_refused_process_input", p0=exc.status_code, err_str=err_str),
+            )
+        return _TerminalErrorSpec(
+            "client_error",
+            err_str,
+            i18n_t("log.agent.pydanticai_client_fail_retry_err", p0=exc.status_code, err_str=err_str),
+        )
+    if _is_http_timeout_error(exc):
+        return _TerminalErrorSpec("timeout", ERROR_TIMEOUT_TEXT, i18n_t("log.agent.pydanticai_run_fail_request", e=exc))
+    if _is_http_transport_error(exc):
+        low = err_str.lower()
+        if "rate" in low or "429" in low or "limit" in low:
+            return _TerminalErrorSpec("rate_limit", err_str, i18n_t("log.agent.pydanticai_run_fail_rate", e=exc))
+        return _TerminalErrorSpec("network_error", err_str, i18n_t("log.agent.pydanticai_run_fail_network", e=exc))
+    return _TerminalErrorSpec(
+        "api_529_error" if "529" in err_str else "agent_error",
+        err_str,
+        i18n_t("log.agent.pydanticai_run_fail", e=exc),
+        session_type="agent_error",
+        is_unexpected=True,
+    )
 
 
 from gsuid_core.ai_core.agent_run import RunOnceMixin  # noqa: E402
-
-if TYPE_CHECKING:
-    from gsuid_core.ai_core.classifier.turn_router import TurnRouteDecision
 
 
 class GsCoreAIAgent(RunOnceMixin):
@@ -282,15 +238,17 @@ class GsCoreAIAgent(RunOnceMixin):
         on_trace: Optional[Callable[[TraceKind, str], None]] = None,
         capability_node_id: Optional[str] = None,
         thinking: Optional[ThinkingLevel] = None,
+        task_kind: Optional[str] = None,
     ):
-        # max_tokens / max_history 未显式传入时落到全局配置（主对话等走默认的路径据此可调）
-        _max_history: int = max_history if max_history is not None else ai_config.get_config("agent_max_history").data
+        # max_tokens / max_history 未显式传入时落到全局配置
+        _max_history: int = (
+            max_history if max_history is not None else int(ai_config.get_config("agent_max_history").data)
+        )
         _max_tokens: int = max_tokens if max_tokens is not None else ai_config.get_config("agent_max_tokens").data
         self.history: List[ModelMessage] = []
         self._prefix_snapshot: Optional["PrefixSnapshot"] = None
         self._session_toolset_frozen: Optional[List[str]] = None
         self._session_toolset_tags: Optional[frozenset[str]] = None
-        self._session_appended_tools: List[str] = []
         self._last_logged_tool_names: Optional[List[str]] = None
         self._last_run_find_tools_names: List[str] = []
         self.max_history = _max_history
@@ -300,6 +258,8 @@ class GsCoreAIAgent(RunOnceMixin):
         self.persona_name = persona_name  # 用于热重载检查
         # 本会话建提示词时看到的人格/提示词组 mtime。按会话记，避免只重载一路。
         self.persona_source_mtime: float = 0.0
+        # B 轨线程视图是否要追溯块：新建/恢复为 True，主模型跑过一轮后 H2 置 False
+        self.thread_backfill_due: bool = True
         # 用于串行执行 run 方法的锁
         self._run_lock = asyncio.Lock()
         # A: 同 Session 新消息抢答时 set，当前 generation 在节点间隙 abort
@@ -310,15 +270,20 @@ class GsCoreAIAgent(RunOnceMixin):
         self._history_iter_active: bool = False
         # 4.7 supersede 交接语已删：在途根任务由 build_task_context 每轮从库注入。
         self.max_tokens = _max_tokens
-        # 思考轮由 request_limit_for(create_by) 决定，此参数不再生效。
+        # 仅显式传入 <=8192 的有界后台/工具上限才下发 wire，防 16k/50k 默认值触发上游 400。
+        self._wire_max_tokens: Optional[int] = (
+            max_tokens if (max_tokens is not None and 0 < max_tokens <= 8192) else None
+        )
+        # 思考轮按 create_by 分档；正整数 max_iterations 仅收紧上限，不放宽全局配置。
         self.max_iterations = max_iterations
-        # C-4 墙钟软预算(秒)覆写：None=沿用全局 scaffold_wall_clock_budget；<=0=本 Agent 关闭软预算。
-        # 长流程入口（编排 / 多轮工具 + 等人确认）必须放宽，否则永远跑不到终态。
+        # 墙钟预算(秒)：None 或 <=0 表示不启用；显式 >0 时到期先软收敛，超宽限硬截断。
         self.wall_clock_budget = wall_clock_budget
         # 轨迹观察者：让宿主前端看见模型推理与工具调用，不必去翻 session log。
         # 契约见 _emit_trace。
         self.on_trace = on_trace
         self.task_level: Literal["high", "low"] = task_level  # 任务级别，用于选择对应的模型配置
+        # 任务类型 ID（configs/task_kinds）：用户可按任务覆盖模型，None=只按 task_level
+        self.task_kind: Optional[str] = task_kind
 
         self.create_by = create_by
         # 本 run 出站模式 / 用量分类；run() 入口写入，纠正轮读同一份
@@ -344,12 +309,12 @@ class GsCoreAIAgent(RunOnceMixin):
         self.dynamic_tools: Optional[bool] = dynamic_tools
         # 本轮显式时钟（评测 HTTP clock_at）。生产 WS 为 None，检索回落墙上时钟。
         self.turn_clock: Optional[datetime] = None
-        # 前置路由结论（handle_ai 在 run 前写入）。内环脚手架只读，不重新扫文本。
-        self.route_decision: Optional["TurnRouteDecision"] = None
         # 预算归属 scope：(group_id, user_id, bot_id)。ev 缺失的自主入口经 bind_budget_scope
         # 显式绑定，使 Token 记入对应 Session 额度并受闸门约束；None=未绑定，回退 contextvar。
         self._budget_scope: Optional[Tuple[str, str, str]] = None
         self._anchor_journal_ts: float = 0.0
+        # 过期前缀滚出原首轮后，下一真人轮需补挂生活手账与角色沉浸锚点
+        self._session_anchor_due: bool = False
 
         # 连续无工具轮数只做计数。催工具只在上一轮思考点了已装配工具却没调用时。
         self._consecutive_no_tool_rounds: int = 0
@@ -364,10 +329,8 @@ class GsCoreAIAgent(RunOnceMixin):
         self._recent_user_texts: List[str] = []
         # by_bot 单轮已发送文本去重集合：弱模型常跨轮重复同一段最终答复，叠加瞬时 故障重试重发，
         self._run_sent_texts: set[str] = set()
+        self._run_sent_order: List[str] = []
         self.read_image_ids: set[str] = set()
-        # 本用户轮内模型对框架校验的申辩理由（dispute_directive 写，settle 读）。
-        # 与 _run_sent_texts 同样同引用透传进纠正轮，使外层能看到内层的申辩。
-        self._run_disputes: List[str] = []
         # 最近一次 attempt 内已执行的工具名（与 _execute_run_once 的局部列表同引用）：
         self._last_attempt_tool_calls: List[str] = []
         # 纠正轮是新 RunOnceState；cleanup 把结构事实写到宿主，外层 settle 再并回父 st。
@@ -375,6 +338,7 @@ class GsCoreAIAgent(RunOnceMixin):
         self._last_attempt_image_sent: bool = False
         self._last_attempt_pending_async: bool = False
         self._last_attempt_has_status_tool: bool = False
+        self._last_attempt_tool_outcomes: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
         self._last_attempt_thinking: str = ""
         # C-2 漂移预算的上轮计数：只在计数**增加**时注入提醒，防一次 push 滞留
         # recent 窗口导致后续每轮重复唠叨（会话级状态，正是"预算"的容器）。
@@ -387,22 +351,31 @@ class GsCoreAIAgent(RunOnceMixin):
         self.model_config_name: Optional[str] = None
         self.model_config_fingerprint: Optional[str] = None
         if self.model is None:
-            self.model = get_model_for_task(task_level)
-            self.model_config_name = get_config_name_for_task(task_level)
-            self.model_config_fingerprint = get_model_fingerprint_for_task(task_level)
+            self.model = get_model_for_task(task_level, task_kind)
+            self.model_config_name = get_config_name_for_task(task_level, task_kind)
+            self.model_config_fingerprint = get_model_fingerprint_for_task(task_level, task_kind)
         # 本次 run 实际路由到的配置全名：故障切换时会临时指向备用配置，与 model 同步；
         # 显式传 model 的会话恒为 None（无配置文件可读）。
         self._active_config_name: Optional[str] = self.model_config_name
 
         # 初始化会话日志记录器：所有 Agent 恒有 logger（session_id 已在上方自动派生
         # 兜底），因此 _session_logger 非 Optional，run() 中不再需要 None 守卫。
+        _logger_task_kind = self.task_kind or (
+            capability_agent_task_kind(self.capability_node_id) if self.capability_node_id else None
+        )
         self._session_logger: AISessionLogger = AISessionLogger(
             session_id=session_id,
             system_prompt=system_prompt,
             persona_name=persona_name,
             create_by=create_by,
             is_subagent=is_subagent,
+            task_kind=_logger_task_kind,
         )
+
+    @property
+    def is_running(self) -> bool:
+        """当前会话是否正在执行一轮 run（对外公开状态，避免跨模块触碰 _run_lock）。"""
+        return self._run_lock.locked()
 
     @property
     def last_run_sent_visible_reply(self) -> bool:
@@ -414,9 +387,23 @@ class GsCoreAIAgent(RunOnceMixin):
         return bool(self._run_sent_texts)
 
     @property
+    def last_run_sent_image(self) -> bool:
+        """本轮 run 是否已向用户发出过图片。"""
+        return self._last_attempt_image_sent
+
+    @property
+    def last_run_tool_outcomes(self) -> tuple[frozenset[str], frozenset[str]]:
+        """本轮成功与报错的工具名集合 ``(succeeded, failed)``。"""
+        return self._last_attempt_tool_outcomes
+
+    @property
     def last_run_visible_texts(self) -> tuple[str, ...]:
         """本轮已出站的可见台词（插入序）。评测 HTTP 在 SILENCE 返回时拼回这条。"""
         return tuple(self._run_sent_texts)
+
+    def close_session_logger(self) -> None:
+        """关闭会话日志句柄，供无常驻会话的后台一次性调用收尾。"""
+        self._session_logger.close()
 
     def _emit_trace(self, kind: TraceKind, text: str) -> None:
         """把模型思考 / 工具调用轨迹推给观察者（``on_trace``）。
@@ -479,72 +466,6 @@ class GsCoreAIAgent(RunOnceMixin):
         # 保证下次 _agent.iter(message_history=self.history) 入参自洽。
         self.extract_history()
 
-    async def locked_append_then_run(
-        self,
-        user_content: str | Sequence[UserContent],
-        assistant_text: str,
-        followup: str | Sequence[UserContent] | None,
-        bot: Bot | None,
-        ev: Event | None,
-        *,
-        is_framework_injection: bool,
-        budget_gate: bool,
-        stats_chat_type: str,
-    ) -> str | None:
-        """先写入命令回执，再在同一把锁里决定要不要点评。
-
-        锁要盖住两步：提及应答不能读到只写了一半的 history。
-        没有点评时返回 None；点评跑过则返回模型正文，沉默时是空串。
-        """
-        async with self._run_lock:
-            prev_stream = self._outbound_stream
-            prev_stats = self._stats_chat_type
-            self._cancel_generation = asyncio.Event()
-            self._running_framework = bool(is_framework_injection)
-            self._outbound_stream = False
-            self._stats_chat_type = stats_chat_type
-            try:
-                self.append_command_receipt(user_content, assistant_text)
-                if followup is None:
-                    return None
-                result = await self._run_under_lock(
-                    user_message=followup,
-                    bot=bot,
-                    ev=ev,
-                    rag_context=None,
-                    tools=None,
-                    # return 先交回正文。点评落盘后再发，避免下一位在落盘前又去读源码。
-                    return_mode="return",
-                    output_type=None,
-                    enqueue_ts=None,
-                    intent=None,
-                    has_active_task=False,
-                    budget_gate=budget_gate,
-                    suppress_intermediate_text=False,
-                    turn_graph=None,
-                    cheap_gate=None,
-                    is_framework_injection=is_framework_injection,
-                )
-                if isinstance(result, str):
-                    return result
-                return ""
-            finally:
-                self._running_framework = False
-                self._outbound_stream = prev_stream
-                self._stats_chat_type = prev_stats
-
-    def append_command_receipt(
-        self,
-        user_content: str | Sequence[UserContent],
-        assistant_text: str,
-    ) -> None:
-        """把命令原话和已发出的回执追加到 history 尾部。不改 system_prompt。"""
-        if not assistant_text:
-            return
-        self.history.append(ModelRequest(parts=[UserPromptPart(content=user_content)]))
-        self.history.append(ModelResponse(parts=[TextPart(content=assistant_text)]))
-        self.extract_history()
-
     def _ensure_system_prompt_in_history(self) -> None:
         """非空 history 缺 SystemPromptPart 时补齐（防 proactive 首轮或外部装入历史丢失 system_prompt）。"""
         if not self.history or not self.system_prompt:
@@ -572,15 +493,24 @@ class GsCoreAIAgent(RunOnceMixin):
         if self._history_iter_active:
             return
         before: int = len(self.history)
+        from gsuid_core.ai_core.agent_run.support import _first_real_user_prompt_part
+
+        old_first_user = _first_real_user_prompt_part(self.history)
         self.history, did_truncate = compact_session_history(
             self.history,
             self.max_history,
             trim_ratio=_HISTORY_TRIM_RATIO,
+            max_prefix_age_s=_MAIN_SESSION_PREFIX_TTL_S if self.create_by in _MAIN_PERSONA_CREATE_BY else None,
         )
         self._ensure_system_prompt_in_history()
         after: int = len(self.history)
         # 仅「因超长主动裁剪且确有条目被丢弃」才打 auto_compact（供 webconsole 画独立色块）
         if did_truncate and after < before:
+            self.thread_backfill_due = True
+            new_first_user = _first_real_user_prompt_part(self.history)
+            if old_first_user is not None and new_first_user is not old_first_user:
+                if ai_config.get_config("enable_deepseek_rp").data:
+                    self._session_anchor_due = True
             self._session_logger.log_history_reset("auto_compact", {"before": before, "after": after})
         logger.debug(i18n_t("log.agent.history_processed_entries", p0=len(self.history)))
 
@@ -603,12 +533,12 @@ class GsCoreAIAgent(RunOnceMixin):
         if self.model_config_name is None:
             return False
 
-        current = get_config_name_for_task(self.task_level)
+        current = get_config_name_for_task(self.task_level, self.task_kind)
         # 配置被清空（current 为空）时不动：避免把仍可用的会话打成不可用。
         if not current:
             return False
 
-        current_fp = get_model_fingerprint_for_task(self.task_level)
+        current_fp = get_model_fingerprint_for_task(self.task_level, self.task_kind)
         # 全名与内容指纹都未变才视为无变化；任一变化都触发热替换。
         if current == self.model_config_name and current_fp == self.model_config_fingerprint:
             return False
@@ -616,7 +546,7 @@ class GsCoreAIAgent(RunOnceMixin):
         # 仅捕获配置非法（空名/未知 provider）这一可预期失败：沿用原模型不打断会话；
         # 其余意外错误照常抛出，符合 §1.1 不吞噬非预期异常。
         try:
-            new_model = get_model_for_task(self.task_level)
+            new_model = get_model_for_task(self.task_level, self.task_kind)
         except ValueError as e:
             logger.warning(
                 i18n_t(
@@ -633,6 +563,7 @@ class GsCoreAIAgent(RunOnceMixin):
         # close 会拖垮全进程会话（曾致所有请求报 client has been closed），交给 GC 即可。
         self.model = new_model
         self.model_config_name = current
+        self._active_config_name = current
         self.model_config_fingerprint = current_fp
         # 全名变=换配置文件；全名同指纹变=原地改了当前配置文件字段。
         change_desc = f"{old} → {current}" if old != current else f"{current}（配置内容已更新）"
@@ -646,28 +577,9 @@ class GsCoreAIAgent(RunOnceMixin):
         )
         return True
 
-    @staticmethod
-    def _is_video_item(item: UserContent) -> bool:
-        """内容项是否为视频（VideoUrl 或视频类 BinaryContent）。"""
-        if isinstance(item, VideoUrl):
-            return True
-        return isinstance(item, BinaryContent) and str(item.media_type or "").startswith("video/")
-
-    @staticmethod
-    def _is_native_video_part(item: UserContent) -> bool:
-        """已转成可直投模型的视频 file/url（不含图片 BinaryContent）。"""
-        if isinstance(item, VideoUrl):
-            return True
-        if isinstance(item, BinaryContent):
-            return str(item.media_type or "").startswith("video/")
-        if isinstance(item, UploadedFile):
-            return str(item.media_type or "").startswith("video/")
-        return False
-
     def _routed_provider(self) -> str:
         """本轮实际模型的 provider，不用任务主配置（failover 后会不同）。"""
-        from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-        from pydantic_ai.models.anthropic import AnthropicModel
+        from pydantic_ai.models import Model
 
         from gsuid_core.ai_core.configs.models import (
             get_provider_for_task,
@@ -678,13 +590,16 @@ class GsCoreAIAgent(RunOnceMixin):
         if name:
             return parse_provider_config_name(name)[0]
         model = self.model
-        if isinstance(model, (OpenAIChatModel, OpenAIResponsesModel)):
+        if isinstance(model, Model):
+            sys_name = model.system.lower()
+            if sys_name in ("google", "gemini"):
+                return "gemini"
+            if sys_name == "anthropic":
+                return "anthropic"
             return "openai"
-        if isinstance(model, AnthropicModel):
-            return "anthropic"
         if model is not None:
             return "gemini"
-        return get_provider_for_task(self.task_level)
+        return get_provider_for_task(self.task_level, self.task_kind)
 
     def _quota_breaker_key(self) -> str:
         """配额熔断的分闸键：本轮实际激活的模型配置全名。
@@ -701,12 +616,8 @@ class GsCoreAIAgent(RunOnceMixin):
         name = self._active_config_name or self.model_config_name
         if not name:
             return fallback
-        data = get_model_config_by_full_name(name).get_config("model_support").data
-        if isinstance(data, list):
-            return [str(x) for x in data]
-        if isinstance(data, str):
-            return data
-        return fallback
+        data: object = get_model_config_by_full_name(name).get_config("model_support").data
+        return extract_model_support(data, fallback)
 
     def _model_declares_video(self) -> bool:
         """当前路由配置是否声明 video。无配置文件时偏可见（True）。"""
@@ -751,329 +662,47 @@ class GsCoreAIAgent(RunOnceMixin):
                 )
         return "file", 12, "off"
 
-    async def _video_item_to_bytes(self, item: UserContent) -> tuple[bytes, str]:
-        """视频内容项 → (字节, mime)。"""
-        if isinstance(item, BinaryContent):
-            return item.data, str(item.media_type or "video/mp4")
-        assert isinstance(item, VideoUrl)
-        return await fetch_video_bytes(item.url)
-
-    async def _frames_from_video_bytes(self, data: bytes, mime: str, video_idx: int) -> list[UserContent]:
-        from gsuid_core.ai_core.multimodal.frame_extract import extract_frames_ffmpeg
-
-        video_format = mime.split("/")[-1] or "mp4"
-        frames = await extract_frames_ffmpeg(data, video_format=video_format, interval_seconds=2.0)
-        result: list[UserContent] = [
-            f"--- 视频{video_idx} 抽帧（每 2 秒 1 帧，共 {len(frames)} 帧，按时间顺序排列）---"
-        ]
-        for frame in frames:
-            b64 = base64.b64encode(frame).decode("ascii")
-            result.append(ImageUrl(url=f"data:image/jpeg;base64,{b64}"))
-        logger.info(
-            i18n_t(
-                "log.agent.video_frame_sampled_images",
-                p0=video_idx,
-                p1=len(frames),
-            )
+    def _media_context(
+        self,
+        model_support: str | list[str],
+        *,
+        include_video_settings: bool,
+    ) -> InboundMediaContext:
+        return InboundMediaContext(
+            model=self.model,
+            provider=self._routed_provider(),
+            model_support=self._routed_model_support(model_support),
+            task_level=self.task_level,
+            task_kind=self.task_kind,
+            openai_video_settings=self._routed_openai_video_settings()
+            if include_video_settings
+            else ("file", 12, "off"),
+            session_id=self.session_id,
+            persona_name=self.persona_name,
+            disable_direct_image=self._disable_direct_image_in_run,
         )
-        return result
 
     async def _prepare_video_content(
         self,
         content_list: list[UserContent],
         model_support: str | list[str],
     ) -> list[UserContent]:
-        """视频内容项转换（在图片分支**之前**执行）。
-
-        IM 视频不要喂 VideoUrl（Gemini 只认 YouTube / Files URI）。字节按实际
-        路由模型投递：gemini Files API、openai ``type=file``、否则抽帧或文本占位。
-        ``/v1/files`` 缺失时禁止无界 base64。
-        """
-        if not any(self._is_video_item(item) for item in content_list):
+        """薄转发到 ``multimodal.inbound_prepare.prepare_video_content``。"""
+        if not any(is_video_item(item) for item in content_list):
             return content_list
-
-        from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
-
-        from gsuid_core.ai_core.multimodal.gemini_files import (
-            is_gemini_file_uri,
-            upload_media_for_task,
-        )
-        from gsuid_core.ai_core.multimodal.openai_files import (
-            video_filename,
-            video_delivery_mode,
-            video_bytes_to_openai_content,
-            openai_files_client_from_model,
+        return await prepare_video_content(
+            content_list, self._media_context(model_support, include_video_settings=True)
         )
 
-        model_support = self._routed_model_support(model_support)
-        provider = self._routed_provider()
-        supports_video = "video" in model_support
-        supports_image = "image" in model_support
-        openai_format, video_inline_max_mb, video_url_passthrough = self._routed_openai_video_settings()
-        if isinstance(self.model, OpenAIResponsesModel) and openai_format == "video_url":
-            logger.warning(i18n_t("log.agent.video_openai_responses_fallback"))
-            openai_format = "file"
-        mode = video_delivery_mode(
-            supports_video=supports_video,
-            supports_image=supports_image,
-            provider=provider,
-            openai_format=openai_format,
-        )
-
-        result: list[UserContent] = []
-        video_idx = 0
-        for item in content_list:
-            if not self._is_video_item(item):
-                result.append(item)
-                continue
-            video_idx += 1
-
-            if mode == "unavailable":
-                if supports_video:
-                    logger.warning(i18n_t("log.agent.declared_video_image_frame"))
-                    result.append(f"--- 视频{video_idx}: [当前模型无法读取该视频内容] ---")
-                else:
-                    logger.warning(i18n_t("log.agent.declare_video_analysis_capability"))
-                    result.append(f"--- 视频{video_idx}: [当前模型无法读取该视频内容] ---")
-                continue
-
-            try:
-                if mode == "gemini":
-                    # media_type 必传：Files API URI 无扩展名，缺 mime 会 400
-                    if isinstance(item, VideoUrl) and is_gemini_file_uri(item.url):
-                        result.append(
-                            UploadedFile(file_id=item.url, provider_name="google-gla", media_type="video/mp4")
-                        )
-                        continue
-                    data, mime = await self._video_item_to_bytes(item)
-                    file_uri = await upload_media_for_task(data, mime, self.task_level)
-                    result.append(UploadedFile(file_id=file_uri, provider_name="google-gla", media_type=mime))
-                    continue
-
-                if mode == "openai_file":
-                    data, mime = await self._video_item_to_bytes(item)
-                    client = None
-                    if isinstance(self.model, (OpenAIChatModel, OpenAIResponsesModel)):
-                        client = openai_files_client_from_model(self.model)
-                    # Responses 父类不 map video BinaryContent，禁止 inline
-                    allow_inline = not isinstance(self.model, OpenAIResponsesModel)
-                    converted, how = await video_bytes_to_openai_content(data, mime, client, allow_inline=allow_inline)
-                    size_mb = len(data) / 1024 / 1024
-                    if how == "files_missing" or converted is None:
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.video_openai_files_missing",
-                                p0=video_idx,
-                                size=size_mb,
-                            )
-                        )
-                        if supports_image:
-                            result.extend(await self._frames_from_video_bytes(data, mime, video_idx))
-                        else:
-                            result.append(f"--- 视频{video_idx}: [当前模型无法读取该视频内容] ---")
-                        continue
-                    result.append(converted)
-                    if how == "uploaded" and isinstance(converted, UploadedFile):
-                        logger.info(
-                            i18n_t(
-                                "log.agent.video_openai_file_uploaded",
-                                p0=video_idx,
-                                file_id=converted.file_id,
-                            )
-                        )
-                    else:
-                        logger.info(
-                            i18n_t(
-                                "log.agent.video_openai_file_inline",
-                                p0=video_idx,
-                                size=size_mb,
-                            )
-                        )
-                    continue
-
-                if mode == "openai_video_url":
-                    if video_url_passthrough == "on":
-                        raw_url: str | None = None
-                        if isinstance(item, VideoUrl) and item.url.startswith(("http://", "https://")):
-                            raw_url = item.url
-                        elif (
-                            isinstance(item, BinaryContent)
-                            and item.identifier
-                            and item.identifier.startswith(("http://", "https://"))
-                        ):
-                            raw_url = item.identifier
-                        if raw_url is not None:
-                            result.append(VideoUrl(url=raw_url))
-                            logger.info(
-                                i18n_t(
-                                    "log.agent.video_openai_url_passthrough",
-                                    p0=video_idx,
-                                    url=raw_url,
-                                )
-                            )
-                            continue
-
-                    data, mime = await self._video_item_to_bytes(item)
-                    size_mb = len(data) / 1024 / 1024
-                    if size_mb <= video_inline_max_mb:
-                        filename = video_filename(mime)
-                        result.append(BinaryContent(data=data, media_type=mime, identifier=filename))
-                        logger.info(
-                            i18n_t(
-                                "log.agent.video_openai_url_inline",
-                                p0=video_idx,
-                                size=size_mb,
-                            )
-                        )
-                    else:
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.video_openai_url_oversize",
-                                p0=video_idx,
-                                size=size_mb,
-                                limit=video_inline_max_mb,
-                            )
-                        )
-                        if supports_image:
-                            result.extend(await self._frames_from_video_bytes(data, mime, video_idx))
-                        else:
-                            result.append(f"--- 视频{video_idx}: [当前模型无法读取该视频内容] ---")
-                    continue
-
-                data, mime = await self._video_item_to_bytes(item)
-                result.extend(await self._frames_from_video_bytes(data, mime, video_idx))
-            except Exception as e:
-                logger.error(i18n_t("log.agent.process_video", p0=video_idx, e=e))
-                result.append(f"--- 视频{video_idx}: [视频处理失败: {e}] ---")
-        return result
-
-    async def _prepare_user_message(
-        self,
-        content_list: list[UserContent],
-    ) -> Union[str, list[UserContent]]:
-        """处理用户消息中的图片/视频内容
-
-        当 user_message 为 Sequence[UserContent] 时，检查其中是否包含多模态内容。
-        视频项先经 :meth:`_prepare_video_content` 转换（gemini / openai file /
-        抽帧 / 占位）；随后根据当前模型的 model_support 配置处理图片：
-        - 模型支持图片：保留 ImageUrl，返回 list[UserContent]
-        - 模型不支持图片：图片转述为文本；只保留视频 file，图片 BinaryContent 丢弃；
-          无法投喂的视频改成「无法读取」文本。
-
-        Args:
-            content_list: 用户消息内容列表
-
-        Returns:
-            处理后的消息，可能是 str 或 list[UserContent]
-        """
+    async def _prepare_user_message(self, content_list: list[UserContent]) -> Union[str, list[UserContent]]:
+        """薄转发到 ``multimodal.inbound_prepare.prepare_user_message``。"""
         from gsuid_core.ai_core.configs.models import get_model_config_for_task
-        from gsuid_core.ai_core.image_understand import understand_image
 
-        model_config = get_model_config_for_task(self.task_level)
-        model_support: str = model_config.get_config("model_support").data
-
-        # 视频先行转换——OpenAI/Anthropic 模型不接受 VideoUrl，必须在入历史前处理掉
-        content_list = await self._prepare_video_content(content_list, model_support)
-
-        # 分离文本和图片
-        text_parts: list[str] = []
-        image_urls: list[str] = []
-        for item in content_list:
-            if isinstance(item, ImageUrl):
-                image_urls.append(item.url)
-            elif isinstance(item, str):
-                text_parts.append(item)
-
-        if "image" in model_support and not self._disable_direct_image_in_run:
-            # 模型支持图片，保留原始内容；动图先收成静图序列。
-            from gsuid_core.ai_core.persona.appearance import (
-                bytes_from_image_ref,
-                format_look_identity_note,
-            )
-            from gsuid_core.ai_core.multimodal.animated_frames import render_animation_sheets
-
-            result: list[UserContent] = []
-            notes: list[str] = []
-            seen_notes: set[str] = set()
-            for item in content_list:
-                if isinstance(item, str):
-                    result.append(f"[用户发言]\n{item}")
-                elif isinstance(item, ImageUrl):
-                    # Fix-07 兜底：入历史前再次确认远程 URL 已物化为 base64；
-                    # 若物化失败（仍为 http(s) URL），跳过该图片，避免把过期
-                    url = await materialize_image_url(item.url)
-                    if url.startswith(("http://", "https://")):
-                        logger.warning(i18n_t("log.agent.image_materialization_adding_history", p0=item.url[:120]))
-                        continue
-                    raw = bytes_from_image_ref(url)
-                    sheets = await asyncio.to_thread(render_animation_sheets, raw) if raw else None
-                    if sheets is not None:
-                        result.append(sheets.note)
-                        for blob in sheets.images:
-                            encoded = base64.b64encode(blob).decode("ascii")
-                            result.append(ImageUrl(url=f"data:image/jpeg;base64,{encoded}"))
-                    else:
-                        result.append(ImageUrl(url=url))
-                    if self.persona_name:
-                        note = format_look_identity_note(self.persona_name, bytes_from_image_ref(url))
-                        if note and note not in seen_notes:
-                            seen_notes.add(note)
-                            notes.append(note)
-                else:
-                    result.append(item)
-            if notes:
-                joined = "\n".join(notes)
-                if result and isinstance(result[0], str):
-                    result[0] = f"{result[0]}\n{joined}"
-                else:
-                    result.insert(0, joined)
-            return result
-
-        # 模型不支持图片，调用图片理解模块转述
-        if image_urls:
-            logger.info(i18n_t("log.agent.imgund_images_image_paraphrasing", p0=len(image_urls)))
-            # 用户问题：用于把冗长的图片描述按需精简到与问题相关的部分
-            user_question = "\n".join(text_parts).strip()
-            from gsuid_core.ai_core.persona.appearance import (
-                bytes_from_image_ref,
-                format_look_identity_note,
-            )
-
-            descriptions: list[str] = []
-            for idx, url in enumerate(image_urls):
-                try:
-                    description = await understand_image(
-                        image_url=url,
-                        parent_session_id=self.session_id,
-                        persona_name=self.persona_name,
-                    )
-                    description = await self._summarize_image_description(description, user_question)
-                    line = f"图片{idx + 1}: {description}"
-                    if self.persona_name:
-                        note = format_look_identity_note(self.persona_name, bytes_from_image_ref(url))
-                        if note:
-                            line = f"{line}\n{note}"
-                    descriptions.append(line)
-                except Exception as e:
-                    logger.error(i18n_t("log.agent.imgund_understand_image", p0=idx + 1, e=e))
-                    descriptions.append(f"图片{idx + 1}: [图片理解失败]")
-
-            if descriptions:
-                image_text = "--- 图片内容描述 ---\n" + "\n".join(descriptions)
-                text_parts.append(image_text)
-
-        combined = "\n".join(text_parts) if text_parts else ""
-        native_videos = [item for item in content_list if self._is_native_video_part(item)]
-        if not native_videos:
-            if any(self._is_video_item(item) for item in content_list):
-                if combined:
-                    combined = f"{combined}\n用户发送了视频，但当前模型无法读取视频内容。"
-                else:
-                    combined = "用户发送了视频，但当前模型无法读取视频内容。"
-            return f"[用户发言]\n{combined}"
-        mixed: list[UserContent] = [f"[用户发言]\n{combined}"]
-        mixed.extend(native_videos)
-        return mixed
+        fallback = extract_model_support(
+            get_model_config_for_task(self.task_level, self.task_kind).get_config("model_support").data, ""
+        )
+        ctx = self._media_context(fallback, include_video_settings=any(is_video_item(item) for item in content_list))
+        return await prepare_user_message(content_list, ctx, summarize_description=self._summarize_image_description)
 
     async def _summarize_image_description(
         self,
@@ -1103,9 +732,10 @@ class GsCoreAIAgent(RunOnceMixin):
             # auto_ImageDescSummary_* 的 subagent 日志，并 link 到当前调用方
             summary_agent = create_agent(
                 system_prompt="你是一个图片信息提炼助手，只输出精简摘要，不输出多余解释。",
-                max_tokens=500,
+                max_tokens=800,
                 create_by="ImageDescSummary",
                 task_level="low",
+                task_kind=TASK_IMAGE_DESC_SUMMARY,
                 is_subagent=True,
             )
             try:
@@ -1163,7 +793,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
     ) -> str: ...
 
@@ -1183,7 +812,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
     ) -> _T: ...
 
@@ -1201,7 +829,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
     ) -> Union[str, Any]:
         """核心回复请求的瞬时失败重试包装。
@@ -1217,7 +844,7 @@ class GsCoreAIAgent(RunOnceMixin):
         # 跨重试共享、按用户轮次重置：重试重跑 _execute_run_once 不会重发已送达的段；
         # 新一轮 run 则允许合法地再说同样的话。
         self._run_sent_texts = set()
-        self._run_disputes = []
+        self._run_sent_order = []
         self._disable_direct_image_in_run = False
 
         max_attempts: int = ai_config.get_config("agent_max_run_attempts").data
@@ -1233,6 +860,22 @@ class GsCoreAIAgent(RunOnceMixin):
             self._session_logger.log_result(text, [])
             return text
 
+        def _record_and_fail(
+            stats_type: str,
+            err_msg: str,
+            fail_detail: str,
+            *,
+            session_type: str | None = None,
+        ) -> str:
+            statistics_manager.record_error(error_type=stats_type, message=err_msg)
+            self._session_logger.log_error(session_type or stats_type, err_msg)
+            return _fail(f"{ERROR_RESULT_PREFIX}: {fail_detail}")
+
+        async def _schedule_retry(err_msg: str) -> None:
+            self._session_logger.log_error("retry_attempt", err_msg)
+            self._session_logger.log_run_end()
+            await asyncio.sleep(retry_delay)
+
         attempt = 0
         total_attempts = max_attempts
         try:
@@ -1241,9 +884,7 @@ class GsCoreAIAgent(RunOnceMixin):
                 # 闸开着别再打上游；套餐打满重试必复现。
                 _qkey = self._quota_breaker_key()
                 if quota_breaker.is_open(_qkey):
-                    statistics_manager.record_error(error_type="quota_breaker_open", message="breaker_open")
-                    self._session_logger.log_error("quota_breaker_open", "breaker_open")
-                    return _fail(f"{ERROR_RESULT_PREFIX}: {ERROR_QUOTA_EXHAUSTED}")
+                    return _record_and_fail("quota_breaker_open", "breaker_open", ERROR_QUOTA_EXHAUSTED)
                 try:
                     return await self._execute_run_once(
                         user_message=user_message,
@@ -1258,7 +899,6 @@ class GsCoreAIAgent(RunOnceMixin):
                         budget_gate=budget_gate,
                         suppress_intermediate_text=suppress_intermediate_text,
                         turn_graph=turn_graph,
-                        cheap_gate=cheap_gate,
                         is_framework_injection=is_framework_injection,
                     )
                 except Exception as e:
@@ -1266,31 +906,28 @@ class GsCoreAIAgent(RunOnceMixin):
                     # 自愈：图片下载失败或 base64/格式被上游 400 拒绝时，剥离历史图片并在重试时降级走文字转述
                     if _is_image_payload_error(err_str):
                         self._disable_direct_image_in_run = True
-                        include_inline = "download image" not in err_str.lower()
                         stripped = _strip_remote_images_from_history(
                             self.history,
-                            include_inline=include_inline,
+                            include_inline="download image" not in err_str.lower(),
                         )
                         if stripped:
-                            logger.warning(
-                                i18n_t(
-                                    "log.agent.image_download_stripped_expired",
-                                    stripped=stripped,
-                                )
-                            )
+                            logger.warning(i18n_t("log.agent.image_download_stripped_expired", stripped=stripped))
 
                     # 只按本次异常分类走配额文案，别把超时/审核改写成套餐打满。
                     _qkind = classify_provider_error(e)
                     quota_breaker.note_hit(_qkey, _qkind)
                     if _qkind == "quota":
                         logger.warning(i18n_t("log.agent.pydanticai_quota_exhausted", e=e))
-                        statistics_manager.record_error(error_type="quota_exhausted", message=err_str)
-                        self._session_logger.log_error("quota_exhausted", err_str)
-                        return _fail(f"{ERROR_RESULT_PREFIX}: {ERROR_QUOTA_EXHAUSTED}")
+                        return _record_and_fail("quota_exhausted", err_str, ERROR_QUOTA_EXHAUSTED)
 
-                    # 永久性 4xx（内容审核拦截 / 请求非法等）：重试必复现，直接 fail-fast， 不再消耗剩余重试次数。
+                    if _is_pool_timeout_error(e):
+                        _cfg = self._active_config_name or self.model_config_name or ""
+                        reset_shared_model_http_client_by_full_name(_cfg)
+                        logger.warning(i18n_t("log.agent.pydanticai_pool_timeout_reset", cfg=_cfg or "-", e=e))
+                        return _record_and_fail("timeout", err_str, ERROR_TIMEOUT_TEXT)
+
+                    # 永久性 4xx（内容审核拦截 / 请求非法等）：重试必复现，直接 fail-fast。
                     non_retryable = _is_non_retryable_model_error(e)
-
                     # 例外：非内容审核的 4xx 给一次干净历史重试（模型退化畸形请求是随机性的）
                     if non_retryable and not client_error_retry_used and _is_retryable_client_error(e):
                         client_error_retry_used = True
@@ -1303,13 +940,8 @@ class GsCoreAIAgent(RunOnceMixin):
                                     p0=", ".join(self._last_attempt_tool_calls),
                                 )
                             )
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.pydanticai_client_suspected_degraded_fail",
-                                e=e,
-                            )
-                        )
-                        await asyncio.sleep(retry_delay)
+                        logger.warning(i18n_t("log.agent.pydanticai_client_suspected_degraded_fail", e=e))
+                        await _schedule_retry(err_str)
                         continue
 
                     if attempt < total_attempts and not non_retryable:
@@ -1322,61 +954,16 @@ class GsCoreAIAgent(RunOnceMixin):
                                 e=e,
                             )
                         )
-                        await asyncio.sleep(retry_delay)
+                        await _schedule_retry(err_str)
                         continue
 
-                    # 永久性客户端错误是上游对本次输入的明确拒绝（非本服务 bug）：只打一行
-                    # warning（不刷 traceback），按内容审核 / 其他客户端错误分类记账并返回友好文案。
-                    if non_retryable:
-                        assert isinstance(e, ModelHTTPError)  # 见 _is_non_retryable_model_error
-                        if _is_content_rejected(e):
-                            logger.warning(
-                                i18n_t(
-                                    "log.agent.pydanticai_refused_process_input",
-                                    p0=e.status_code,
-                                    err_str=err_str,
-                                )
-                            )
-                            statistics_manager.record_error(error_type="content_rejected", message=err_str)
-                            self._session_logger.log_error("content_rejected", err_str)
-                            return _fail(f"{ERROR_RESULT_PREFIX}: {ERROR_CONTENT_REJECTED}")
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.pydanticai_client_fail_retry_err",
-                                p0=e.status_code,
-                                err_str=err_str,
-                            )
-                        )
-                        statistics_manager.record_error(error_type="client_error", message=err_str)
-                        self._session_logger.log_error("client_error", err_str)
-                        return _fail(f"{ERROR_RESULT_PREFIX}: {err_str}")
-
-                    # 已达最大尝试次数：按异常类型记录统计 + 写 session 日志并返回错误文案
-                    if isinstance(e, httpx.TimeoutException):
-                        logger.warning(i18n_t("log.agent.pydanticai_run_fail_request", e=e))
-                        statistics_manager.record_error(error_type="timeout", message=err_str)
-                        self._session_logger.log_error("timeout", err_str)
-                        return _fail(f"{ERROR_RESULT_PREFIX}: {ERROR_TIMEOUT_TEXT}")
-                    if isinstance(e, httpx.HTTPError):
-                        low = err_str.lower()
-                        if "rate" in low or "429" in low or "limit" in low:
-                            logger.warning(i18n_t("log.agent.pydanticai_run_fail_rate", e=e))
-                            statistics_manager.record_error(error_type="rate_limit", message=err_str)
-                            self._session_logger.log_error("rate_limit", err_str)
-                        else:
-                            logger.warning(i18n_t("log.agent.pydanticai_run_fail_network", e=e))
-                            statistics_manager.record_error(error_type="network_error", message=err_str)
-                            self._session_logger.log_error("network_error", err_str)
-                        return _fail(f"{ERROR_RESULT_PREFIX}: {err_str}")
-
-                    logger.error(i18n_t("log.agent.pydanticai_run_fail", e=e))
-                    logger.exception(i18n_t("log.agent.pydanticai_exception_error_details"))
-                    if "529" in err_str:
-                        statistics_manager.record_error(error_type="api_529_error", message=err_str)
+                    spec = _classify_terminal_error(e, err_str, non_retryable=non_retryable)
+                    if spec.is_unexpected:
+                        logger.error(spec.log_message)
+                        logger.exception(i18n_t("log.agent.pydanticai_exception_error_details"))
                     else:
-                        statistics_manager.record_error(error_type="agent_error", message=err_str)
-                    self._session_logger.log_error("agent_error", err_str)
-                    return _fail(f"{ERROR_RESULT_PREFIX}: {err_str}")
+                        logger.warning(spec.log_message)
+                    return _record_and_fail(spec.stats_type, err_str, spec.fail_detail, session_type=spec.session_type)
 
             # while 至少执行一次循环，正常不可达；兜底也必须闭合 run（评审修复 F6）
             return _fail(f"{ERROR_RESULT_PREFIX}: 未知错误")
@@ -1416,19 +1003,29 @@ class GsCoreAIAgent(RunOnceMixin):
             return ""
         return out
 
-    def _ooc_hard_hit(self, text: str, ev: Optional[Event]) -> Optional[output_firewall.FirewallHit]:
+    def _ooc_hard_hit(
+        self,
+        text: str,
+        ev: Optional[Event],
+        *,
+        missing_expected_thinking: bool = False,
+    ) -> Optional[FirewallHit]:
         """复检：文本是否仍落在永不放行类目上。空串不算命中。"""
         if not text:
             return None
         user_text = ev.raw_text if ev is not None and ev.raw_text else ""
-        hit = output_firewall.check_ooc(text, user_text=user_text)
-        if hit is not None and hit.category in output_firewall.NEVER_RELEASE_CATEGORIES:
+        hit = inspect_outbound_ooc(
+            text,
+            user_text=user_text,
+            missing_expected_thinking=missing_expected_thinking,
+        )
+        if hit is not None and hit.category in _NEVER_RELEASE_CATEGORIES:
             return hit
         return None
 
     async def _ooc_persona_voice(
         self,
-        hit: output_firewall.FirewallHit,
+        hit: FirewallHit,
         original: str,
         *,
         strict: bool,
@@ -1439,15 +1036,22 @@ class GsCoreAIAgent(RunOnceMixin):
         """
         if strict:
             ask = (
-                f"{output_firewall.build_rewrite_warning(hit)}\n\n"
+                f"{build_ooc_warning(hit)}\n\n"
                 f"【刚才那句】\n{original}\n\n"
                 "用你当前的人格自己重说一句要发给用户的话，一句话就够。"
                 "别解释这份材料为什么没有、来自哪里、覆盖到哪里。"
-                "禁止出现工具名、模型名、内部机制一类说法。直接输出那一句。"
+                "不要保留思考分析、工具名、模型名或内部机制。直接输出那一句。"
+            )
+        elif hit.category in _NEVER_RELEASE_CATEGORIES:
+            ask = (
+                f"{build_ooc_warning(hit)}\n\n"
+                f"【刚才那句】\n{original}\n\n"
+                "请用你当前的人格重写要发给用户的最终台词："
+                "去掉思考草稿、分析旁白、堆栈或违规声明，只输出自然对白，不要解释。"
             )
         else:
             ask = (
-                f"{output_firewall.build_rewrite_warning(hit)}\n\n"
+                f"{build_ooc_warning(hit)}\n\n"
                 f"【待判断的原文】\n{original}\n\n"
                 "请自主判断后直接输出要发给用户的内容："
                 "不是出戏就原样或微调；是暴露自身身份再用角色口吻改写。不要解释。"
@@ -1461,31 +1065,48 @@ class GsCoreAIAgent(RunOnceMixin):
 
     async def _ooc_recover_persona_voice(
         self,
-        hit: output_firewall.FirewallHit,
+        hit: FirewallHit,
         original: str,
         ev: Optional[Event],
     ) -> str:
         """永不放行类目的统一恢复：重说 → 复检 → 再给一次「只许结论」的机会。
 
-        两次都不干净时：人格 / 一致性类**原样发送**（``_LAST_RESORT_SEND_ORIGINAL``）——
-        出戏闸不该吃掉整轮对话；``fund_claim`` / ``machine_dump`` 与「模型主动沉默 /
-        重说调用失败」返回空串，由调用方按不发送处理。
+        两次都不干净时：人格 / 一致性类**原样发送**（``LAST_RESORT_SEND_ORIGINAL_CATEGORIES``）——
+        出戏闸不该吃掉整轮对话；``fund_claim`` / ``machine_dump`` / ``thinking_leak`` 与「模型主动
+        沉默 / 重说调用失败」返回空串，由调用方按不发送处理。
         """
+        strict_thinking = hit.category == "thinking_leak"
         rewritten = await self._ooc_persona_voice(hit, original, strict=False)
-        if not rewritten or self._ooc_hard_hit(rewritten, ev) is None:
+        if not rewritten or self._ooc_hard_hit(rewritten, ev, missing_expected_thinking=strict_thinking) is None:
             return rewritten
         rewritten = await self._ooc_persona_voice(hit, original, strict=True)
-        if self._ooc_hard_hit(rewritten, ev) is None:
+        if self._ooc_hard_hit(rewritten, ev, missing_expected_thinking=strict_thinking) is None:
             return rewritten
-        if hit.category in output_firewall._LAST_RESORT_SEND_ORIGINAL:
+        if hit.category in _LAST_RESORT_SEND_ORIGINAL_CATEGORIES:
             logger.warning(i18n_t("log.agent.firewall_rewrite_output_released_original", p0=hit.category))
             return original
         logger.warning(i18n_t("log.agent.firewall_rewrite_output_hit_non", p0=hit.category))
         return ""
 
+    async def _send_and_record_gate_text(self, bot: Bot, text: str, ev: Optional[Event]) -> bool:
+        """闸门重说后出站并同步记录已发集合（过时拦截返回 False 时不污染状态）。"""
+        delivered = await send_chat_result(
+            bot,
+            text,
+            ev=ev,
+            ooc_check=False,
+            extra_metadata=turn_reply_metadata(ev),
+        )
+        if delivered is False:
+            return False
+        self._run_sent_texts.add(text)
+        if text not in self._run_sent_order:
+            self._run_sent_order.append(text)
+        return True
+
     async def _ooc_rewrite_and_send(
         self,
-        blocked: List[Tuple[str, output_firewall.FirewallHit]],
+        blocked: List[Tuple[str, FirewallHit]],
         bot: Bot,
         ev: Optional[Event],
     ) -> None:
@@ -1497,7 +1118,7 @@ class GsCoreAIAgent(RunOnceMixin):
         """
         original = "\n\n".join(text for text, _ in blocked)
         first_hit = blocked[0][1]
-        hard = first_hit.category in output_firewall.NEVER_RELEASE_CATEGORIES
+        hard = first_hit.category in _NEVER_RELEASE_CATEGORIES
         blocked_texts = {text for text, _ in blocked}
 
         if hard:
@@ -1512,17 +1133,18 @@ class GsCoreAIAgent(RunOnceMixin):
             return
 
         self._session_logger.log_text_output(rewritten)
+        sent_ok = True
         try:
-            await send_chat_result(
-                bot,
-                rewritten,
-                ev=ev,
-                ooc_check=False,
-                extra_metadata=turn_reply_metadata(ev),
-            )
-            self._run_sent_texts.add(rewritten)
+            sent_ok = await self._send_and_record_gate_text(bot, rewritten, ev)
         except Exception as e:
             logger.debug(i18n_t("log.agent.agent_event", e=e))
+        if not sent_ok:
+            from gsuid_core.ai_core.inbox.turn import current_turn
+            from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+            if is_turn_superseded(current_turn(), ev):
+                self._scrub_gate_history(blocked_texts, drop_blocked=True)
+                return
         self._replace_blocked_text_in_history(blocked_texts, rewritten)
 
     async def _angle_bracket_rewrite_loop(
@@ -1651,11 +1273,11 @@ class GsCoreAIAgent(RunOnceMixin):
 
         命中就让人格自己重说一句；说两次都不行时按类目口径返回原文或空串（空串 = 不发送）。
         """
-        if not text or not output_firewall.is_enabled():
+        if not text or not is_ooc_firewall_enabled():
             return text
         user_text = ev.raw_text if ev is not None and ev.raw_text else ""
-        hit = output_firewall.check_ooc(text, user_text=user_text)
-        if hit is None or hit.category in output_firewall.SOFT_JUDGE_CATEGORIES:
+        hit = inspect_outbound_ooc(text, user_text=user_text)
+        if hit is None or hit.category in _SOFT_JUDGE_CATEGORIES:
             return text
         logger.warning(i18n_t("log.agent.firewall_ooc_outbound_recover", p0=hit.category))
         return await self._ooc_recover_persona_voice(hit, text, ev)
@@ -1667,7 +1289,7 @@ class GsCoreAIAgent(RunOnceMixin):
         ev: Optional[Event],
         *,
         return_mode: str,
-        ooc_blocked: List[Tuple[str, output_firewall.FirewallHit]],
+        ooc_blocked: List[Tuple[str, FirewallHit]],
         ab_abort: bool,
     ) -> bool:
         """尖括号收尾 + OOC 重说。返回是否尖括号熔断静默。"""
@@ -1706,15 +1328,7 @@ class GsCoreAIAgent(RunOnceMixin):
                 sent_ok = False
                 try:
                     if rewritten:
-                        await send_chat_result(
-                            bot,
-                            rewritten,
-                            ev=ev,
-                            ooc_check=False,
-                            extra_metadata=turn_reply_metadata(ev),
-                        )
-                        self._run_sent_texts.add(rewritten)
-                        sent_ok = True
+                        sent_ok = await self._send_and_record_gate_text(bot, rewritten, ev)
                 except Exception as abe:
                     logger.debug(i18n_t("log.ai.output_gate_angle_rewrite_send_fail", e=abe))
                 # 仅替换本条 rewrite_original，避免多脏文被同一产物覆盖
@@ -1722,9 +1336,13 @@ class GsCoreAIAgent(RunOnceMixin):
                     self._replace_blocked_text_in_history({plan.rewrite_original}, rewritten)
                     self._scrub_gate_history(set(), drop_blocked=False)
                 else:
-                    # 人格也没重说出来：丢历史里的脏 TextPart，不发
+                    from gsuid_core.ai_core.inbox.turn import current_turn
+                    from gsuid_core.ai_core.inbox.receipt import is_turn_superseded
+
+                    # 人格也没重说出来或已被用户重跑取代：丢历史里的脏 TextPart，不发
                     self._scrub_gate_history({plan.rewrite_original}, drop_blocked=True)
-                    output_gate.set_fused(context.extra, "angle_bracket")
+                    if not is_turn_superseded(current_turn(), ev):
+                        output_gate.set_fused(context.extra, "angle_bracket")
             else:
                 logger.warning(
                     i18n_t(
@@ -1740,7 +1358,7 @@ class GsCoreAIAgent(RunOnceMixin):
             self._scrub_gate_history(set(), drop_blocked=False)
 
         # 尖括号熔断仍恢复独立 OOC 段（与 angle scrub 正交）
-        if ooc_blocked and bot and return_mode in ["always", "by_bot"] and not plan.skip_ooc_rewrite:
+        if ooc_blocked and bot and return_mode in ["always", "by_bot"]:
             await self._ooc_rewrite_and_send(ooc_blocked, bot, ev)
         return angle_fused
 
@@ -1774,7 +1392,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
@@ -1797,7 +1414,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
@@ -1818,7 +1434,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool = False,
         suppress_intermediate_text: bool = False,
         turn_graph: Optional[TurnGraph] = None,
-        cheap_gate: Optional[CheapGate] = None,
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
@@ -1842,11 +1457,9 @@ class GsCoreAIAgent(RunOnceMixin):
             budget_gate: 本次 run 是否为预算入口。True（巡检 / proactive / 定时等自主调用）
                 时超额直接早退、绝不花费 Token；交互被动路径已在 handle_ai 提前闸门，按默认
                 False 只记账不二次拦截。无论是否拦截，可归属 scope 的 Token 都会记账。
-            suppress_intermediate_text: True 时，本轮中**只要出现过函数 ToolCallPart**，其前后
-                伴随的文字都不由主循环发送。委派时同一次回复里的开场句由 create_subagent
-                派发成功后代发一次（过同一套话术闸）。无工具的最终回复照常发送。
+            suppress_intermediate_text: True 时，本轮中**只要出现过函数 ToolCallPart**，同响应
+                伴随的文字都不由主循环发送；无工具的最终回复（含后台派发后的角色接话）照常发送。
             turn_graph: 入口构建的 TurnGraph（可选）；缺省时在装配层现场构建。
-            cheap_gate: CheapGate 成本档（可选）；驱动群聊瘦保底。
             outbound_stream: True=可见文本按 delta 出站；False=等完整 TextPart。
                 与 pydantic-ai ``node.stream()``（TTFT/TPS）正交。
             stats_chat_type: Token 用量分类；空则用 ``create_by``。HTTP 入口传 Http_Chat。
@@ -1856,19 +1469,12 @@ class GsCoreAIAgent(RunOnceMixin):
         """
         self._outbound_stream = outbound_stream
         self._stats_chat_type = stats_chat_type if stats_chat_type else ""
-        # 同 Session 后到消息排队等锁，不再 cancel 进行中的工具轮。
-        if self.create_by in _INTERACTIVE_CREATE_BY and self._run_lock.locked():
-            if is_framework_injection or self._running_framework:
-                logger.info(i18n_t("log.agent.supersede_skip_framework_queue"))
-            else:
-                logger.info(i18n_t("log.agent.supersede_queue_wait"))
-
         async with self._run_lock:
             logger.info(i18n_t("log.agent.acquired_lock"))
             # 本 generation 独立 cancel 事件；上轮 set 过的不得污染本轮
             self._cancel_generation = asyncio.Event()
             self._running_framework = bool(is_framework_injection)
-            from gsuid_core.ai_core.approval.session_ctx import bind_caller_session, reset_caller_session
+            from gsuid_core.ai_core.approval.models import bind_caller_session, reset_caller_session
 
             caller_token = bind_caller_session(self.session_id)
             try:
@@ -1886,7 +1492,6 @@ class GsCoreAIAgent(RunOnceMixin):
                     budget_gate=budget_gate,
                     suppress_intermediate_text=suppress_intermediate_text,
                     turn_graph=turn_graph,
-                    cheap_gate=cheap_gate,
                     is_framework_injection=is_framework_injection,
                 )
             finally:
@@ -1908,7 +1513,6 @@ class GsCoreAIAgent(RunOnceMixin):
         budget_gate: bool,
         suppress_intermediate_text: bool,
         turn_graph: Optional[TurnGraph],
-        cheap_gate: Optional[CheapGate],
         is_framework_injection: bool,
     ) -> Union[str, Any]:
         """已持锁：TTL 校验 + provider 路由 + 真正执行。"""
@@ -1938,7 +1542,6 @@ class GsCoreAIAgent(RunOnceMixin):
                 budget_gate=budget_gate,
                 suppress_intermediate_text=suppress_intermediate_text,
                 turn_graph=turn_graph,
-                cheap_gate=cheap_gate,
                 is_framework_injection=is_framework_injection,
             )
 
@@ -1947,8 +1550,8 @@ class GsCoreAIAgent(RunOnceMixin):
             logger.info(i18n_t("log.agent.lock_ok"))
             return result
 
-        _primary_cfg = get_config_name_for_task(self.task_level)
-        _secondary_cfg = get_2nd_config_name_for_task(self.task_level)
+        _primary_cfg = get_config_name_for_task(self.task_level, self.task_kind)
+        _secondary_cfg = get_2nd_config_name_for_task(self.task_level, self.task_kind)
         logger.debug(
             i18n_t(
                 "log.agent.provider_routing_task_level",
@@ -1957,68 +1560,115 @@ class GsCoreAIAgent(RunOnceMixin):
                 secondary=_secondary_cfg or "(未配置)",
             )
         )
+        _route_priority = priority_for_create_by(self.create_by, is_subagent=self.is_subagent)
         for _attempt in range(2):
-            async with provider_router.slot(self.task_level, session_id=self.session_id) as routed_name:
+            if _attempt > 0:
+                await self.refresh_model_if_changed()
+            routed_name = provider_router.pick_route(
+                self.task_level,
+                session_id=self.session_id,
+                task_kind=self.task_kind,
+                priority=_route_priority,
+            )
+            logger.debug(
+                i18n_t(
+                    "log.agent.attempt_routed_config_name",
+                    attempt=_attempt + 1,
+                    routed_name=routed_name,
+                )
+            )
+            temp_model = None
+            orig_model = self.model
+            orig_active_cfg = self._active_config_name
+            if routed_name and routed_name != self.model_config_name:
+                try:
+                    from gsuid_core.ai_core.configs.task_kinds import is_fast_task_kind
+
+                    temp_model = get_model_by_full_name(routed_name, fast=is_fast_task_kind(self.task_kind))
+                    self.model = temp_model
+                except Exception as e:
+                    logger.warning(
+                        i18n_t(
+                            "log.agent.backup_config_routed_name",
+                            routed_name=routed_name,
+                            e=e,
+                        )
+                    )
+                    routed_name = self.model_config_name
+            self._active_config_name = routed_name or self.model_config_name
+            try:
+                result = await _do_run()
+                _is_error_str = isinstance(result, str) and result.startswith(ERROR_RESULT_PREFIX)
+                _is_provider_failure = _is_error_str and looks_like_provider_failure(result)
                 logger.debug(
                     i18n_t(
-                        "log.agent.attempt_routed_config_name",
-                        attempt=_attempt + 1,
-                        routed_name=routed_name,
+                        "log.agent.run_str_fail_provider",
+                        is_str=isinstance(result, str),
+                        is_error=_is_error_str,
+                        is_failure=_is_provider_failure,
+                        attempt=_attempt,
                     )
                 )
-                temp_model = None
-                orig_model = self.model
-                orig_active_cfg = self._active_config_name
-                if routed_name and routed_name != self.model_config_name:
-                    try:
-                        temp_model = get_model_by_full_name(routed_name)
-                        self.model = temp_model
-                    except Exception as e:
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.backup_config_routed_name",
-                                routed_name=routed_name,
-                                e=e,
-                            )
-                        )
-                        routed_name = self.model_config_name
-                self._active_config_name = routed_name or self.model_config_name
-                try:
-                    result = await _do_run()
-                    _is_error_str = isinstance(result, str) and result.startswith(ERROR_RESULT_PREFIX)
-                    _is_provider_failure = _is_error_str and looks_like_provider_failure(result)
-                    logger.debug(
+                if _attempt == 0 and _is_provider_failure:
+                    provider_router.mark_failure(routed_name or self.model_config_name)
+                    logger.warning(
                         i18n_t(
-                            "log.agent.run_str_fail_provider",
-                            is_str=isinstance(result, str),
-                            is_error=_is_error_str,
-                            is_failure=_is_provider_failure,
-                            attempt=_attempt,
+                            "log.agent.provider_level_inner_retries",
+                            r=result[:200],
                         )
                     )
-                    if _attempt == 0 and _is_provider_failure:
-                        provider_router.mark_failure(routed_name or self.model_config_name)
-                        logger.warning(
-                            i18n_t(
-                                "log.agent.provider_level_inner_retries",
-                                r=result[:200],
-                            )
-                        )
-                        continue
-                    provider_router.mark_success(routed_name or self.model_config_name)
-                    logger.info(i18n_t("log.agent.lock_ok"))
-                    return result
-                except Exception as e:
-                    if _attempt == 0 and looks_like_provider_failure(str(e)):
-                        provider_router.mark_failure(routed_name or self.model_config_name)
-                        logger.warning(i18n_t("log.agent.provider_level_switching_route", e=e))
-                        continue
-                    raise
-                finally:
-                    if temp_model is not None:
-                        self.model = orig_model
-                    self._active_config_name = orig_active_cfg
+                    continue
+                provider_router.mark_success(routed_name or self.model_config_name)
+                logger.info(i18n_t("log.agent.lock_ok"))
+                return result
+            except Exception as e:
+                if _attempt == 0 and looks_like_provider_failure(str(e)):
+                    provider_router.mark_failure(routed_name or self.model_config_name)
+                    logger.warning(i18n_t("log.agent.provider_level_switching_route", e=e))
+                    continue
+                raise
+            finally:
+                if temp_model is not None:
+                    self.model = orig_model
+                self._active_config_name = orig_active_cfg
         return "" if output_type is None else None
+
+
+def _is_http_timeout_error(exc: BaseException) -> bool:
+    if isinstance(exc, (httpx2.TimeoutException, TimeoutError)):
+        return True
+    if "httpx" in sys.modules:
+        import httpx
+
+        return isinstance(exc, httpx.TimeoutException)
+    return False
+
+
+def _is_http_transport_error(exc: BaseException) -> bool:
+    if isinstance(exc, httpx2.HTTPError):
+        return True
+    if "httpx" in sys.modules:
+        import httpx
+
+        return isinstance(exc, httpx.HTTPError)
+    return False
+
+
+def _is_pool_timeout_error(exc: BaseException) -> bool:
+    """沿异常链检查根因是否为 httpx/httpx2 连接池超时。"""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, httpx2.PoolTimeout):
+            return True
+        if "httpx" in sys.modules:
+            import httpx
+
+            if isinstance(cur, httpx.PoolTimeout):
+                return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 # 工厂函数
@@ -2038,6 +1688,7 @@ def create_agent(
     on_trace: Optional[Callable[[TraceKind, str], None]] = None,
     capability_node_id: Optional[str] = None,
     thinking: Optional[ThinkingLevel] = None,
+    task_kind: Optional[str] = None,
 ) -> GsCoreAIAgent:
     """
     创建 PydanticAI Agent 实例
@@ -2046,17 +1697,18 @@ def create_agent(
         model_name: 模型名称
         system_prompt: 系统提示词
         max_tokens: 最大输出 token 数，None 时使用全局配置默认值
-        max_iterations: 已忽略。思考轮按 create_by 分档，见 request_limit_for。
+        max_iterations: 思考轮上限（可选）。传入正整数时仅收紧 ``request_limit_for(create_by)`` 上限，不放宽全局配置。
         persona_name: Persona 名称（用于热重载检测）
         task_level: 任务级别，"high"表示高级任务，"low"表示低级任务
+        task_kind: 任务类型 ID（见 ``configs/task_kinds``）。给了才能被用户按任务覆盖模型；
+            插件可用 ``register_ai_task_kind`` 登记自己的任务类型
         session_id: 会话 ID，用于关联 session 日志
         is_subagent: 是否为 SubAgent，为 True 时日志存放于独立子目录
         dynamic_tools: dynamic 能力族开关；None 沿用旧门（agentic 且未传 tools 才装配）
         scope_key: 记忆 scope（group:xxx / user_global:xxx 等）。仅在未显式给 session_id 的
             后台调用时生效——把"针对哪个群/用户"编进自动派生的 auto_ session_id，供 webconsole 展示指向
-        wall_clock_budget: C-4 墙钟软预算(秒)覆写。None=沿用全局 scaffold_wall_clock_budget(默认 45s，
-            按聊天回复标定)；<=0=关闭软预算。长流程编排入口（一轮几十次工具调用、还要等人确认）
-            必须显式放宽，否则会在半途被"停止新工具轮"提示逼停
+        wall_clock_budget: 墙钟预算(秒)。None 或 <=0 表示不启用；显式 >0（如能力代理 420s、
+            自主行动 180s）时，到期注入软收敛提示，超宽限（+2 轮或 +180s）硬截断走兜底收口
         on_trace: 轨迹观察者 `on_trace(kind, text)`，kind ∈ TraceKind
             ``thinking`` / ``thinking_delta`` / ``tool`` / ``tool_result``。
             ``tool`` 的 text 为 ``"<工具名>|<参数JSON>"``。旁路钩子，异常不影响 run
@@ -2085,6 +1737,7 @@ def create_agent(
         on_trace=on_trace,
         capability_node_id=capability_node_id,
         thinking=thinking,
+        task_kind=task_kind,
     )
 
 
@@ -2105,6 +1758,7 @@ async def build_new_persona(query: str) -> str:
         system_prompt=CHARACTER_BUILDING_TEMPLATE,
         create_by="BuildPersona",
         task_level="high",
+        task_kind=TASK_BUILD_PERSONA,
     )
     response = await agent.run(query)
     return response.strip()

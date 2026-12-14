@@ -6,14 +6,15 @@
 - ``AIMemEntity``  : 具名实体节点
 - ``AIMemEdge``    : 属性 / 关系 / 里程碑，四态代数（ADD/MERGE/SUPERSEDE/CONTRADICT）
 
-``AIMemPreference`` 原样保留；旧版 Session / TurnGist / Event / Conflict /
-Category / HierarchicalGraphMeta 已由 schema_v2 迁移物理移除。
+偏好表 ``AIMemPreference`` 独立位于 ``gsuid_core.ai_core.memory.database.preference``。
 """
 
+import json
 import uuid
 import asyncio
-from typing import List, TypeVar, Optional
+from typing import List, TypeVar, Optional, Sequence, TypedDict, Collection
 from datetime import datetime, timezone, timedelta
+from collections.abc import Mapping
 
 from sqlmodel import Field, SQLModel, Relationship, col, select, update, literal_column
 from sqlalchemy import (
@@ -26,22 +27,26 @@ from sqlalchemy import (
     UniqueConstraint,
     or_,
     and_,
+    case,
     desc,
     func,
     not_,
     union as sql_union,
+    delete,
     exists,
     insert,
+    union_all as sql_union_all,
 )
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql.elements import ColumnElement, UnaryExpression
 from sqlalchemy.sql.selectable import Select
 from sqlalchemy.dialects.postgresql import JSON
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.memory.vector.ops import upsert_episode_vector
+from gsuid_core.utils.database.write_gate import sqlite_write_gate
 from gsuid_core.utils.database.base_models import (
     _db_type,
     async_maker,
@@ -55,6 +60,201 @@ from gsuid_core.ai_core.memory.database.session_split import SessionCursor, cont
 def _like_contains(token: str) -> str:
     escaped = token.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return f"%{escaped}%"
+
+
+def _dict_str(data: Mapping[str, object], key: str, default: str = "") -> str:
+    if key in data:
+        raw = data[key]
+        if isinstance(raw, str):
+            return raw
+    return default
+
+
+class PendingAliasEntry(TypedDict):
+    """二轨待证实外号条目：累计跨窗口命中 >= 2 次后晋升进 aliases_json。"""
+
+    alias: str
+    hits: int
+    windows: list[str]
+
+
+_PERSON_ENTITY_KINDS: frozenset[str] = frozenset({"speaker", "person"})
+ENTITY_KIND_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"speaker", "person", "project", "item", "location", "org", "concept", "event", "topic"}
+)
+MAX_SPEAKER_SUMMARY_CHARS = 80
+MAX_ENTITY_SUMMARY_CHARS = 120
+MAX_ENTITY_TAGS = 8
+
+
+def merge_entity_tags(
+    existing_tags: Sequence[object],
+    new_tags: Sequence[object],
+    *,
+    is_speaker: bool,
+    entity_kind: str,
+) -> list[str]:
+    """去重合并实体开放标签并封顶；有富标签时自动剥离纯类型占位词。"""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for raw in (*existing_tags, *new_tags):
+        if not isinstance(raw, str):
+            continue
+        val = raw.strip()[:24]
+        key = val.casefold()
+        if not val or key in seen:
+            continue
+        seen.add(key)
+        ordered.append(val)
+    if is_speaker:
+        if "speaker" not in seen:
+            ordered.insert(0, "speaker")
+        return ordered[:MAX_ENTITY_TAGS]
+    rich = [t for t in ordered if t.casefold() not in ENTITY_KIND_PLACEHOLDERS]
+    if rich:
+        return rich[:MAX_ENTITY_TAGS]
+    fallback = entity_kind.strip() or "person"
+    return [fallback]
+
+
+def merge_entity_summary(existing_summary: str, new_summary: str, *, is_speaker: bool) -> str:
+    """实体摘要防膨胀更新：无有效新值时原样保留旧摘要（严禁提前硬截断存量待迁摘要）。"""
+    cur = (existing_summary or "").strip()
+    inc = (new_summary or "").strip().replace("\n", " ")
+    if not inc:
+        return cur
+    cap = MAX_SPEAKER_SUMMARY_CHARS if is_speaker else MAX_ENTITY_SUMMARY_CHARS
+    inc_capped = inc[:cap]
+    if not cur:
+        return inc_capped
+    is_bloated = len(cur) > cap or cur.count("\n") >= 2
+    if is_speaker:
+        if is_bloated and len(inc_capped) >= 12:
+            return inc_capped
+        if len(cur) < 12 and len(inc_capped) > len(cur):
+            return inc_capped
+        return cur
+    if is_bloated and len(inc_capped) >= 10:
+        return inc_capped
+    if len(cur) < 30 and len(inc_capped) > len(cur):
+        return inc_capped
+    return cur
+
+
+_COMPATIBLE_ENTITY_KIND_GROUPS: tuple[frozenset[str], ...] = (
+    _PERSON_ENTITY_KINDS,
+    frozenset({"item", "concept"}),
+    frozenset({"org"}),
+    frozenset({"location"}),
+    frozenset({"project"}),
+    frozenset({"event"}),
+)
+
+
+def are_entity_kinds_compatible(kind_a: str, kind_b: str) -> bool:
+    """实体类型兼容矩阵：物理禁止人物（speaker/person）与物品/机构/地点等合并。"""
+    ka = (kind_a or "").strip().lower()
+    kb = (kind_b or "").strip().lower()
+    if ka == kb:
+        return True
+    if not ka or not kb:
+        return ka not in _PERSON_ENTITY_KINDS and kb not in _PERSON_ENTITY_KINDS
+    if (ka in _PERSON_ENTITY_KINDS) != (kb in _PERSON_ENTITY_KINDS):
+        return False
+    for group in _COMPATIBLE_ENTITY_KIND_GROUPS:
+        if ka in group and kb in group:
+            return True
+    return False
+
+
+def _parse_str_list_json(raw: str | None) -> list[str]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed: object = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in parsed:
+        if isinstance(item, str):
+            val = item.strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+def _dump_str_list_json(items: Sequence[str], *, cap: int = 64) -> str:
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        val = item.strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+            if len(out) >= cap:
+                break
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _parse_pending_aliases_json(raw: str | None) -> list[PendingAliasEntry]:
+    if not raw or not raw.strip():
+        return []
+    try:
+        parsed: object = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[PendingAliasEntry] = []
+    seen: set[str] = set()
+    for item in parsed:
+        if isinstance(item, str):
+            alias = item.strip()
+            if alias and alias not in seen:
+                seen.add(alias)
+                out.append(PendingAliasEntry(alias=alias, hits=1, windows=[]))
+            continue
+        if not isinstance(item, dict):
+            continue
+        alias_raw = item["alias"] if "alias" in item else ""
+        if not isinstance(alias_raw, str):
+            continue
+        alias = alias_raw.strip()
+        if not alias or alias in seen:
+            continue
+        hits_raw = item["hits"] if "hits" in item else 1
+        hits = int(hits_raw) if isinstance(hits_raw, int) and not isinstance(hits_raw, bool) and hits_raw > 0 else 1
+        wins_raw = item["windows"] if "windows" in item else []
+        windows = (
+            [str(w).strip() for w in wins_raw if isinstance(w, str) and w.strip()] if isinstance(wins_raw, list) else []
+        )
+        seen.add(alias)
+        out.append(PendingAliasEntry(alias=alias, hits=hits, windows=windows[:8]))
+    return out
+
+
+def _dump_pending_aliases_json(entries: Sequence[PendingAliasEntry], *, cap: int = 32) -> str:
+    cleaned: list[PendingAliasEntry] = []
+    seen: set[str] = set()
+    for entry in entries:
+        alias = entry["alias"].strip()
+        if not alias or alias in seen:
+            continue
+        seen.add(alias)
+        cleaned.append(
+            PendingAliasEntry(
+                alias=alias,
+                hits=max(1, int(entry["hits"])),
+                windows=[w.strip() for w in entry["windows"] if w.strip()][:8],
+            )
+        )
+        if len(cleaned) >= cap:
+            break
+    return json.dumps(cleaned, ensure_ascii=False)
 
 
 def _model_table(model: type[SQLModel]) -> Table:
@@ -81,6 +281,25 @@ def _as_bool_expr(field: object) -> ColumnElement[bool]:
 
 def _naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
+
+
+def _user_only_like_conds(content: ColumnElement[str]) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+    return (_as_bool_expr(~content.like("assistant:%")), _as_bool_expr(~content.like("[我此前说过]%")))
+
+
+_TCol = TypeVar("_TCol")
+
+
+def _time_order(
+    at_col: ColumnElement[datetime],
+    id_col: ColumnElement[str],
+    *,
+    ascending: bool,
+) -> tuple[UnaryExpression[datetime], UnaryExpression[object]] | tuple[UnaryExpression[datetime], UnaryExpression[str]]:
+    if _db_type == "sqlite":
+        tie = literal_column("rowid")
+        return (at_col.asc(), tie.asc()) if ascending else (at_col.desc(), tie.desc())
+    return (at_col.asc(), id_col.asc()) if ascending else (at_col.desc(), id_col.desc())
 
 
 def _ids_matching_tokens(
@@ -116,6 +335,8 @@ def _exclude_assistant_turns(content: ColumnElement[str]) -> ColumnElement[bool]
     return and_(
         not_(func.lower(trimmed).startswith("assistant:")),
         not_(trimmed.startswith("[我此前说过]")),
+        not_(trimmed.startswith("__assistant_")),
+        not_(trimmed.startswith("[会话摘要]")),
     )
 
 
@@ -203,9 +424,7 @@ class AIMemEpisode(SQLModel, table=True):
         thread_id: str | None = None,
     ) -> "AIMemEpisode":
         episode_id = str(uuid.uuid4())
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import db_write_guard
-
-        async with db_write_guard(), async_maker() as session:
+        async with sqlite_write_gate, async_maker() as session:
             cursor = await _cursor_in_tx(session, scope_key)
             assignment = continue_session(cursor, valid_at, _session_gap_seconds(), str(uuid.uuid4()))
             episode = AIMemEpisode(
@@ -228,7 +447,11 @@ class AIMemEpisode(SQLModel, table=True):
                 episode_id=episode_id,
                 content=content,
                 scope_key=scope_key,
-                valid_at_ts=valid_at.timestamp(),
+                valid_at_ts=(
+                    valid_at.replace(tzinfo=timezone.utc).timestamp()
+                    if valid_at.tzinfo is None
+                    else valid_at.timestamp()
+                ),
                 speaker_ids=speaker_ids,
                 session_id=assignment.session_id,
                 turn_index=assignment.turn_index,
@@ -260,9 +483,7 @@ class AIMemEpisode(SQLModel, table=True):
 
         gap = _session_gap_seconds()
         episodes: list["AIMemEpisode"] = []
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import db_write_guard
-
-        async with db_write_guard(), async_maker() as session:
+        async with sqlite_write_gate, async_maker() as session:
             cursor = await _cursor_in_tx(session, scope_key)
             for content, valid_at, speakers in prepared:
                 assignment = continue_session(cursor, valid_at, gap, str(uuid.uuid4()))
@@ -296,7 +517,11 @@ class AIMemEpisode(SQLModel, table=True):
                     "episode_id": ep.id,
                     "content": ep.content,
                     "scope_key": ep.scope_key,
-                    "valid_at_ts": ep.valid_at.timestamp(),
+                    "valid_at_ts": (
+                        ep.valid_at.replace(tzinfo=timezone.utc).timestamp()
+                        if ep.valid_at.tzinfo is None
+                        else ep.valid_at.timestamp()
+                    ),
                     "speaker_ids": ep.speaker_ids,
                     "session_id": ep.session_id,
                     "thread_id": ep.thread_id,
@@ -329,8 +554,7 @@ class AIMemEpisode(SQLModel, table=True):
         if end is not None:
             extra.append(_as_bool_expr(c.valid_at < _naive_utc(end)))
         if user_only:
-            extra.append(_as_bool_expr(~c.content.like("assistant:%")))
-            extra.append(_as_bool_expr(~c.content.like("[我此前说过]%")))
+            extra.extend(_user_only_like_conds(_as_str_col(c.content)))
         id_q = _ids_matching_tokens(
             _as_str_col(c.id),
             _as_str_col(c.scope_key),
@@ -367,8 +591,7 @@ class AIMemEpisode(SQLModel, table=True):
                 return []
             conds.append(_as_bool_expr(c.content.like(_like_contains(tok), escape="\\")))
         if user_only:
-            conds.append(_as_bool_expr(~c.content.like("assistant:%")))
-            conds.append(_as_bool_expr(~c.content.like("[我此前说过]%")))
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
         if speaker:
             conds.append(
                 _as_bool_expr(
@@ -378,8 +601,7 @@ class AIMemEpisode(SQLModel, table=True):
                     )
                 )
             )
-        tie = literal_column("rowid") if _db_type == "sqlite" else c.id
-        order = (c.valid_at.asc(), tie.asc()) if ascending else (c.valid_at.desc(), tie.desc())
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
         stmt = select(cls).where(*conds).order_by(*order)
         if offset > 0:
             stmt = stmt.offset(offset)
@@ -408,15 +630,56 @@ class AIMemEpisode(SQLModel, table=True):
             _as_bool_expr(c.valid_at < _naive_utc(end)),
         ]
         if user_only:
-            conds.append(_as_bool_expr(~c.content.like("assistant:%")))
-            conds.append(_as_bool_expr(~c.content.like("[我此前说过]%")))
-        tie = literal_column("rowid") if _db_type == "sqlite" else c.id
-        order = (c.valid_at.asc(), tie.asc()) if ascending else (c.valid_at.desc(), tie.desc())
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
         stmt = select(cls).where(*conds).order_by(*order)
         if offset > 0:
             stmt = stmt.offset(offset)
         result = await session.execute(stmt.limit(limit))
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def search_by_valid_at_range_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start: datetime,
+        end: datetime,
+        limit: int = 80,
+        ascending: bool = False,
+    ) -> list["AIMemEpisode"]:
+        keys = [sk for sk in scope_keys if sk]
+        if not keys or limit <= 0:
+            return []
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(c.scope_key.in_(keys)),
+            _as_bool_expr(c.valid_at >= _naive_utc(start)),
+            _as_bool_expr(c.valid_at < _naive_utc(end)),
+        ]
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
+        stmt = select(cls).where(*conds).order_by(*order).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def get_speaker_map_by_ids(
+        cls,
+        session: AsyncSession,
+        episode_ids: Sequence[str],
+    ) -> dict[str, list[str]]:
+        ids = [eid for eid in episode_ids if eid]
+        if not ids:
+            return {}
+        stmt = select(col(cls.id), col(cls.speaker_ids)).where(col(cls.id).in_(ids))
+        rows = (await session.execute(stmt)).all()
+        return {
+            eid_raw: [str(s) for s in spks_raw]
+            for eid_raw, spks_raw in rows
+            if isinstance(eid_raw, str) and isinstance(spks_raw, list)
+        }
 
     @classmethod
     @with_read_session
@@ -437,10 +700,37 @@ class AIMemEpisode(SQLModel, table=True):
             _as_bool_expr(c.valid_at < _naive_utc(end)),
         ]
         if user_only:
-            conds.append(_as_bool_expr(~c.content.like("assistant:%")))
-            conds.append(_as_bool_expr(~c.content.like("[我此前说过]%")))
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
         result = await session.execute(select(func.count()).select_from(cls).where(*conds))
         return int(result.scalar_one() or 0)
+
+    @classmethod
+    async def _query_group_openers(
+        cls,
+        session: AsyncSession,
+        group_expr: ColumnElement[_TCol],
+        conds: Sequence[ColumnElement[bool]],
+        limit: int,
+    ) -> list["AIMemEpisode"]:
+        c = _model_table(cls).c
+        if _db_type == "sqlite":
+            firsts = (
+                select(group_expr.label("gk"), func.min(literal_column("rowid")).label("rid"))
+                .where(*conds)
+                .group_by(group_expr)
+                .subquery()
+            )
+            key_cond = literal_column("aimemepisode.rowid").in_(select(firsts.c.rid))
+        else:
+            firsts = (
+                select(group_expr.label("gk"), func.min(c.valid_at).label("t0"))
+                .where(*conds)
+                .group_by(group_expr)
+                .subquery()
+            )
+            key_cond = c.valid_at.in_(select(firsts.c.t0))
+        stmt = select(cls).where(key_cond, *conds).order_by(c.valid_at.asc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
     @with_read_session
@@ -459,28 +749,9 @@ class AIMemEpisode(SQLModel, table=True):
             _as_bool_expr(c.scope_key == scope_key),
             _as_bool_expr(c.valid_at >= _naive_utc(start)),
             _as_bool_expr(c.valid_at < _naive_utc(end)),
-            _as_bool_expr(~c.content.like("assistant:%")),
-            _as_bool_expr(~c.content.like("[我此前说过]%")),
+            *_user_only_like_conds(_as_str_col(c.content)),
         ]
-        day_col = func.date(c.valid_at)
-        if _db_type == "sqlite":
-            rowid = literal_column("rowid")
-            firsts = select(day_col.label("d"), func.min(rowid).label("rid")).where(*conds).group_by(day_col).subquery()
-            stmt = (
-                select(cls)
-                .where(literal_column("aimemepisode.rowid").in_(select(firsts.c.rid)), *conds)
-                .order_by(c.valid_at.asc())
-                .limit(limit)
-            )
-        else:
-            firsts = (
-                select(day_col.label("d"), func.min(c.valid_at).label("t0")).where(*conds).group_by(day_col).subquery()
-            )
-            stmt = (
-                select(cls).where(c.valid_at.in_(select(firsts.c.t0)), *conds).order_by(c.valid_at.asc()).limit(limit)
-            )
-        result = await session.execute(stmt)
-        return list(result.scalars().all())
+        return await cls._query_group_openers(session, func.date(c.valid_at), conds, limit)
 
     @classmethod
     @with_read_session
@@ -523,6 +794,13 @@ class AIMemEpisode(SQLModel, table=True):
             return list(res.scalars().all())
         rows: list["AIMemEpisode"] = []
         seen: set[str] = set()
+
+        def _append_unique(items: Sequence["AIMemEpisode"]) -> None:
+            for row in items:
+                if row.id not in seen:
+                    seen.add(row.id)
+                    rows.append(row)
+
         if before > 0:
             stmt_b = (
                 select(cls)
@@ -530,11 +808,7 @@ class AIMemEpisode(SQLModel, table=True):
                 .order_by(col(cls.valid_at).desc())
                 .limit(before + 1)
             )
-            for row in reversed(list((await session.execute(stmt_b)).scalars().all())):
-                if row.id in seen:
-                    continue
-                seen.add(row.id)
-                rows.append(row)
+            _append_unique(list(reversed(list((await session.execute(stmt_b)).scalars().all()))))
         if after > 0:
             stmt_a = (
                 select(cls)
@@ -542,11 +816,7 @@ class AIMemEpisode(SQLModel, table=True):
                 .order_by(col(cls.valid_at).asc())
                 .limit(after)
             )
-            for row in (await session.execute(stmt_a)).scalars().all():
-                if row.id in seen:
-                    continue
-                seen.add(row.id)
-                rows.append(row)
+            _append_unique(list((await session.execute(stmt_a)).scalars().all()))
         return rows
 
     @classmethod
@@ -606,6 +876,37 @@ class AIMemEpisode(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def get_period_stats(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+    ) -> tuple[Optional[datetime], Optional[datetime], int]:
+        """统计时间窗内非助手 Episode 的实际覆盖起止时间与条数。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid:
+            return None, None, 0
+        stmt = select(
+            func.min(col(cls.valid_at)),
+            func.max(col(cls.valid_at)),
+            func.count(),
+        ).where(
+            col(cls.scope_key).in_(valid),
+            col(cls.valid_at) >= _naive_utc(start_at),
+            col(cls.valid_at) < _naive_utc(end_at),
+            _exclude_assistant_turns(_as_str_col(_model_table(cls).c.content)),
+        )
+        row = (await session.execute(stmt)).first()
+        if row is None:
+            return None, None, 0
+        min_dt = row[0] if isinstance(row[0], datetime) else None
+        max_dt = row[1] if isinstance(row[1], datetime) else None
+        cnt = int(row[2] or 0)
+        return min_dt, max_dt, cnt
+
+    @classmethod
+    @with_read_session
     async def list_ingested_documents(
         cls,
         session: AsyncSession,
@@ -658,49 +959,22 @@ class AIMemEpisode(SQLModel, table=True):
         )
         where = and_(col(cls.scope_key) == scope_key, cond)
         head_n = min(8, limit)
-        head: list[AIMemEpisode] = []
-        for row in (
+        head: list[AIMemEpisode] = list(
             (await session.execute(select(cls).where(where).order_by(col(cls.valid_at).asc()).limit(head_n)))
             .scalars()
             .all()
-        ):
-            head.append(row)
+        )
         tail_n = limit - head_n
         if tail_n <= 0:
             return head
-        tail: list[AIMemEpisode] = []
-        for row in (
+        tail: list[AIMemEpisode] = list(
             (await session.execute(select(cls).where(where).order_by(col(cls.valid_at).desc()).limit(tail_n)))
             .scalars()
             .all()
-        ):
-            tail.append(row)
-        seen = {row.id for row in head}
-        for row in reversed(tail):
-            if row.id in seen:
-                continue
-            seen.add(row.id)
-            head.append(row)
-        return head
-
-    @classmethod
-    @with_read_session
-    async def last_in_scope(cls, session: AsyncSession, scope_key: str) -> Optional["AIMemEpisode"]:
-        if not scope_key:
-            return None
-        stmt = select(cls).where(col(cls.scope_key) == scope_key).order_by(col(cls.valid_at).desc()).limit(1)
-        return (await session.execute(stmt)).scalar_one_or_none()
-
-    @classmethod
-    @with_read_session
-    async def recent_ids(cls, session: AsyncSession, scope_key: str, limit: int = 8) -> list[str]:
-        if not scope_key or limit <= 0:
-            return []
-        stmt = (
-            select(col(cls.id)).where(col(cls.scope_key) == scope_key).order_by(col(cls.valid_at).desc()).limit(limit)
         )
-        result = await session.execute(stmt)
-        return [str(eid) for (eid,) in result.all() if isinstance(eid, str)]
+        seen = {row.id for row in head}
+        head.extend(row for row in reversed(tail) if row.id not in seen)
+        return head
 
     @classmethod
     @with_read_session
@@ -711,31 +985,6 @@ class AIMemEpisode(SQLModel, table=True):
             select(cls)
             .where(col(cls.session_id) == session_id)
             .order_by(col(cls.turn_index).asc(), col(cls.valid_at).asc())
-        )
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    @with_read_session
-    async def get_session_around(
-        cls,
-        session: AsyncSession,
-        session_id: str,
-        turn_index: int,
-        radius: int = 12,
-        seed_id: str = "",
-    ) -> list["AIMemEpisode"]:
-        if not session_id or radius < 0:
-            return []
-        window: ColumnElement[bool] = and_(
-            col(cls.turn_index) >= turn_index - radius,
-            col(cls.turn_index) <= turn_index + radius,
-        )
-        span = or_(window, col(cls.id) == seed_id) if seed_id else window
-        stmt = (
-            select(cls)
-            .where(col(cls.session_id) == session_id, span)
-            .order_by(col(cls.turn_index).asc(), col(cls.valid_at).asc())
-            .limit(radius * 2 + 8)
         )
         return list((await session.execute(stmt)).scalars().all())
 
@@ -797,86 +1046,34 @@ class AIMemEpisode(SQLModel, table=True):
             _as_bool_expr(c.session_id.is_not(None)),
             _as_bool_expr(c.thread_id.is_(None)),
         ]
-        if _db_type == "sqlite":
-            firsts = (
-                select(c.session_id.label("sid"), func.min(literal_column("rowid")).label("rid"))
-                .where(*conds)
-                .group_by(c.session_id)
-                .subquery()
-            )
-            stmt = (
-                select(cls)
-                .where(literal_column("aimemepisode.rowid").in_(select(firsts.c.rid)), *conds)
-                .order_by(c.valid_at.asc())
-                .limit(limit)
-            )
-        else:
-            firsts = (
-                select(c.session_id.label("sid"), func.min(c.valid_at).label("t0"))
-                .where(*conds)
-                .group_by(c.session_id)
-                .subquery()
-            )
-            stmt = (
-                select(cls).where(c.valid_at.in_(select(firsts.c.t0)), *conds).order_by(c.valid_at.asc()).limit(limit)
-            )
-        rows = list((await session.execute(stmt)).scalars().all())
+        rows = await cls._query_group_openers(session, _as_str_col(c.session_id), conds, limit)
         out: list[tuple[str, datetime, str]] = []
         seen: set[str] = set()
         for row in rows:
             sid = row.session_id or ""
-            if not sid or sid in seen:
-                continue
-            seen.add(sid)
-            out.append((sid, row.valid_at, row.id))
+            if sid and sid not in seen:
+                seen.add(sid)
+                out.append((sid, row.valid_at, row.id))
         return out
-
-    @classmethod
-    async def assign_session_thread(cls, session_id: str, thread_id: str) -> None:
-        if not session_id or not thread_id:
-            return
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        async def _write() -> None:
-            async with async_maker() as session:
-                await session.execute(update(cls).where(col(cls.session_id) == session_id).values(thread_id=thread_id))
-                await session.commit()
-
-        await under_db_write(_write)
 
     @classmethod
     async def purge_episodes_by_ids(cls, episode_ids: list[str]) -> int:
         if not episode_ids:
             return 0
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(lambda: cls._purge_episodes_by_ids_db(episode_ids))
+        async with sqlite_write_gate:
+            return await cls._purge_episodes_by_ids_db(episode_ids)
 
     @classmethod
     @with_session
     async def _purge_episodes_by_ids_db(cls, session: AsyncSession, episode_ids: list[str]) -> int:
-        from sqlalchemy import delete as _delete
-
         from gsuid_core.ai_core.memory.database.fts import delete_episode_ids
 
         await session.execute(
             mem_episode_entity_mentions.delete().where(mem_episode_entity_mentions.c.episode_id.in_(episode_ids))
         )
         await delete_episode_ids(session, episode_ids)
-        await session.execute(_delete(cls).where(col(cls.id).in_(episode_ids)))
+        await session.execute(delete(cls).where(col(cls.id).in_(episode_ids)))
         return len(episode_ids)
-
-    @classmethod
-    @with_read_session
-    async def get_mentioned_entity_ids(cls, session: AsyncSession, episode_ids: list[str]) -> list[str]:
-        if not episode_ids:
-            return []
-        result = await session.execute(
-            select(mem_episode_entity_mentions.c.entity_id)
-            .where(mem_episode_entity_mentions.c.episode_id.in_(episode_ids))
-            .distinct()
-        )
-        return [row[0] for row in result.all()]
 
 
 def _session_gap_seconds() -> int:
@@ -909,7 +1106,9 @@ class AIMemEntity(SQLModel, table=True):
         UniqueConstraint("scope_key", "name", name="uq_entity_scope_name"),
         Index("ix_mem_entity_scope_name", "scope_key", "name"),
         Index("ix_mem_entity_scope_speaker", "scope_key", "is_speaker"),
+        Index("ix_mem_entity_scope_user", "scope_key", "user_id"),
         Index("ix_mem_entity_scope_id", "scope_key", "id"),
+        Index("ix_mem_entity_scope_kind", "scope_key", "entity_kind", "updated_at"),
         Index("ix_mem_entity_updated_at", "updated_at"),
     )
 
@@ -921,9 +1120,121 @@ class AIMemEntity(SQLModel, table=True):
     is_speaker: bool = Field(default=False)
     entity_kind: str = Field(default="person", max_length=24)
     user_id: Optional[str] = Field(default=None, index=True, max_length=64)
+    aliases_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
+    pending_aliases_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
+    avatar_url: str = Field(default="", sa_column=Column(Text, nullable=False, default=""))
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     qdrant_id: str = Field(index=True, max_length=36)
+
+    def get_aliases(self) -> list[str]:
+        return _parse_str_list_json(self.aliases_json)
+
+    def set_aliases(self, aliases: Sequence[str]) -> None:
+        self.aliases_json = _dump_str_list_json(aliases)
+
+    def get_pending_aliases(self) -> list[PendingAliasEntry]:
+        return _parse_pending_aliases_json(self.pending_aliases_json)
+
+    def set_pending_aliases(self, entries: Sequence[PendingAliasEntry]) -> None:
+        self.pending_aliases_json = _dump_pending_aliases_json(entries)
+
+    @classmethod
+    @with_read_session
+    async def find_by_user_id(
+        cls,
+        session: AsyncSession,
+        scope_key: str,
+        user_id: str,
+    ) -> Optional["AIMemEntity"]:
+        if not scope_key or not user_id:
+            return None
+        stmt = (
+            select(cls)
+            .where(col(cls.scope_key) == scope_key, col(cls.user_id) == user_id)
+            .order_by(desc(col(cls.is_speaker)), desc(col(cls.updated_at)))
+            .limit(1)
+        )
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
+    @with_read_session
+    async def list_speakers_by_scope(
+        cls,
+        session: AsyncSession,
+        scope_key: str,
+        limit: int = 500,
+    ) -> list["AIMemEntity"]:
+        if not scope_key or limit <= 0:
+            return []
+        stmt = (
+            select(cls)
+            .where(col(cls.scope_key) == scope_key, col(cls.is_speaker).is_(True))
+            .order_by(col(cls.updated_at).desc())
+            .limit(limit)
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_top_topics_in_period(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+        *,
+        limit: int = 10,
+        only_touching_entity_ids: Sequence[str] | None = None,
+    ) -> list[tuple["AIMemEntity", int]]:
+        """按时间窗内活跃边连接度返回高频非说话人实体（话题/项目/地点/物件）。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid or limit <= 0:
+            return []
+        edge_conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(AIMemEdge.scope_key).in_(valid)),
+            _as_bool_expr(col(AIMemEdge.valid_at) >= _naive_utc(start_at)),
+            _as_bool_expr(col(AIMemEdge.valid_at) < _naive_utc(end_at)),
+            _as_bool_expr(col(AIMemEdge.invalid_at).is_(None)),
+            _as_bool_expr(col(AIMemEdge.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        if only_touching_entity_ids is not None:
+            touch_ids = [eid for eid in only_touching_entity_ids if eid]
+            if not touch_ids:
+                return []
+            edge_conds.append(
+                _as_bool_expr(
+                    or_(
+                        col(AIMemEdge.source_entity_id).in_(touch_ids),
+                        col(AIMemEdge.target_entity_id).in_(touch_ids),
+                    )
+                )
+            )
+        # 先 UNION ALL 合并端点再 JOIN 过滤非说话人，避免大群说话人占满 LIMIT 挤掉热议话题。
+        src_sel = select(col(AIMemEdge.source_entity_id).label("eid")).where(*edge_conds)
+        tgt_sel = select(col(AIMemEdge.target_entity_id).label("eid")).where(
+            *edge_conds, col(AIMemEdge.target_entity_id) != col(AIMemEdge.source_entity_id)
+        )
+        endpoints = sql_union_all(src_sel, tgt_sel).subquery()
+        deg_cnt = func.count()
+        top_stmt = (
+            select(col(cls.id), deg_cnt)
+            .join(endpoints, col(cls.id) == endpoints.c.eid)
+            .where(col(cls.is_speaker).is_(False))
+            .group_by(col(cls.id))
+            .order_by(deg_cnt.desc())
+            .limit(limit)
+        )
+        counts: dict[str, int] = {}
+        for eid, cnt in (await session.execute(top_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = int(cnt or 0)
+        if not counts:
+            return []
+        ent_stmt = select(cls).where(col(cls.id).in_(list(counts.keys())))
+        ents = list((await session.execute(ent_stmt)).scalars().all())
+        ents.sort(key=lambda e: (counts[e.id] if e.id in counts else 0, e.updated_at), reverse=True)
+        return [(ent, counts[ent.id] if ent.id in counts else 0) for ent in ents[:limit]]
 
     episodes: List["AIMemEpisode"] = Relationship(
         back_populates="mentioned_entities",
@@ -955,47 +1266,78 @@ class AIMemEntity(SQLModel, table=True):
         session: AsyncSession,
         scope_key: str,
         name: str,
+        *,
+        entity_kind: str = "",
     ) -> Optional["AIMemEntity"]:
         result = await session.execute(select(cls).where(cls.scope_key == scope_key, cls.name == name))
         entity = result.scalar_one_or_none()
         if entity:
             return entity
         from gsuid_core.ai_core.memory.config import memory_config
-        from gsuid_core.ai_core.memory.vector.ops import _hybrid_search_entities
+        from gsuid_core.ai_core.memory.vector.ops import search_entities_dense_cosine
 
-        similar = await _hybrid_search_entities(query=name, scope_keys=[scope_key], top_k=3)
         threshold = memory_config.dedup_similarity_threshold
-        if similar and similar[0]["score"] >= threshold:
-            result = await session.execute(select(cls).where(cls.id == similar[0]["id"]))
-            return result.scalar_one_or_none()
+        similar = await search_entities_dense_cosine(
+            query=name,
+            scope_keys=[scope_key],
+            top_k=5,
+            score_threshold=threshold,
+        )
+        for hit in similar:
+            if hit["score"] < threshold:
+                continue
+            cand_res = await session.execute(select(cls).where(cls.id == hit["id"], cls.scope_key == scope_key))
+            cand = cand_res.scalar_one_or_none()
+            if cand is None:
+                continue
+            if entity_kind and not are_entity_kinds_compatible(entity_kind, cand.entity_kind):
+                continue
+            return cand
         return None
 
     @classmethod
-    def _normalize_entity_data_names(cls, entities_data: list[dict]) -> None:
+    def _normalize_entity_data_names(cls, entities_data: list[dict[str, object]]) -> None:
         for ed in entities_data:
-            if "is_speaker" in ed or "Speaker" in (ed["tag"] if "tag" in ed else []):
-                name = ed["name"] if "name" in ed else ""
+            raw_tag = ed["tag"] if "tag" in ed and isinstance(ed["tag"], list) else []
+            if "is_speaker" in ed or "Speaker" in raw_tag:
+                name = _dict_str(ed, "name")
                 if name.startswith("user_"):
                     ed["name"] = name[len("user_") :]
+
+    @classmethod
+    async def _dense_match_candidates(cls, scope_key: str, names: Sequence[str]) -> dict[str, list[str]]:
+        """纯稠密余弦匹配未命中精确名称的实体，返回 ``{name: [candidate_entity_id, ...]}``。"""
+        from gsuid_core.ai_core.memory.config import memory_config as _mc
+        from gsuid_core.ai_core.memory.vector.ops import search_entities_dense_cosine
+
+        threshold = _mc.dedup_similarity_threshold
+
+        async def _one(uname: str) -> tuple[str, list[str]]:
+            similar = await search_entities_dense_cosine(
+                query=uname,
+                scope_keys=[scope_key],
+                top_k=5,
+                score_threshold=threshold,
+            )
+            cids = [hit["id"] for hit in similar if hit["score"] >= threshold and hit["id"]]
+            return uname, cids
+
+        search_results = await asyncio.gather(*(_one(n) for n in names))
+        return {uname: cids for uname, cids in search_results if cids}
 
     @classmethod
     async def prefetch_hybrid_name_ids(
         cls,
         scope_key: str,
-        entities_data: list[dict],
+        entities_data: list[dict[str, object]],
     ) -> dict[str, str]:
-        from gsuid_core.ai_core.memory.config import memory_config as _mc
-
-        if _mc.eval_mode:
-            return {}
         cls._normalize_entity_data_names(entities_data)
-        all_names = list(
-            {
-                (ed["name"] if "name" in ed else "").strip()
-                for ed in entities_data
-                if (ed["name"] if "name" in ed else "").strip()
-            }
-        )
+        kind_by_name: dict[str, str] = {}
+        for ed in entities_data:
+            n = _dict_str(ed, "name").strip()
+            if n and n not in kind_by_name:
+                kind_by_name[n] = _dict_str(ed, "kind", "person")
+        all_names = list(kind_by_name.keys())
         if not all_names:
             return {}
         async with async_maker() as session:
@@ -1007,158 +1349,182 @@ class AIMemEntity(SQLModel, table=True):
         if not unmatched:
             return {}
 
-        from gsuid_core.ai_core.memory.vector.ops import _hybrid_search_entities
-
-        async def _hybrid_one(uname: str) -> tuple[str, list]:
-            similar = await _hybrid_search_entities(query=uname, scope_keys=[scope_key], top_k=3)
-            return uname, similar
-
-        search_results = await asyncio.gather(*[_hybrid_one(n) for n in unmatched])
-        hits: dict[str, str] = {}
+        cand_map = await cls._dense_match_candidates(scope_key, unmatched)
+        if not cand_map:
+            return {}
+        cand_ids = list({sid for cids in cand_map.values() for sid in cids})
         async with async_maker() as session:
-            for uname, similar in search_results:
-                if similar and similar[0]["score"] >= _mc.dedup_similarity_threshold:
-                    sid = similar[0]["id"]
-                    r = await session.execute(select(cls.id).where(cls.id == sid, cls.scope_key == scope_key))
-                    matched_id = r.scalar_one_or_none()
-                    if matched_id:
-                        hits[uname] = matched_id
-        return hits
+            rows = (
+                await session.execute(
+                    select(cls.id, cls.entity_kind).where(col(cls.id).in_(cand_ids), cls.scope_key == scope_key)
+                )
+            ).all()
+            kind_by_id = {str(r[0]): str(r[1] or "person") for r in rows}
+        out: dict[str, str] = {}
+        for uname, cids in cand_map.items():
+            req_kind = kind_by_name[uname] if uname in kind_by_name else "person"
+            for sid in cids:
+                if sid in kind_by_id and are_entity_kinds_compatible(req_kind, kind_by_id[sid]):
+                    out[uname] = sid
+                    break
+        return out
 
     @classmethod
     async def extract_and_upsert(
         cls,
         session: AsyncSession,
         scope_key: str,
-        entities_data: list[dict],
+        entities_data: list[dict[str, object]],
         episode_id: str,
         speaker_ids: list[str],
         *,
         hybrid_name_ids: dict[str, str] | None = None,
-    ) -> tuple[dict[str, str], list[dict], int]:
+    ) -> tuple[dict[str, str], list[dict[str, object]], int]:
         name_to_id: dict[str, str] = {}
-        vector_payloads: list[dict] = []
+        vector_payloads: list[dict[str, object]] = []
         new_entity_count = 0
         cls._normalize_entity_data_names(entities_data)
 
+        existing_by_uid: dict[str, AIMemEntity] = {}
+        all_uids = list({u for ed in entities_data if (u := _dict_str(ed, "user_id").strip())})
+        if all_uids:
+            uid_rows = (
+                (
+                    await session.execute(
+                        select(cls)
+                        .where(cls.scope_key == scope_key, col(cls.user_id).in_(all_uids))
+                        .order_by(desc(col(cls.is_speaker)), desc(col(cls.updated_at)))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for row in uid_rows:
+                if row.user_id and row.user_id not in existing_by_uid:
+                    existing_by_uid[row.user_id] = row
+
         existing_map: dict[str, AIMemEntity] = {}
-        all_names = [
-            (ed["name"] if "name" in ed else "").strip() for ed in entities_data if (ed["name"] if "name" in ed else "")
-        ]
+        kind_by_name: dict[str, str] = {}
+        for ed in entities_data:
+            n = _dict_str(ed, "name").strip()
+            if n and n not in kind_by_name:
+                kind_by_name[n] = _dict_str(ed, "kind", "person")
+        all_names = list(kind_by_name.keys())
         if all_names:
             result = await session.execute(select(cls).where(cls.scope_key == scope_key, col(cls.name).in_(all_names)))
             existing_map = {e.name: e for e in result.scalars().all()}
 
         unmatched_names = [n for n in all_names if n not in existing_map]
-        from gsuid_core.ai_core.memory.config import memory_config as _mc
+        if unmatched_names:
+            if hybrid_name_ids is not None:
+                cand_map = {u: [hybrid_name_ids[u]] for u in unmatched_names if u in hybrid_name_ids}
+            else:
+                cand_map = await cls._dense_match_candidates(scope_key, unmatched_names)
+            cand_ids = list({sid for cids in cand_map.values() for sid in cids})
+            if cand_ids:
+                rows = (
+                    (await session.execute(select(cls).where(col(cls.id).in_(cand_ids), cls.scope_key == scope_key)))
+                    .scalars()
+                    .all()
+                )
+                by_id = {e.id: e for e in rows}
+                for uname, cids in cand_map.items():
+                    req_kind = kind_by_name[uname] if uname in kind_by_name else "person"
+                    for sid in cids:
+                        if sid in by_id and are_entity_kinds_compatible(req_kind, by_id[sid].entity_kind):
+                            existing_map[uname] = by_id[sid]
+                            break
 
-        if unmatched_names and _mc.eval_mode:
-            unmatched_names = []
-
-        if unmatched_names and hybrid_name_ids is not None:
-            for uname in unmatched_names:
-                if uname not in hybrid_name_ids:
-                    continue
-                sid = hybrid_name_ids[uname]
-                r = await session.execute(select(cls).where(cls.id == sid, cls.scope_key == scope_key))
-                matched = r.scalar_one_or_none()
-                if matched:
-                    existing_map[uname] = matched
-        elif unmatched_names:
-            from gsuid_core.ai_core.memory.vector.ops import _hybrid_search_entities
-
-            async def _hybrid_search_for_name(uname: str) -> tuple[str, list]:
-                similar = await _hybrid_search_entities(query=uname, scope_keys=[scope_key], top_k=3)
-                return uname, similar
-
-            search_results = await asyncio.gather(*[_hybrid_search_for_name(n) for n in unmatched_names])
-            for uname, similar in search_results:
-                if similar and similar[0]["score"] >= _mc.dedup_similarity_threshold:
-                    sid = similar[0]["id"]
-                    r = await session.execute(select(cls).where(cls.id == sid, cls.scope_key == scope_key))
-                    matched = r.scalar_one_or_none()
-                    if matched:
-                        existing_map[uname] = matched
-
-        _MAX_SUMMARY_CHARS = 2000
         speaker_id_set = {s for s in speaker_ids if s}
         for entity_data in entities_data:
-            name = (entity_data["name"] if "name" in entity_data else "").strip()
+            name = _dict_str(entity_data, "name").strip()
             if not name:
                 continue
-            existing = existing_map[name] if name in existing_map else None
-            tag_list = entity_data["tag"] if "tag" in entity_data else []
-            raw_uid = entity_data["user_id"] if "user_id" in entity_data else None
-            uid = raw_uid if isinstance(raw_uid, str) and raw_uid.strip() else None
+            raw_tags = entity_data["tag"] if "tag" in entity_data and isinstance(entity_data["tag"], list) else []
+            tag_list: list[object] = list(raw_tags)
+            uid = _dict_str(entity_data, "user_id").strip() or None
             is_spk = bool(entity_data["is_speaker"]) if "is_speaker" in entity_data else False
             if not is_spk and uid is not None and uid in speaker_id_set:
                 is_spk = True
-            raw_kind = entity_data["kind"] if "kind" in entity_data else "person"
-            kind = raw_kind if isinstance(raw_kind, str) else "person"
+            kind = _dict_str(entity_data, "kind", "person")
             if is_spk:
                 if kind == "person":
                     kind = "speaker"
                 if "speaker" not in tag_list:
-                    tag_list = list(tag_list) + ["speaker"]
+                    tag_list.append("speaker")
+            existing = existing_by_uid[uid] if (uid is not None and uid in existing_by_uid) else None
+            if existing is None and name in existing_map:
+                existing = existing_map[name]
+            summary_piece = _dict_str(entity_data, "summary")
             if existing:
-                if is_spk and not existing.is_speaker:
+                person_compat = are_entity_kinds_compatible("speaker", existing.entity_kind)
+                if is_spk and not existing.is_speaker and person_compat:
                     existing.is_speaker = True
                 if is_spk and existing.entity_kind == "person":
                     existing.entity_kind = "speaker"
-                if uid and not existing.user_id:
+                if uid and not existing.user_id and person_compat:
                     existing.user_id = uid
-                new_summary = entity_data["summary"] if "summary" in entity_data else ""
-                if new_summary and new_summary not in existing.summary:
-                    combined = f"{existing.summary}\n{new_summary}".strip()
-                    if len(combined) > _MAX_SUMMARY_CHARS:
-                        combined = combined[:_MAX_SUMMARY_CHARS] + "\n[...早期记忆已截断...]"
-                    existing.summary = combined
+                existing.summary = merge_entity_summary(
+                    existing.summary,
+                    summary_piece,
+                    is_speaker=existing.is_speaker,
+                )
                 existing_tags = existing.tag if isinstance(existing.tag, list) else []
-                merged_tags = list(set(existing_tags) | set(tag_list))
-                if is_spk and "speaker" not in merged_tags:
-                    merged_tags.append("speaker")
+                merged_tags = merge_entity_tags(
+                    existing_tags,
+                    tag_list,
+                    is_speaker=existing.is_speaker,
+                    entity_kind=existing.entity_kind,
+                )
                 existing.tag = merged_tags
                 existing.updated_at = datetime.now(timezone.utc)
-                session.add(existing)
-                vector_payloads.append(
-                    {
-                        "entity_id": existing.id,
-                        "name": existing.name,
-                        "summary": existing.summary,
-                        "scope_key": scope_key,
-                        "is_speaker": existing.is_speaker,
-                        "user_id": existing.user_id,
-                        "tag": merged_tags,
-                    }
-                )
-                name_to_id[name] = existing.id
+                target_entity = existing
+                payload_tags: list[object] = list(merged_tags)
             else:
                 entity_id = str(uuid.uuid4())
                 new_entity_count += 1
-                new_entity = cls(
+                clean_tags = merge_entity_tags([], tag_list, is_speaker=is_spk, entity_kind=kind)
+                clean_summary = merge_entity_summary("", summary_piece, is_speaker=is_spk)
+                target_entity = cls(
                     id=entity_id,
                     scope_key=scope_key,
                     name=name,
-                    summary=entity_data["summary"] if "summary" in entity_data else "",
-                    tag=tag_list,
+                    summary=clean_summary,
+                    tag=clean_tags,
                     is_speaker=is_spk,
                     entity_kind=kind,
                     user_id=uid,
                     qdrant_id=entity_id,
                 )
-                session.add(new_entity)
-                vector_payloads.append(
-                    {
-                        "entity_id": entity_id,
-                        "name": name,
-                        "summary": entity_data["summary"] if "summary" in entity_data else "",
-                        "scope_key": scope_key,
-                        "is_speaker": is_spk,
-                        "user_id": uid,
-                        "tag": tag_list,
-                    }
-                )
-                name_to_id[name] = entity_id
+                existing_map[name] = target_entity
+                if uid is not None:
+                    existing_by_uid[uid] = target_entity
+                payload_tags = list(clean_tags)
+            session.add(target_entity)
+            ent_created = target_entity.created_at
+            created_ts = (
+                (
+                    ent_created if ent_created.tzinfo is not None else ent_created.replace(tzinfo=timezone.utc)
+                ).timestamp()
+                if ent_created is not None
+                else None
+            )
+            vector_payloads.append(
+                {
+                    "entity_id": target_entity.id,
+                    "name": target_entity.name,
+                    "summary": target_entity.summary,
+                    "scope_key": scope_key,
+                    "is_speaker": target_entity.is_speaker,
+                    "user_id": target_entity.user_id,
+                    "tag": payload_tags,
+                    "aliases": target_entity.get_aliases(),
+                    "entity_kind": target_entity.entity_kind,
+                    "avatar_url": target_entity.avatar_url,
+                    "created_at_ts": created_ts,
+                }
+            )
+            name_to_id[name] = target_entity.id
 
         if episode_id and name_to_id:
             existing_mentions = await session.execute(
@@ -1178,45 +1544,23 @@ class AIMemEntity(SQLModel, table=True):
         return name_to_id, vector_payloads, new_entity_count
 
     @classmethod
-    @with_session
-    async def collect_orphans(
-        cls,
-        session: AsyncSession,
-        ttl_days: int = 10,
-    ) -> list[tuple[str, str, str]]:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=ttl_days)
-        has_edge = exists().where(
-            or_(
-                col(AIMemEdge.source_entity_id) == cls.id,
-                col(AIMemEdge.target_entity_id) == cls.id,
-            )
-        )
-        result = await session.execute(
-            select(cls.id, cls.scope_key, cls.qdrant_id).where(
-                col(cls.is_speaker).is_(False),
-                col(cls.updated_at) < cutoff,
-                ~has_edge,
-            )
-        )
-        return [(row[0], row[1], row[2] or row[0]) for row in result.all()]
+    def _has_edge_expr(cls) -> ColumnElement[bool]:
+        return exists().where(or_(col(AIMemEdge.source_entity_id) == cls.id, col(AIMemEdge.target_entity_id) == cls.id))
 
     @classmethod
     async def purge_orphans_by_ids(cls, entity_ids: list[str]) -> int:
         if not entity_ids:
             return 0
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(lambda: cls._purge_orphans_by_ids_db(entity_ids))
+        async with sqlite_write_gate:
+            return await cls._purge_orphans_by_ids_db(entity_ids)
 
     @classmethod
     @with_session
     async def _purge_orphans_by_ids_db(cls, session: AsyncSession, entity_ids: list[str]) -> int:
-        from sqlalchemy import delete as _delete
-
         await session.execute(
             mem_episode_entity_mentions.delete().where(mem_episode_entity_mentions.c.entity_id.in_(entity_ids))
         )
-        await session.execute(_delete(cls).where(col(cls.id).in_(entity_ids)))
+        await session.execute(delete(cls).where(col(cls.id).in_(entity_ids)))
         return len(entity_ids)
 
     @classmethod
@@ -1234,12 +1578,7 @@ class AIMemEntity(SQLModel, table=True):
         over_scopes = [(row[0], row[1]) for row in scope_rows.all()]
         if not over_scopes:
             return []
-        has_edge = exists().where(
-            or_(
-                col(AIMemEdge.source_entity_id) == cls.id,
-                col(AIMemEdge.target_entity_id) == cls.id,
-            )
-        )
+        has_edge = cls._has_edge_expr()
         victims: list[tuple[str, str, str]] = []
         for scope_key, count in over_scopes:
             to_remove = count - max_per_scope
@@ -1303,13 +1642,73 @@ class AIMemEntity(SQLModel, table=True):
         )
         return list((await session.execute(stmt)).scalars().all())
 
+    @classmethod
+    @with_read_session
+    async def get_group_scopes_for_user(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        cap: int = 50,
+    ) -> list[str]:
+        if not user_id or cap <= 0:
+            return []
+        stmt = (
+            select(col(cls.scope_key))
+            .where(
+                col(cls.user_id) == user_id,
+                col(cls.scope_key).startswith("group:"),
+            )
+            .distinct()
+            .limit(cap)
+        )
+        rows = (await session.execute(stmt)).all()
+        return [sk for (sk,) in rows if isinstance(sk, str) and sk]
+
+    @classmethod
+    @with_read_session
+    async def get_ids_for_user_in_scopes(
+        cls,
+        session: AsyncSession,
+        user_id: str,
+        scope_keys: Sequence[str],
+    ) -> frozenset[str]:
+        keys = [sk for sk in scope_keys if sk]
+        if not user_id or not keys:
+            return frozenset()
+        stmt = select(col(cls.id)).where(
+            col(cls.user_id) == user_id,
+            col(cls.scope_key).in_(keys),
+        )
+        rows = (await session.execute(stmt)).all()
+        return frozenset(eid for (eid,) in rows if isinstance(eid, str) and eid)
+
+    @classmethod
+    @with_read_session
+    async def get_created_ts_map(
+        cls,
+        session: AsyncSession,
+        entity_ids: Sequence[str],
+    ) -> dict[str, float]:
+        ids = [eid for eid in entity_ids if eid]
+        if not ids:
+            return {}
+        stmt = select(col(cls.id), col(cls.created_at)).where(col(cls.id).in_(ids))
+        rows = (await session.execute(stmt)).all()
+        out: dict[str, float] = {}
+        for eid_raw, dt_raw in rows:
+            if isinstance(eid_raw, str) and isinstance(dt_raw, datetime):
+                dt = dt_raw if dt_raw.tzinfo is not None else dt_raw.replace(tzinfo=timezone.utc)
+                out[eid_raw] = dt.timestamp()
+        return out
+
 
 class AIMemThread(SQLModel, table=True):
-    """跨 session 的主题线程；里程碑边按 (valid_at, turn_index) 追加。"""
+    """跨 session 的主题故事线；里程碑边按 (valid_at, turn_index) 追加。"""
 
     __table_args__ = (
         Index("ix_mem_thread_scope_first", "scope_key", "first_at"),
         Index("ix_mem_thread_scope_active", "scope_key", "last_at"),
+        Index("ix_mem_thread_scope_status_last", "scope_key", "status", "last_at"),
         Index("ix_mem_thread_last_at", "last_at"),
     )
 
@@ -1323,18 +1722,74 @@ class AIMemThread(SQLModel, table=True):
     last_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     n_sessions: int = Field(default=0)
     milestone_count: int = Field(default=0)
+    episode_count: int = Field(default=0)
+    participant_uids_json: str = Field(default="[]", sa_column=Column(Text, nullable=False, default="[]"))
     qdrant_id: str = Field(default="", max_length=36)
     mention_count: int = Field(default=1)
     last_mentioned_at: Optional[datetime] = Field(default=None)
-    title_source: str = Field(default="opener", max_length=16)
+    title_source: str = Field(default="llm", max_length=16)
     watermark_valid_at: Optional[datetime] = Field(default=None)
+
+    def get_participant_uids(self) -> list[str]:
+        return _parse_str_list_json(self.participant_uids_json)
+
+    def set_participant_uids(self, uids: Sequence[str]) -> None:
+        self.participant_uids_json = _dump_str_list_json(uids)
+
+    @classmethod
+    @with_read_session
+    async def get_by_id(cls, session: AsyncSession, thread_id: str) -> Optional["AIMemThread"]:
+        tid = (thread_id or "").strip()
+        if not tid:
+            return None
+        stmt = select(cls).where(col(cls.id) == tid).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
+
+    @classmethod
+    @with_read_session
+    async def list_in_period(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        start_at: datetime,
+        end_at: datetime,
+        limit: int = 200,
+    ) -> list["AIMemThread"]:
+        """返回与时间窗 [start_at, end_at) 有交集的全部状态故事线（含 archived）。"""
+        valid = [sk for sk in scope_keys if sk]
+        if not valid or limit <= 0:
+            return []
+        # SQL 侧按重要度排序，确保超全年长周期(>240条线)下年初核心主线不被近期琐碎线挤掉。
+        importance = col(cls.milestone_count) * 3 + col(cls.episode_count) + col(cls.n_sessions) * 2
+        stmt = (
+            select(cls)
+            .where(
+                col(cls.scope_key).in_(valid),
+                col(cls.first_at) < _naive_utc(end_at),
+                col(cls.last_at) >= _naive_utc(start_at),
+            )
+            .order_by(importance.desc(), col(cls.last_at).desc())
+            .limit(limit)
+        )
+        return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
     @with_read_session
     async def list_by_scope(cls, session: AsyncSession, scope_key: str, limit: int = 80) -> list["AIMemThread"]:
         if not scope_key or limit <= 0:
             return []
-        stmt = select(cls).where(col(cls.scope_key) == scope_key).order_by(col(cls.first_at).asc()).limit(limit)
+        stmt = select(cls).where(col(cls.scope_key) == scope_key).order_by(col(cls.last_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_by_scopes(
+        cls, session: AsyncSession, scope_keys: Sequence[str], limit: int = 120
+    ) -> list["AIMemThread"]:
+        valid = [sk for sk in scope_keys if sk]
+        if not valid or limit <= 0:
+            return []
+        stmt = select(cls).where(col(cls.scope_key).in_(valid)).order_by(col(cls.last_at).desc()).limit(limit)
         return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
@@ -1352,32 +1807,22 @@ class AIMemThread(SQLModel, table=True):
 
     @classmethod
     @with_read_session
-    async def list_by_title_source(cls, session: AsyncSession, source: str, limit: int = 8) -> list["AIMemThread"]:
-        if not source or limit <= 0:
+    async def list_active_or_dormant(
+        cls, session: AsyncSession, scope_key: str, limit: int = 20
+    ) -> list["AIMemThread"]:
+        if not scope_key or limit <= 0:
             return []
-        stmt = select(cls).where(col(cls.title_source) == source).order_by(col(cls.last_at).desc()).limit(limit)
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    @with_session
-    async def apply_llm_title(
-        cls,
-        session: AsyncSession,
-        thread_id: str,
-        title: str,
-        aliases: list[str],
-    ) -> None:
-        if not thread_id or not title:
-            return
-        await session.execute(
-            update(cls)
-            .where(col(cls.id) == thread_id)
-            .values(title=title[:240], aliases=aliases[:8], title_source="llm")
+        stmt = (
+            select(cls)
+            .where(col(cls.scope_key) == scope_key, col(cls.status).in_(["active", "dormant"]))
+            .order_by(col(cls.last_at).desc())
+            .limit(limit)
         )
+        return list((await session.execute(stmt)).scalars().all())
 
 
 class AIMemEdge(SQLModel, table=True):
-    """一条可验证事实边。``resolution_state`` 承载四态代数。"""
+    """一条可验证事实边。``resolution_state`` 承载五态代数（active/staging/superseded/contradicted/retracted）。"""
 
     __table_args__ = (
         Index("ix_mem_edge_scope_valid", "scope_key", "valid_at", "invalid_at"),
@@ -1386,6 +1831,7 @@ class AIMemEdge(SQLModel, table=True):
         Index("ix_mem_edge_scope_src_slot", "scope_key", "source_entity_id", "slot_key"),
         Index("ix_mem_edge_scope_thread_time", "scope_key", "thread_id", "valid_at", "turn_index"),
         Index("ix_mem_edge_scope_state", "scope_key", "resolution_state"),
+        Index("ix_mem_edge_scope_id", "scope_key", "id"),
         Index("ix_mem_edge_valid_at", "valid_at"),
     )
 
@@ -1483,30 +1929,6 @@ class AIMemEdge(SQLModel, table=True):
 
     @classmethod
     @with_read_session
-    async def list_slot_versions(
-        cls,
-        session: AsyncSession,
-        scope_key: str,
-        source_entity_ids: list[str],
-        slot_keys: list[str],
-        limit: int = 40,
-    ) -> list["AIMemEdge"]:
-        if not scope_key or not source_entity_ids or not slot_keys:
-            return []
-        stmt = (
-            select(cls)
-            .where(
-                col(cls.scope_key) == scope_key,
-                col(cls.source_entity_id).in_(source_entity_ids),
-                col(cls.slot_key).in_(slot_keys),
-            )
-            .order_by(col(cls.valid_at).asc())
-            .limit(limit)
-        )
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    @with_read_session
     async def list_thread_milestones(
         cls,
         session: AsyncSession,
@@ -1530,6 +1952,128 @@ class AIMemEdge(SQLModel, table=True):
             .limit(limit)
         )
         return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    def _dm_group_touch_cond(
+        cls,
+        dm_group_touch_entity_ids: Collection[str] | None,
+    ) -> ColumnElement[bool] | None:
+        if dm_group_touch_entity_ids is None:
+            return None
+        touch_ids = [eid for eid in dm_group_touch_entity_ids if eid]
+        not_group = _as_bool_expr(not_(col(cls.scope_key).startswith("group:")))
+        if not touch_ids:
+            return not_group
+        return _as_bool_expr(
+            or_(
+                not_group,
+                col(cls.source_entity_id).in_(touch_ids),
+                col(cls.target_entity_id).in_(touch_ids),
+            )
+        )
+
+    @classmethod
+    @with_read_session
+    async def list_milestones_for_threads(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        thread_ids: Sequence[str],
+        *,
+        per_thread: int = 3,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+    ) -> dict[str, list["AIMemEdge"]]:
+        """单条窗口函数查询批量取多条故事线的最新里程碑（每条线内按时间升序返回）。
+
+        含 staging/contradicted 边（仅剔除 superseded/retracted），调用方渲染时必须带状态前缀。
+        私聊传 ``dm_group_touch_entity_ids`` 将按人过滤下推至窗口分区前，避免他人边挤占本人配额。
+        """
+        valid_scopes = [sk for sk in scope_keys if sk]
+        valid_tids = list(dict.fromkeys(tid for tid in thread_ids if tid))
+        if not valid_scopes or not valid_tids or per_thread <= 0:
+            return {}
+        stamp = func.coalesce(col(cls.event_at), col(cls.valid_at))
+        rn = func.row_number().over(
+            partition_by=col(cls.thread_id),
+            order_by=[stamp.desc(), col(cls.turn_index).desc()],
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(cls.scope_key).in_(valid_scopes)),
+            _as_bool_expr(col(cls.thread_id).in_(valid_tids)),
+            _as_bool_expr(col(cls.edge_kind) == "milestone"),
+            _as_bool_expr(col(cls.invalid_at).is_(None)),
+            _as_bool_expr(col(cls.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            conds.append(dm_cond)
+        inner = select(col(cls.id).label("rid"), rn.label("rn")).where(*conds).subquery()
+        keep = select(inner.c.rid).where(inner.c.rn <= per_thread)
+        stmt = select(cls).where(col(cls.id).in_(keep)).order_by(stamp.desc(), col(cls.turn_index).desc())
+        grouped: dict[str, list[AIMemEdge]] = {}
+        for row in (await session.execute(stmt)).scalars().all():
+            tid = row.thread_id or ""
+            if not tid:
+                continue
+            bucket = grouped[tid] if tid in grouped else []
+            if len(bucket) < per_thread:
+                bucket.append(row)
+                grouped[tid] = bucket
+        for tid, bucket in grouped.items():
+            bucket.reverse()
+            grouped[tid] = bucket
+        return grouped
+
+    @classmethod
+    @with_read_session
+    async def list_active_facts_for_threads(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        thread_ids: Sequence[str],
+        *,
+        per_thread: int = 2,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+    ) -> dict[str, list["AIMemEdge"]]:
+        """单条窗口函数查询批量取多条故事线关联的非里程碑事实（供空摘要兜底与故事线展开）。
+
+        含 staging/contradicted 边（仅剔除 superseded/retracted），调用方渲染时必须带状态前缀。
+        私聊传 ``dm_group_touch_entity_ids`` 将按人过滤下推至窗口分区前，避免他人边挤占本人配额。
+        """
+        valid_scopes = [sk for sk in scope_keys if sk]
+        valid_tids = list(dict.fromkeys(tid for tid in thread_ids if tid))
+        if not valid_scopes or not valid_tids or per_thread <= 0:
+            return {}
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        stamp = func.coalesce(col(cls.event_at), col(cls.valid_at))
+        rn = func.row_number().over(
+            partition_by=col(cls.thread_id),
+            order_by=[stamp.desc(), col(cls.turn_index).desc()],
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(cls.scope_key).in_(valid_scopes)),
+            _as_bool_expr(col(cls.thread_id).in_(valid_tids)),
+            _as_bool_expr(col(cls.edge_kind) != "milestone"),
+            _as_bool_expr(col(cls.invalid_at).is_(None)),
+            _as_bool_expr(or_(col(cls.expired_at).is_(None), col(cls.expired_at) > now_naive)),
+            _as_bool_expr(col(cls.resolution_state).notin_(["superseded", "retracted"])),
+        ]
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            conds.append(dm_cond)
+        inner = select(col(cls.id).label("rid"), rn.label("rn")).where(*conds).subquery()
+        keep = select(inner.c.rid).where(inner.c.rn <= per_thread)
+        stmt = select(cls).where(col(cls.id).in_(keep)).order_by(stamp.desc(), col(cls.turn_index).desc())
+        grouped: dict[str, list[AIMemEdge]] = {}
+        for row in (await session.execute(stmt)).scalars().all():
+            tid = row.thread_id or ""
+            if not tid:
+                continue
+            bucket = grouped[tid] if tid in grouped else []
+            if len(bucket) < per_thread:
+                bucket.append(row)
+                grouped[tid] = bucket
+        return grouped
 
     @classmethod
     @with_read_session
@@ -1592,9 +2136,8 @@ class AIMemEdge(SQLModel, table=True):
     async def touch_accessed(cls, edge_ids: list[str]) -> None:
         if not edge_ids:
             return
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        await under_db_write(lambda: cls._touch_accessed_db(edge_ids))
+        async with sqlite_write_gate:
+            await cls._touch_accessed_db(edge_ids)
 
     @classmethod
     @with_session
@@ -1610,17 +2153,16 @@ class AIMemEdge(SQLModel, table=True):
         decay_factor: float = 0.85,
         protect_mention_count: int = 2,
         scope_prefix: Optional[str] = None,
+        min_decay_score: float = 0.35,
     ) -> int:
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(
-            lambda: cls._apply_decay_db(
+        async with sqlite_write_gate:
+            return await cls._apply_decay_db(
                 stale_days=stale_days,
                 decay_factor=decay_factor,
                 protect_mention_count=protect_mention_count,
                 scope_prefix=scope_prefix,
+                min_decay_score=min_decay_score,
             )
-        )
 
     @classmethod
     @with_session
@@ -1631,48 +2173,116 @@ class AIMemEdge(SQLModel, table=True):
         decay_factor: float = 0.85,
         protect_mention_count: int = 2,
         scope_prefix: Optional[str] = None,
+        min_decay_score: float = 0.35,
     ) -> int:
         cutoff = datetime.now(timezone.utc) - timedelta(days=stale_days)
         conditions = [
             col(cls.invalid_at).is_(None),
             col(cls.mention_count) < protect_mention_count,
             or_(col(cls.last_accessed).is_(None), col(cls.last_accessed) < cutoff),
+            func.coalesce(col(cls.decay_score), 1.0) > min_decay_score,
         ]
         if scope_prefix:
             conditions.append(col(cls.scope_key).startswith(scope_prefix))
-        result = await session.execute(
-            update(cls).where(*conditions).values(decay_score=func.coalesce(col(cls.decay_score), 1.0) * decay_factor)
-        )
+        next_score = func.coalesce(col(cls.decay_score), 1.0) * decay_factor
+        floored = case((next_score < min_decay_score, min_decay_score), else_=next_score)
+        result = await session.execute(update(cls).where(*conditions).values(decay_score=floored))
         return result.rowcount if isinstance(result, CursorResult) else 0
 
     @classmethod
+    async def expire_due_edges(cls, now: datetime | None = None) -> list[tuple[str, float]]:
+        """将已到 expired_at 的短期状态边无损置为 retracted，返回待同步的 Qdrant 列表。"""
+        async with sqlite_write_gate:
+            return await cls._expire_due_edges_db(now=now)
+
+    @classmethod
     @with_session
-    async def collect_forgotten(
+    async def _expire_due_edges_db(
         cls,
         session: AsyncSession,
-        threshold: float = 0.1,
-        scope_prefix: Optional[str] = None,
-    ) -> list[str]:
-        conditions = [col(cls.decay_score) < threshold]
-        if scope_prefix:
-            conditions.append(col(cls.scope_key).startswith(scope_prefix))
-        result = await session.execute(select(cls.id, cls.qdrant_id).where(*conditions))
-        return [row[1] or row[0] for row in result.all()]
+        now: datetime | None = None,
+    ) -> list[tuple[str, float]]:
+        now_dt = _naive_utc(now or datetime.now(timezone.utc))
+        stmt = select(cls).where(
+            col(cls.expired_at).is_not(None),
+            col(cls.expired_at) < now_dt,
+            col(cls.invalid_at).is_(None),
+            col(cls.resolution_state).in_(["active", "staging"]),
+        )
+        rows = list((await session.execute(stmt)).scalars().all())
+        synced: list[tuple[str, float]] = []
+        for edge in rows:
+            exp = edge.expired_at or now_dt
+            edge.resolution_state = "retracted"
+            edge.invalid_at = exp
+            session.add(edge)
+            aware = exp if exp.tzinfo is not None else exp.replace(tzinfo=timezone.utc)
+            synced.append((edge.qdrant_id or edge.id, aware.timestamp()))
+        return synced
+
+    @classmethod
+    async def archive_stale_staging_edges(
+        cls,
+        stale_days: int = 30,
+        now: datetime | None = None,
+    ) -> list[tuple[str, float]]:
+        """将创建满 stale_days 天仍未证实的 staging 传闻边归档为 retracted。"""
+        async with sqlite_write_gate:
+            return await cls._archive_stale_staging_edges_db(stale_days=stale_days, now=now)
+
+    @classmethod
+    @with_session
+    async def _archive_stale_staging_edges_db(
+        cls,
+        session: AsyncSession,
+        stale_days: int = 30,
+        now: datetime | None = None,
+    ) -> list[tuple[str, float]]:
+        now_dt = _naive_utc(now or datetime.now(timezone.utc))
+        cutoff = now_dt - timedelta(days=stale_days)
+        stmt = select(cls).where(
+            col(cls.resolution_state) == "staging",
+            col(cls.invalid_at).is_(None),
+            or_(col(cls.created_at) < cutoff, col(cls.valid_at) < cutoff),
+        )
+        rows = list((await session.execute(stmt)).scalars().all())
+        synced: list[tuple[str, float]] = []
+        now_ts = now_dt.replace(tzinfo=timezone.utc).timestamp()
+        for edge in rows:
+            edge.resolution_state = "retracted"
+            edge.invalid_at = now_dt
+            session.add(edge)
+            synced.append((edge.qdrant_id or edge.id, now_ts))
+        return synced
 
     @classmethod
     async def purge_by_ids(cls, edge_ids: list[str]) -> int:
         if not edge_ids:
             return 0
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(lambda: cls._purge_by_ids_db(edge_ids))
+        async with sqlite_write_gate:
+            return await cls._purge_by_ids_db(edge_ids)
 
     @classmethod
     @with_session
     async def _purge_by_ids_db(cls, session: AsyncSession, edge_ids: list[str]) -> int:
-        from sqlalchemy import delete as _delete
-
-        await session.execute(_delete(cls).where(col(cls.qdrant_id).in_(edge_ids)))
+        thread_rows = await session.execute(
+            select(cls.thread_id).where(col(cls.qdrant_id).in_(edge_ids), col(cls.thread_id).is_not(None))
+        )
+        affected_threads = {str(r[0]) for r in thread_rows.all() if r[0]}
+        await session.execute(delete(cls).where(col(cls.qdrant_id).in_(edge_ids)))
+        for tid in affected_threads:
+            cnt_res = await session.execute(
+                select(func.count())
+                .select_from(cls)
+                .where(
+                    col(cls.thread_id) == tid,
+                    col(cls.edge_kind) == "milestone",
+                    col(cls.invalid_at).is_(None),
+                    col(cls.resolution_state).notin_(["superseded", "retracted"]),
+                )
+            )
+            actual = int(cnt_res.scalar_one() or 0)
+            await session.execute(update(AIMemThread).where(col(AIMemThread.id) == tid).values(milestone_count=actual))
         return len(edge_ids)
 
     @classmethod
@@ -1708,256 +2318,12 @@ class AIMemEdge(SQLModel, table=True):
         return victims
 
 
-class AIMemPreference(SQLModel, table=True):
-    """程序性/偏好记忆规则。主存 USER_GLOBAL scope；SQL-only，不写向量。"""
-
-    __table_args__ = (
-        Index("ix_mem_pref_scope_target", "scope_key", "target_context"),
-        Index("ix_mem_pref_scope_user", "scope_key", "user_id"),
-    )
-
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()), primary_key=True, max_length=36)
-    scope_key: str = Field(index=True, max_length=128)
-    user_id: Optional[str] = Field(default=None, index=True, max_length=64)
-    target_context: str = Field(default="general", index=True, max_length=128)
-    preference_rule: str = Field(sa_column=Column(Text, nullable=False))
-    polarity: str = Field(default="do", max_length=8)
-    is_correction: bool = Field(default=False)
-    is_active: bool = Field(default=True)
-    source_episode_id: Optional[str] = Field(default=None, max_length=36)
-    mention_count: int = Field(default=1)
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    last_applied_at: Optional[datetime] = Field(default=None)
-
-    @staticmethod
-    def _norm_rule(rule: str) -> str:
-        return rule.strip().lower().replace(" ", "")[:64]
-
-    @classmethod
-    async def upsert(
-        cls,
-        scope_key: str,
-        user_id: Optional[str],
-        target_context: str,
-        preference_rule: str,
-        polarity: str,
-        is_correction: bool,
-        source_episode_id: Optional[str] = None,
-    ) -> tuple[str, bool]:
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(
-            lambda: cls._upsert_db(
-                scope_key=scope_key,
-                user_id=user_id,
-                target_context=target_context,
-                preference_rule=preference_rule,
-                polarity=polarity,
-                is_correction=is_correction,
-                source_episode_id=source_episode_id,
-            )
-        )
-
-    @classmethod
-    @with_session
-    async def _upsert_db(
-        cls,
-        session: AsyncSession,
-        scope_key: str,
-        user_id: Optional[str],
-        target_context: str,
-        preference_rule: str,
-        polarity: str,
-        is_correction: bool,
-        source_episode_id: Optional[str] = None,
-    ) -> tuple[str, bool]:
-        polarity = "dont" if polarity == "dont" else "do"
-        rule = (preference_rule or "").strip()
-        if not rule:
-            return "", False
-        sig = cls._norm_rule(rule)
-        result = await session.execute(
-            select(cls).where(
-                cls.scope_key == scope_key,
-                cls.target_context == target_context,
-                col(cls.is_active).is_(True),
-            )
-        )
-        existing = list(result.scalars().all())
-        for row in existing:
-            if row.polarity == polarity and cls._norm_rule(row.preference_rule) == sig:
-                row.mention_count += 1
-                row.updated_at = datetime.now(timezone.utc)
-                if is_correction:
-                    row.is_correction = True
-                session.add(row)
-                return row.id, False
-        for row in existing:
-            if row.polarity != polarity and cls._norm_rule(row.preference_rule) == sig:
-                row.is_active = False
-                row.updated_at = datetime.now(timezone.utc)
-                session.add(row)
-        new_id = str(uuid.uuid4())
-        session.add(
-            cls(
-                id=new_id,
-                scope_key=scope_key,
-                user_id=user_id,
-                target_context=target_context or "general",
-                preference_rule=rule,
-                polarity=polarity,
-                is_correction=is_correction,
-                source_episode_id=source_episode_id,
-            )
-        )
-        return new_id, True
-
-    @classmethod
-    @with_read_session
-    async def get_active(
-        cls,
-        session: AsyncSession,
-        scope_keys: list[str],
-        target_contexts: Optional[list[str]] = None,
-        limit: int = 12,
-    ) -> list["AIMemPreference"]:
-        if not scope_keys:
-            return []
-        stmt = select(cls).where(col(cls.scope_key).in_(scope_keys), col(cls.is_active).is_(True))
-        if target_contexts:
-            stmt = stmt.where(col(cls.target_context).in_(target_contexts))
-        stmt = stmt.order_by(
-            desc(col(cls.is_correction)),
-            desc(col(cls.mention_count)),
-            desc(col(cls.updated_at)),
-        ).limit(limit)
-        return list((await session.execute(stmt)).scalars().all())
-
-    @classmethod
-    async def touch_applied(cls, pref_ids: list[str]) -> None:
-        if not pref_ids:
-            return
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        await under_db_write(lambda: cls._touch_applied_db(pref_ids))
-
-    @classmethod
-    @with_session
-    async def _touch_applied_db(cls, session: AsyncSession, pref_ids: list[str]) -> None:
-        await session.execute(
-            update(cls).where(col(cls.id).in_(pref_ids)).values(last_applied_at=datetime.now(timezone.utc))
-        )
-
-    @classmethod
-    @with_read_session
-    async def count_active(cls, session: AsyncSession, scope_keys: Optional[list[str]] = None) -> int:
-        stmt = select(func.count()).select_from(cls).where(col(cls.is_active).is_(True))
-        if scope_keys:
-            stmt = stmt.where(col(cls.scope_key).in_(scope_keys))
-        return (await session.execute(stmt)).scalar() or 0
-
-    @classmethod
-    @with_session
-    async def delete_by_scope_keys(cls, session: AsyncSession, scope_keys: list[str]) -> int:
-        if not scope_keys:
-            return 0
-        from sqlalchemy import delete as _delete
-
-        result = await session.execute(_delete(cls).where(col(cls.scope_key).in_(scope_keys)))
-        return result.rowcount if isinstance(result, CursorResult) else 0
-
-    @classmethod
-    async def cleanup_polluted_scopes_in_session(cls, session: AsyncSession) -> int:
-        """清理误写进 user_global 的助手自 ID 与群号偏好行（幂等）。"""
-        from sqlalchemy import or_ as _or, delete as _delete, inspect as _inspect
-
-        from gsuid_core.utils.database.models import CoreGroup
-
-        conn = await session.connection()
-        table_names = await conn.run_sync(lambda sync_conn: set(_inspect(sync_conn).get_table_names()))
-        if "aimempreference" not in table_names:
-            return 0
-        known_gids: set[str] = set()
-        if "coregroup" in table_names:
-            cg_rows = await session.execute(select(CoreGroup.group_id).distinct())
-            for row in cg_rows.fetchall():
-                gid = str(row[0] or "").strip()
-                if gid and gid != "1":
-                    known_gids.add(gid)
-        for table_name, model in (
-            ("aimemepisode", AIMemEpisode),
-            ("aimementity", AIMemEntity),
-            ("aimemedge", AIMemEdge),
-            ("aimemthread", AIMemThread),
-        ):
-            if table_name not in table_names:
-                continue
-            sk_rows = await session.execute(
-                select(model.scope_key).where(col(model.scope_key).startswith("group:")).distinct()
-            )
-            for row in sk_rows.fetchall():
-                sk = str(row[0] or "").strip()
-                if sk.startswith("group:"):
-                    gid = sk[len("group:") :].strip()
-                    if gid:
-                        known_gids.add(gid)
-
-        conds = [
-            col(cls.user_id).startswith("__assistant_"),
-            col(cls.scope_key).startswith("user_global:__assistant_"),
-            col(cls.scope_key).startswith("user_global:group:"),
-            col(cls.scope_key).startswith("user_global:self:"),
-        ]
-        if known_gids:
-            bogus_scopes = [f"user_global:{gid}" for gid in known_gids]
-            conds.append(col(cls.scope_key).in_(bogus_scopes))
-
-        result = await session.execute(_delete(cls).where(_or(*conds)))
-        return result.rowcount if isinstance(result, CursorResult) else 0
-
-    @classmethod
-    async def prune_per_context(cls, max_per_context: int) -> int:
-        if max_per_context <= 0:
-            return 0
-        from gsuid_core.ai_core.memory.ingestion.eval_write_lock import under_db_write
-
-        return await under_db_write(lambda: cls._prune_per_context_db(max_per_context))
-
-    @classmethod
-    @with_session
-    async def _prune_per_context_db(cls, session: AsyncSession, max_per_context: int) -> int:
-        result = await session.execute(
-            select(cls)
-            .where(col(cls.is_active).is_(True))
-            .order_by(
-                col(cls.scope_key),
-                col(cls.target_context),
-                desc(col(cls.is_correction)),
-                desc(col(cls.mention_count)),
-                desc(col(cls.updated_at)),
-            )
-        )
-        rows = list(result.scalars().all())
-        seen: dict[tuple[str, Optional[str], str], int] = {}
-        deactivated = 0
-        for row in rows:
-            key = (row.scope_key, row.user_id, row.target_context)
-            rank = seen[key] if key in seen else 0
-            seen[key] = rank + 1
-            if rank >= max_per_context and not row.is_correction:
-                row.is_active = False
-                row.updated_at = datetime.now(timezone.utc)
-                session.add(row)
-                deactivated += 1
-        return deactivated
-
-
 __all__ = [
     "AIMemEpisode",
     "AIMemEntity",
     "AIMemEdge",
     "AIMemThread",
-    "AIMemPreference",
+    "PendingAliasEntry",
+    "are_entity_kinds_compatible",
     "mem_episode_entity_mentions",
 ]

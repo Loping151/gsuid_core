@@ -23,23 +23,79 @@ Kanban 子任务转译 / Kanban 失败播报 / 工具主动发送等）。它在
 
 from __future__ import annotations
 
+import re
 import time
-from typing import Any, Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 from pathlib import Path
 
 from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
-from gsuid_core.ai_core.utils import send_chat_result
+from gsuid_core.ai_core.delivery import send_chat_result
+from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.session_logger import ProactiveSource
+from gsuid_core.ai_core.proactive.policy import (
+    ProactiveChannel,
+    ProactiveGateInput,
+    evaluate_proactive_gate,
+    is_session_scope_banned,
+)
 
-# 旧路径仍保留（heartbeat/dispatcher.py），本模块直接复用其单例，
+# 主动消息统一网关（proactive/dispatcher.py），本模块直接复用其单例，
 # 不重复实现"防撞车 + 合并语境"语义。
-from gsuid_core.ai_core.heartbeat.dispatcher import get_dispatcher, make_target_key
+from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher, make_target_key
+from gsuid_core.ai_core.agent_run.speech_policy import SpeechContext
 
 # 旧 dispatcher.register_send 兼容字面量集合。
 LegacyDispatcherSource = Literal["heartbeat", "task", "autonomy"]
+
+_ANGLE_AT_UID_RE = re.compile(r"<@([^<>\s]+)>")
+
+
+def build_proactive_speech_context(
+    event: Event,
+    message: str,
+    *,
+    source: str,
+    persona_name: str | None,
+    at_user_id: str | None = None,
+) -> SpeechContext:
+    """为主动/定时播报构造 SpeechContext：目标含非主人或公开群发时禁称主人称呼。"""
+    from gsuid_core.ai_core.utils import _is_master_user
+    from gsuid_core.ai_core.persona.settings import get_master_title
+
+    title = get_master_title(persona_name).strip()
+    if not title:
+        return SpeechContext(policy="free", forbid_title="")
+
+    mentioned: list[str] = [m.group(1).strip() for m in _ANGLE_AT_UID_RE.finditer(message or "") if m.group(1).strip()]
+    if at_user_id and at_user_id.strip():
+        mentioned.append(at_user_id.strip())
+    if mentioned:
+        if any(not _is_master_user(uid) for uid in mentioned):
+            return SpeechContext(policy="free", forbid_title=title)
+        return SpeechContext(policy="free", forbid_title="")
+
+    if not event.group_id:
+        uid = str(event.user_id or "").strip()
+        if not uid or not _is_master_user(uid):
+            return SpeechContext(policy="free", forbid_title=title)
+        return SpeechContext(policy="free", forbid_title="")
+
+    return SpeechContext(policy="free", forbid_title=title)
+
+
+def _channel_of_source(source: ProactiveSource) -> ProactiveChannel:
+    if source == "heartbeat":
+        return "heartbeat"
+    if source == "autonomy":
+        return "autonomy_send"
+    if source == "scheduled_task":
+        return "scheduled_task"
+    if source == "kanban":
+        return "kanban"
+    return "tool"
 
 
 def _resolve_active_bot(event: Event) -> Optional["_Bot"]:
@@ -49,6 +105,10 @@ def _resolve_active_bot(event: Event) -> Optional["_Bot"]:
     if event.WS_BOT_ID and event.WS_BOT_ID in gss.active_bot:
         return gss.active_bot[event.WS_BOT_ID]
     return None
+
+
+def _task_id_from_reason(trigger_reason: str) -> str:
+    return trigger_reason.removeprefix("task_id=").strip() if trigger_reason.startswith("task_id=") else ""
 
 
 def _target_key(event: Event) -> str:
@@ -115,14 +175,40 @@ async def _sync_to_main_session(
             log_file=log_file,
         )
     # 追加 assistant-only turn + 写 proactive_emission entry
+    tid = _task_id_from_reason(trigger_reason)
+    sync_content = (
+        f"[定时任务 {tid} · 由@{event.user_id}创建]\n{message}"
+        if source == "scheduled_task" and event.user_id and tid
+        else message
+    )
     session.append_proactive_assistant_turn(
-        content=message,
+        content=sync_content,
         source=source,
         trigger_reason=trigger_reason,
         generator_log_files=generator_log_files,
     )
     # 主动消息写入后立即落盘，避免会话被空闲清理时丢失。
     session._session_logger._persist_sync()
+
+
+def resolve_event_session_identity(event: Event) -> None:
+    """补齐事件缺失或为 ``0`` 的 ``bot_self_id`` 与 ``bot_id``，避免会话查找落空。"""
+    if event.bot_self_id and event.bot_self_id != "0":
+        return
+    from gsuid_core.message_history import get_history_manager
+
+    res_bid, res_self = get_history_manager().resolve_session_identity(
+        ws_bot_id=event.WS_BOT_ID,
+        bot_id=event.bot_id,
+        target_type=event.user_type,
+        target_id=event.group_id if event.user_type != "direct" else event.user_id,
+    )
+    if res_self:
+        event.bot_self_id = res_self
+        if not event.bot_id or event.bot_id == "Bot" or event.bot_id == event.WS_BOT_ID:
+            event.bot_id = res_bid
+        if not event.real_bot_id or event.real_bot_id == "Bot" or event.real_bot_id == event.WS_BOT_ID:
+            event.real_bot_id = event.bot_id
 
 
 async def emit_proactive_message(
@@ -137,41 +223,42 @@ async def emit_proactive_message(
     at_user_id: Optional[str] = None,
     persona_name: Optional[str] = None,
     source_group_id: str = "",
+    user_text: str = "",
 ) -> bool:
-    """统一主动消息出口。
-
-    Args:
-        event: 目标会话（已含 user/group 信息）。
-        message: 要发送的文本内容。
-        source: 主动消息来源，决定 metadata 分类与是否走 C8 网关防撞车。
-        trigger_reason: 触发原因（mood / task_id / subtask display_name 等）。
-        generator_log_files: 决策 / 转译子 agent 的 session 日志文件路径列表，
-            会作为 ``linked_agents`` 写入用户主 session 的 logger，
-            前端可点击跳转。
-        bot: 可选；调用方已有 ``Bot`` 实例时直接复用，避免重新构造。
-        suppress_when_heartbeat_recent: 仅 Heartbeat 来源需要 ``True``；
-            其它来源（task / kanban / tool）默认 ``False``，确保关键播报
-            不被刚发完的 Heartbeat 抑制。
-
-    Returns:
-        是否真的发送成功。被 C8 抑制 / bot 解析失败时返回 ``False``。
-    """
+    """统一主动消息出口（经过主动策略门与防撞车检查；沉默信号或无连接返回 False）。"""
+    if not message or not message.strip() or is_silence_marker(message.strip()):
+        return False
     files: List[str] = list(generator_log_files or [])
+    resolve_event_session_identity(event)
     target_key: str = _target_key(event)
     dispatcher = get_dispatcher()
 
-    # 1) C8 防撞车——仅 Heartbeat 自己受抑制；task / kanban / tool 不在乎上次刚发过什么。
-    if suppress_when_heartbeat_recent and dispatcher.should_suppress_heartbeat(target_key):
-        logger.debug(
-            t(
-                "log.ai.proactiveemitter_c8_suppressed_source",
-                source=source,
-                target_key=target_key,
-            )
+    # 1) 统一主动策略门：禁言拦截（heartbeat/autonomy；放行 scheduled_task/kanban）与 C8 防撞车。
+    gate = evaluate_proactive_gate(
+        ProactiveGateInput(
+            channel=_channel_of_source(source),
+            persona_name=persona_name or "",
+            target_key=target_key,
+            is_direct=not event.group_id,
+            scope_banned=is_session_scope_banned(event.session_id),
+            check_c8_gap=suppress_when_heartbeat_recent,
+            c8_gap_blocked=suppress_when_heartbeat_recent and dispatcher.should_suppress_heartbeat(target_key),
         )
+    )
+    if not gate.allowed:
+        if gate.code == "scope_banned":
+            logger.debug(t("log.ai.heartbeat_session_muted_skipping", p0=event.session_id))
+        else:
+            logger.debug(
+                t(
+                    "log.ai.proactiveemitter_c8_suppressed_source",
+                    source=source,
+                    target_key=target_key,
+                )
+            )
         return False
 
-    # 2) 解析 Bot 实例
+    # 2) 解析 Bot 实例；若调用方提前构造了缺身份的 Bot，同步补齐后的身份字段。
     if bot is None:
         _bot = _resolve_active_bot(event)
         if _bot is None:
@@ -184,40 +271,62 @@ async def emit_proactive_message(
             )
             return False
         bot = Bot(_bot, event)
+    else:
+        if event.bot_self_id and (not bot.bot_self_id or bot.bot_self_id == "0"):
+            bot.bot_self_id = event.bot_self_id
+        if event.bot_id and (not bot.bot_id or bot.bot_id == "Bot" or bot.bot_id == event.WS_BOT_ID):
+            bot.bot_id = event.bot_id
 
     # 3) 实际发送；外层调用入口已处理异常上下文，此层依 §1.1 不做额外兜底。
-    extra_metadata: Dict[str, Any] = {
+    extra_metadata: dict[str, object] = {
         "proactive": True,
         "proactive_source": source,
         "trigger_reason": trigger_reason,
     }
+    if source == "scheduled_task":
+        extra_metadata["speech_channel"] = "scheduled_task"
+        if event.user_id:
+            extra_metadata["task_creator_id"] = str(event.user_id)
+        if tid := _task_id_from_reason(trigger_reason):
+            extra_metadata["source_label"] = tid
     from gsuid_core.ai_core.outbound import rewrite_cq_at, record_outbound, proactive_directed_target
-    from gsuid_core.ai_core.output_gate import GateDecision, pre_send_gate
+    from gsuid_core.ai_core.output_gate import pre_send_gate
     from gsuid_core.ai_core.persona.settings import persona_name_from_event
+    from gsuid_core.ai_core.control.directive import GateDecision
 
     pname = persona_name or persona_name_from_event(event)
     out_msg = rewrite_cq_at(message)
+    if not out_msg or not out_msg.strip() or is_silence_marker(out_msg.strip()):
+        return False
     if out_msg:
         _bag: Dict[str, object] = {}
         if pname:
             _bag["persona_name"] = pname
+        _speech_ctx = build_proactive_speech_context(
+            event,
+            out_msg,
+            source=source,
+            persona_name=pname,
+            at_user_id=at_user_id,
+        )
         _gr = pre_send_gate(
             out_msg,
             _bag,
-            user_text="",
+            user_text=user_text,
             channel="main",
             is_group=bool(event.group_id),
+            speech_ctx=_speech_ctx,
         )
         if _gr.decision is GateDecision.FUSE:
             logger.warning(t("log.ai.firewall_result_hit_ooc_red", p0="fuse", p1="proactive"))
             return False
-        if _gr.decision is GateDecision.REWRITE:
+        if _gr.decision is GateDecision.REWRITE or (_gr.defer_ooc and _gr.ooc_hit is not None):
             # 主动播报没有 run 可让人格重说，也不发罐头：不播报（§1.9）
             logger.warning(
                 t(
                     "log.ai.firewall_result_hit_ooc_red",
-                    p0=_gr.policy,
-                    p1=(_gr.ooc_hit.matched if _gr.ooc_hit is not None else ""),
+                    p0=(_gr.ooc_hit.category if _gr.ooc_hit is not None else _gr.policy),
+                    p1=(_gr.ooc_hit.matched if _gr.ooc_hit is not None else _gr.detail),
                 )
             )
             return False
@@ -227,19 +336,25 @@ async def emit_proactive_message(
                 return False
         elif _gr.send_text:
             out_msg = _gr.send_text
+    from gsuid_core.ai_core.inbox.turn import detached_turn_scope
     from gsuid_core.ai_core.persona.speaking_ctx import set_speaking_persona, reset_speaking_persona
 
     _speaking_token = set_speaking_persona(pname or "")
     try:
-        await send_chat_result(
-            bot,
-            out_msg,
-            ev=event,
-            extra_metadata=extra_metadata,
-            at_user_id=at_user_id,
-        )
+        with detached_turn_scope():
+            delivered = await send_chat_result(
+                bot,
+                out_msg,
+                ev=event,
+                extra_metadata=extra_metadata,
+                ooc_check=False,
+                at_user_id=at_user_id,
+            )
     finally:
         reset_speaking_persona(_speaking_token)
+
+    if delivered is False:
+        return False
 
     await record_outbound(
         ev=event,
@@ -287,9 +402,10 @@ async def emit_proactive_message(
     # echo 只记 heartbeat/autonomy——定时任务与 Kanban 播报是通知而非搭话，
     # 没人回复不该喂冷肩冲击。
     if pname:
-        from gsuid_core.ai_core.persona.config import read_drive_traits, persona_config_manager as _pcm
+        from gsuid_core.ai_core.persona.config import persona_config_manager as _pcm
         from gsuid_core.ai_core.persona.presence import record_echo
         from gsuid_core.ai_core.persona.homeostasis import apply_turn_shock, load_homeostasis, save_homeostasis
+        from gsuid_core.ai_core.persona.config_rules import read_drive_traits
 
         if source in ("heartbeat", "autonomy"):
             _is_priv = event.user_type == "direct"
@@ -299,6 +415,40 @@ async def emit_proactive_message(
         _hs = await load_homeostasis(pname)
         apply_turn_shock(_hs, _traits, time.time())
         await save_homeostasis(pname, _hs)
+
+        _proactive_journal_tags: Dict[str, str] = {
+            "heartbeat": "主动搭话",
+            "scheduled_task": "定时提醒",
+            "tool": "行动播报",
+        }
+        if source in _proactive_journal_tags:
+            _is_priv_j = event.user_type == "direct" or not event.group_id
+            _j_gid = "" if _is_priv_j else str(event.group_id).strip()
+            _j_uid = str(event.user_id or "").strip() if _is_priv_j else ""
+            if _j_gid or _j_uid:
+                import asyncio as _asyncio
+                from datetime import datetime as _dt
+
+                from gsuid_core.ai_core.control.lines import SCHEDULED_TASK_FOOTER_PREFIX
+                from gsuid_core.ai_core.journal.manager import record_journal_entry
+                from gsuid_core.ai_core.journal.storage import JournalEntry
+                from gsuid_core.ai_core.journal.sanitizer import is_rejected_journal_body, sanitize_journal_summary
+
+                _body_no_foot = out_msg.split(SCHEDULED_TASK_FOOTER_PREFIX, 1)[0].strip()
+                if _body_no_foot and not is_rejected_journal_body(_body_no_foot):
+                    _j_summary = sanitize_journal_summary(_body_no_foot, max_chars=110)
+                    if _j_summary:
+                        _now_dt = _dt.now()
+                        _p_entry = JournalEntry(
+                            timestamp=_now_dt.timestamp(),
+                            date_str=_now_dt.strftime("%Y-%m-%d"),
+                            time_str=_now_dt.strftime("%H:%M"),
+                            tag=_proactive_journal_tags[source],
+                            summary=_j_summary,
+                            group_id=_j_gid,
+                            requested_by=_j_uid,
+                        )
+                        _asyncio.create_task(record_journal_entry(_p_entry, target_personas=[pname]))
 
     logger.info(
         t(

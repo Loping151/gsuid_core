@@ -17,11 +17,13 @@ class CogKind(str, Enum):
     EPISODE = "episode"
     ENTITY = "entity"
     FACT = "fact"
+    THREAD = "thread"
     PREFERENCE = "preference"
     KNOWLEDGE = "knowledge"
     TOOL_OUTPUT = "tool_output"
     ARTIFACT = "artifact"
     SELF_NOTE = "self_note"
+    JOURNAL = "journal"
     RECORD = "record"
     IMAGE = "image"
     MEME = "meme"
@@ -29,19 +31,21 @@ class CogKind(str, Enum):
     OUTBOUND = "outbound"
 
 
-# 工具回执里单条片段正文上限。专名和句末补充常在第 300+ 字符，不能按 240 截断。
-EPISODE_BODY_BUDGET = 1200
+# 工具回执里单条非文档片段正文上限（入库文档摘录仍保留 3200）。
+EPISODE_BODY_BUDGET = 360
 
 # 面向模型的中文标签（进 prompt 的那一份）
 KIND_LABEL: Dict[CogKind, str] = {
     CogKind.EPISODE: "片段",
     CogKind.ENTITY: "实体",
     CogKind.FACT: "事实",
+    CogKind.THREAD: "故事线",
     CogKind.PREFERENCE: "偏好·须遵守",
     CogKind.KNOWLEDGE: "知识",
     CogKind.TOOL_OUTPUT: "落盘·可能过时",
     CogKind.ARTIFACT: "任务产物",
     CogKind.SELF_NOTE: "自我笔记",
+    CogKind.JOURNAL: "手账",
     CogKind.RECORD: "业务记录",
     CogKind.IMAGE: "图片",
     CogKind.MEME: "表情",
@@ -51,17 +55,21 @@ KIND_LABEL: Dict[CogKind, str] = {
 
 # ⑧ 每轮自动注入的默认切片：与改造前一致（记忆 + 偏好），延迟不回退。
 # 全联邦只在工具调用或问答/回指预取时跑。
-MEMORY_KINDS: FrozenSet[CogKind] = frozenset({CogKind.EPISODE, CogKind.ENTITY, CogKind.FACT, CogKind.PREFERENCE})
+MEMORY_KINDS: FrozenSet[CogKind] = frozenset(
+    {CogKind.EPISODE, CogKind.ENTITY, CogKind.FACT, CogKind.THREAD, CogKind.PREFERENCE}
+)
 KNOWLEDGE_KINDS: FrozenSet[CogKind] = frozenset({CogKind.KNOWLEDGE})
 WORK_KINDS: FrozenSet[CogKind] = frozenset({CogKind.TOOL_OUTPUT, CogKind.ARTIFACT})
 MEDIA_KINDS: FrozenSet[CogKind] = frozenset({CogKind.IMAGE, CogKind.MEME})
 ALL_KINDS: FrozenSet[CogKind] = frozenset(CogKind)
-# 工具未声明 kinds 时的默认面：记忆+知识+落盘。图片/表情/出站/业务记录须显式打开。
-DEFAULT_RECALL_KINDS: FrozenSet[CogKind] = MEMORY_KINDS | KNOWLEDGE_KINDS | WORK_KINDS | frozenset({CogKind.SELF_NOTE})
-# query 点名当前说话人 ID：只查身上的记忆（片段+实体+事实+偏好）。
+# 工具未声明 kinds 时的默认面：记忆+知识+落盘+手账+出站。图片/表情/业务记录须显式打开。
+DEFAULT_RECALL_KINDS: FrozenSet[CogKind] = (
+    MEMORY_KINDS | KNOWLEDGE_KINDS | WORK_KINDS | frozenset({CogKind.SELF_NOTE, CogKind.JOURNAL, CogKind.OUTBOUND})
+)
+# query 点名当前说话人 ID：只查身上的记忆（片段+实体+事实+故事线+偏好）。
 # 不开放知识库/落盘/近窗。近窗只在 DEFAULT_RECALL_KINDS ⊆ kinds 时开，加 EPISODE 不会误开。
 SPEAKER_RECALL_KINDS: FrozenSet[CogKind] = frozenset(
-    {CogKind.EPISODE, CogKind.ENTITY, CogKind.FACT, CogKind.PREFERENCE}
+    {CogKind.EPISODE, CogKind.ENTITY, CogKind.FACT, CogKind.THREAD, CogKind.PREFERENCE}
 )
 
 
@@ -75,13 +83,9 @@ class CogScope:
     bot_self_id: str = ""
     # 私聊必须是 None。回退成 user_id 只会去查一个空的幻影 group:{user_id}。
     group_id: Optional[str] = None
-    # 开发文档库（source=skill_doc）不对普通用户暴露
-    include_skill_doc: bool = False
     # 语义性开关，由调用方从配置显式表态（不在这里给默认真值）
     enable_system2: bool = False
     enable_user_global: bool = True
-    # LongMem 证据转储（format_eval_memory）。默认关，生产/Agent 评测不得打开。
-    memory_eval: bool = False
     # 评测 HTTP clock_at。None=检索用墙上时钟；禁止从用户原文解析。
     clock_at: Optional[datetime] = None
     # 当前说话的人格。空字符串表示这次检索不按包过滤出图（调用方应传空序列，而不是 None）。
@@ -121,7 +125,14 @@ class CognitiveHit:
         # 片段无 title：40 字会切掉专名，800 字会把邻条闲聊整段摊开。
         # 入库文档摘录要留表格换行，240 字从开头切会把问到的行切掉。
         ingested = self.kind is CogKind.EPISODE and "【文档" in f"{self.title}{self.summary}"
-        body_budget = 3200 if ingested else (EPISODE_BODY_BUDGET if self.kind is CogKind.EPISODE else 160)
+        if ingested:
+            body_budget = 3200
+        elif self.kind is CogKind.EPISODE:
+            body_budget = EPISODE_BODY_BUDGET
+        elif self.kind is CogKind.THREAD:
+            body_budget = 220
+        else:
+            body_budget = 160
         raw_head = self.summary if ingested and self.summary else (self.title or self.summary)
         head_src = raw_head.strip() if ingested else raw_head.replace("\n", " ").strip()
         parts = [f"{index}. [{self.label}] {head_src[:body_budget]}"]

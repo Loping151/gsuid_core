@@ -32,11 +32,12 @@ GET /api/plugin-store/list
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| tab | string | 否 | 页签筛选：`all` / `installed` / `updates` / `fun` / `tool` |
+| tab | string | 否 | 页签筛选：`all` / `installed` / `updates` / `fun` / `tool` / `adapter` |
 | search | string | 否 | 按插件 ID / 描述 / 标签模糊匹配 |
 | limit | integer | 否 | 单页条数（1–200）；**不传则返回全量** |
 | offset | integer | 否 | 偏移量，默认 0 |
 | order_seed | string | 否 | 随机排序种子，长度 1–128；同一种子保持跨页顺序稳定 |
+| sort | string | 否 | 排序方式：`default`（默认，复用 order_seed）/ `stars_desc`（Star 从高到低）/ `stars_asc`（Star 从低到高） |
 
 **响应**（成功）：
 ```json
@@ -75,7 +76,8 @@ GET /api/plugin-store/list
         "limit": 32,
         "offset": 0,
         "has_more": true,
-        "order_seed": "4a875b45d09043afab5442b4bdea85d8"
+        "order_seed": "4a875b45d09043afab5442b4bdea85d8",
+        "sort": "default"
     }
 }
 ```
@@ -99,9 +101,14 @@ GET /api/plugin-store/list
 | `data.limit` / `data.offset` | `integer` / `null` | 本次请求的分页参数；`limit` 为 null 表示未分页 |
 | `data.has_more` | `boolean` | 是否还有下一页 |
 | `data.order_seed` | `string` / `null` | 后端采用的随机排序种子；未传时为 null |
+| `data.sort` | `string` | 实际生效的排序方式：`default` / `stars_desc` / `stars_asc`（非法值自动回退为 `default`） |
+| `data.store_offline` | `boolean` | 远程商店不可达且在 `tab="installed"` 降级仅返回本地已安装插件时为 `true` |
+
+> `tab="installed"` 会由后端统一合并非商店本地插件、单下划线禁用插件与加载失败插件（`in_store: false`，附带 `is_git` / `local_source_kind` / `local_upstream_url` / `local_upstream_host` / `load_status` / `last_error`），并计入 `counts.installed`。活跃本地插件同时按 `store_plugin_id` 与 `-dev` 基名对齐商店条目（附带 `local_plugin_name`），商店同名条目在本地为 Fork 时附带 `local_source_kind: "fork"` 与本地真实上游地址。
 
 > 前端应在进入页面时生成一个 `order_seed`，并在翻页期间复用该值。后端先筛选完整列表，
-> 再按种子排序，最后分页。停止维护的插件仍排在最后。
+> 再全局排序，最后分页。停止维护的插件始终排在最后；`sort` 为 `stars_desc` / `stars_asc`
+> 时按仓库 star 数排序（已知 star 数排在无数据之前，同 star 数按 `order_seed` 稳定排序）。
 
 **错误响应**：
 ```json
@@ -277,6 +284,63 @@ POST /api/plugin-store/install-url
 1. **如果用户在「Git 镜像源管理」中配置了镜像**（详见 [25. Git 镜像源管理 API](./25-git-mirror.md)），后端会先尝试从镜像克隆；
 2. **如果镜像未同步该仓库**（典型 401 / 403 / 404），会自动回退到原始 GitHub 源；
 3. **如果用户未配置镜像**，直接使用用户提供的 URL 克隆。
+
+---
+
+## 43.3.3 通过 ZIP 压缩包上传安装（离线 / 本地插件）
+
+管理员可直接上传本地 `.zip` 插件包，流式落盘并校验后安装到 `plugins/` 目录，随后自动刷新 `plugin_registry` 快照并热加载。
+
+```
+POST /api/plugin-store/install-upload
+Content-Type: multipart/form-data
+```
+
+**表单字段**：
+
+| 字段 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `file` | file | ✅ | 插件 `.zip` 包（流式接收，上限 1.5GB） |
+
+**校验与安全约束**：
+- 插件入口 `__init__.py` 必须通过 `Plugins(name="...")` 声明唯一的插件注册名，且目录布局与 `GsServer.load_plugin` 兼容（支持单顶层目录、GitHub Download ZIP 与扁平包）；
+- 自动跳过 `__MACOSX/`、`.DS_Store`、`.git/`、`__pycache__/`；拒绝路径穿越、符号链接、加密包、损坏包及超限 Zip Bomb；
+- 拒绝以 `.` / `_` 开头或占用内置/核心保留名；已安装同名插件或内置插件不做覆盖。
+
+**响应**（成功）：
+```json
+{
+    "status": 0,
+    "msg": "ok",
+    "data": {
+        "plugin_name": "MyPlugin",
+        "msg": "✅ 插件MyPlugin安装并加载成功!",
+        "installed_on_disk": true
+    }
+}
+```
+
+**错误响应**（校验失败未落盘）：
+```json
+{
+    "status": 1,
+    "msg": "❌ 该插件已经安装过了!",
+    "data": null
+}
+```
+
+**错误响应**（已落盘但热加载失败）：
+```json
+{
+    "status": 1,
+    "msg": "❌ 插件MyPlugin已安装, 但加载失败, 可尝试[core重启]:\n❌ ...",
+    "data": {
+        "plugin_name": "MyPlugin",
+        "msg": "❌ 插件MyPlugin已安装, 但加载失败, 可尝试[core重启]:\n❌ ...",
+        "installed_on_disk": true
+    }
+}
+```
 
 ---
 

@@ -7,42 +7,44 @@ from __future__ import annotations
 
 import re
 import json
-from typing import Dict, List, Tuple, Union, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, List, Tuple, Union, Literal, Optional, Protocol, Sequence
+from collections.abc import Mapping, Awaitable
 
 from pydantic_ai.messages import (
+    ImageUrl,
     UserContent,
     ModelMessage,
     ModelRequest,
     ToolCallPart,
+    BinaryContent,
     ToolReturnPart,
     UserPromptPart,
 )
 
 from gsuid_core.models import Event
-from gsuid_core.ai_core.utils import _is_framework_prompt_content
 from gsuid_core.ai_core.rag.tools import NON_SEARCHABLE_TOOL_CATEGORIES
-from gsuid_core.ai_core.control.lines import THRASH_FUSE_NUDGE as _THRASH_FUSE_NUDGE  # noqa: F401
+from gsuid_core.ai_core.control.lines import (
+    THRASH_FUSE_NUDGE as _THRASH_FUSE_NUDGE,  # noqa: F401
+    STATUS_INQUIRY_HINT as _STATUS_INQUIRY_HINT,  # noqa: F401
+    SCHED_TASK_NOUN_BASE,
+    TOOLS_EXECUTION_GATED_DENY,
+)
 from gsuid_core.ai_core.session_logger import AISessionLogger
 from gsuid_core.ai_core.agent_run.state import RunOnceState
+from gsuid_core.ai_core.history_compact import _is_framework_prompt_content
 from gsuid_core.ai_core.control.directive import CONTROL_ENVELOPE_TAG
-
-# re-export：settle / prepare / gs_agent 与测试共用
-from gsuid_core.ai_core.agent_run.speech_policy import (  # noqa: F401
-    STATUS_INQUIRY_HINT as _STATUS_INQUIRY_HINT,
-    _REPORT_SPEECH_NUDGE,
-    _RENDER_DELEGATE_NUDGE,
-    _STATUS_ZERO_TOOL_NUDGE,
-    looks_like_report_speech as _looks_like_report_speech,
-)
 from gsuid_core.ai_core.capability_agents.delegation_contracts import (
     tool_call_targets_render_agent as _tool_call_targets_render_agent_core,
 )
 
+if TYPE_CHECKING:
+    from gsuid_core.bot import Bot
+    from gsuid_core.ai_core.meme.database_model import AiMemeRecord
+
 # 写入类日程/看板工具：PIN 拒绝或失败不算生效。list/evaluate 只读，不算。
 _EFFECTUAL_WRITE_TOOLS: frozenset[str] = frozenset(
     {
-        "add_once_task",
-        "add_interval_task",
+        "schedule_task",
         "modify_scheduled_task",
         "cancel_scheduled_task",
         "pause_scheduled_task",
@@ -61,25 +63,75 @@ def absorb_run_image_delivered(st: RunOnceState) -> None:
     """泄漏句柄补发不走 send_message_by_ai，这里并回本轮出图事实。"""
     from gsuid_core.ai_core.outbound import take_run_image_delivered
 
-    if not take_run_image_delivered():
-        return
-    st.image_sent_this_run = True
-    st.pending_async_delivery = False
-    if st.speech_policy == "silence_only":
-        st.speech_policy = "framework_deliver" if st.fw_msg else "free"
+    if take_run_image_delivered():
+        st.image_sent_this_run = True
+
+
+class _ChatSender(Protocol):
+    def __call__(
+        self,
+        bot: "Bot",
+        text: str,
+        *,
+        ev: Event | None = None,
+        extra_metadata: Mapping[str, object] | None = None,
+        ooc_check: bool = True,
+        at_user_id: str | None = None,
+        mention_names: dict[str, str] | None = None,
+        preselected_meme: "AiMemeRecord | None" = None,
+    ) -> Awaitable[object]: ...
+
+
+async def deliver_and_record_main_text(
+    bot: "Bot",
+    text: str,
+    *,
+    st: RunOnceState,
+    sent_texts: set[str],
+    sent_order: list[str] | None,
+    ev: Event | None = None,
+    ooc_check: bool = True,
+    at_user_id: str | None = None,
+    mention_names: dict[str, str] | None = None,
+    preselected_meme: "AiMemeRecord | None" = None,
+    count_send: bool = True,
+    sender: _ChatSender | None = None,
+) -> bool:
+    """下发主通道回复，送达后才记入已发集合与计数（返回 False 时跳过）。"""
+    from gsuid_core.ai_core.delivery import send_chat_result
+
+    target_ev = ev if ev is not None else st.ev
+    send_fn = sender if sender is not None else send_chat_result
+    delivered = await send_fn(
+        bot,
+        text,
+        ev=target_ev,
+        ooc_check=ooc_check,
+        at_user_id=at_user_id,
+        mention_names=mention_names,
+        extra_metadata=turn_reply_metadata(target_ev),
+        preselected_meme=preselected_meme,
+    )
+    absorb_run_image_delivered(st)
+    if delivered is False:
+        return False
+    sent_texts.add(text)
+    if sent_order is not None and text not in sent_order:
+        sent_order.append(text)
+    if count_send:
+        st.main_channel_sends += 1
+    return True
 
 
 def _tool_return_is_effectual_write(name: str, content: str, *, failed: bool) -> bool:
-    """日程写入是否真正改了世界。闸门拒绝文案不算。"""
-    if failed or name not in _EFFECTUAL_WRITE_TOOLS:
-        return False
-    from gsuid_core.ai_core.buildin_tools.visibility import tool_return_is_gate_reject
-
-    return not tool_return_is_gate_reject(content)
+    """日程写入是否真正改了世界。寻址门拒绝文案不算。"""
+    return not failed and name in _EFFECTUAL_WRITE_TOOLS and TOOLS_EXECUTION_GATED_DENY not in content
 
 
 # 须与 capability_agents.runner.CAPABILITY_AGENT_ERROR_PREFIX 同前缀，供看板认失败。
 _MAX_ITER_INTERNAL = "⚠️ 能力代理执行失败: 已达最大思考轮数，未能在限定步数内完成本任务。已收集的材料不够收成交付。"
+_WALL_CLOCK_INTERNAL = "⚠️ 能力代理执行失败: 已达最大执行时长，未能在限定时间内完成本任务。已收集的材料不够收成交付。"
+_TOKEN_BUDGET_INTERNAL = "⚠️ 能力代理执行失败: 已达累计 Token 预算上限，未能完成本任务。已收集的材料不够收成交付。"
 _MAX_ITER_VISIBLE = (
     "⚠️ 已达最大思考轮数，未能在限定步数内完成本任务。"
     "中间产物（如已写入的文件 / artifact）已留在工作区，未回传以避免刷屏。"
@@ -92,6 +144,8 @@ def usage_limit_return_payload(
     is_subagent: bool,
     delegated_render: bool,
     image_sent: bool,
+    wall_timed_out: bool = False,
+    token_budget_exceeded: bool = False,
 ) -> str:
     """return 模式超轮数回给调用方。评测静音；能力代理必须是可识别失败。"""
     if delegated_render and not image_sent:
@@ -99,6 +153,10 @@ def usage_limit_return_payload(
     if create_by in ("TEST", "EvalJudge"):
         return "<SILENCE>"
     if is_subagent or create_by in ("CapabilityAgent", "AutoPlanner"):
+        if wall_timed_out:
+            return _WALL_CLOCK_INTERNAL
+        if token_budget_exceeded:
+            return _TOKEN_BUDGET_INTERNAL
         return _MAX_ITER_INTERNAL
     return _MAX_ITER_VISIBLE
 
@@ -111,7 +169,7 @@ _FAKE_DONE_RE = re.compile(
     r"|^[^，。！？]{0,4}[，,]?\s*(改成|改到|改为|换成|定在)[^。！？]{0,16}(提醒|叫你|喊你|通知)"
 )
 # "搞定/弄好"是生活化动词（角色闲聊"我搞定了午饭"合法）——该支须同句出现可工具化名词才算
-_FAKE_DONE_TASK_NOUN_RE = re.compile(r"提醒|闹钟|任务|日程|定时|预约|待办|计划|通知|订阅")
+_FAKE_DONE_TASK_NOUN_RE = re.compile(rf"{SCHED_TASK_NOUN_BASE}|任务|预约|计划|通知")
 _FAKE_DONE_CASUAL_RE = re.compile(r"(我|已经?|帮你|给你)[^，。！？]{0,4}(搞定|办好|弄好|安排上)了")
 # 疑问/揣测句排除：向用户提问（"你安排好了吗"）或不确定表述不是完成声明
 _FAKE_DONE_QUESTION_RE = re.compile(
@@ -166,12 +224,6 @@ def _user_prompt_is_framework(content: UserPromptContent) -> bool:
     return bool(texts) and all(_is_framework_prompt_content(item) for item in texts)
 
 
-def _as_user_turn_text(content: UserPromptContent) -> UserTurnText:
-    if isinstance(content, str):
-        return content
-    return list(content)
-
-
 def _first_real_user_prompt_part(history: Sequence[ModelMessage]) -> Optional[UserPromptPart]:
     for msg in history:
         if not isinstance(msg, ModelRequest):
@@ -185,9 +237,6 @@ def _first_real_user_prompt_part(history: Sequence[ModelMessage]) -> Optional[Us
     return None
 
 
-_SESSION_ANCHOR_NEEDLE = "【生活手账】"
-
-
 def _ensure_session_anchor_on_first_user(
     history: Sequence[ModelMessage],
     current: UserTurnText,
@@ -195,65 +244,26 @@ def _ensure_session_anchor_on_first_user(
     *,
     persona_name: str = "",
     group_id: Optional[str] = None,
+    user_id: Optional[str] = None,
     marker: str = "",
     is_framework: bool = False,
+    force_reanchor: bool = False,
 ) -> Tuple[UserTurnText, UserTurnText, InnerOsInjectWhere, float]:
-    """会话首轮锚点（生活手账 + INNER_OS），只往当前 request 追加，持久后进入 history[0]。"""
-    if is_framework:
+    """会话首轮角色沉浸锚点（仅在 enable_deepseek_rp 时挂 INNER_OS_MARKER）；生活手账已迁入 system_prompt。"""
+    del persona_name, group_id, user_id
+    if is_framework or not marker:
         return current, lean, "skipped", 0.0
 
     first = _first_real_user_prompt_part(history)
-    if first is not None:
+    if first is not None and not force_reanchor:
         return current, lean, "already", 0.0
 
-    if _user_content_contains(current, _SESSION_ANCHOR_NEEDLE) or (
-        marker and _user_content_contains(current, _INNER_OS_NEEDLE)
-    ):
+    if _user_content_contains(current, _INNER_OS_NEEDLE):
         return current, lean, "already", 0.0
 
-    anchor_parts: List[str] = []
-    latest_ts = 0.0
-    if persona_name:
-        from gsuid_core.ai_core.journal.manager import read_journal_for_context
-
-        journal_text, latest_ts = read_journal_for_context(
-            persona_name,
-            current_group_id=group_id,
-            since_ts=0.0,
-        )
-        if journal_text:
-            anchor_parts.append(f"\n\n【生活手账】\n{journal_text}")
-
-    if marker:
-        anchor_parts.append(marker)
-
-    if not anchor_parts:
-        return current, lean, "skipped", 0.0
-
-    combined = "".join(anchor_parts)
-    new_current = _append_user_text(current, combined)
-    new_lean = _append_user_text(lean, combined) if lean else lean
-    return new_current, new_lean, "current", latest_ts
-
-
-def _ensure_inner_os_on_first_user(
-    history: Sequence[ModelMessage],
-    current: UserTurnText,
-    lean: UserTurnText,
-    marker: str,
-    *,
-    is_framework: bool,
-) -> Tuple[UserTurnText, UserTurnText, InnerOsInjectWhere]:
-    """向后兼容封装：旧版 INNER_OS 单独注入。"""
-    cur, ln, where, _ = _ensure_session_anchor_on_first_user(
-        history,
-        current,
-        lean,
-        persona_name="",
-        marker=marker,
-        is_framework=is_framework,
-    )
-    return cur, ln, where
+    new_current = _append_user_text(current, marker)
+    new_lean = _append_user_text(lean, marker) if lean else lean
+    return new_current, new_lean, "current", 0.0
 
 
 # 交互式主 Agent 的 create_by 集合（交互脚手架/墙钟软预算适用范围；TEST=本地评测端点）
@@ -266,44 +276,11 @@ _MAIN_PERSONA_CREATE_BY = frozenset({"Chat", "Agent", "Plan"})
 # on_trace 轨迹事件类型：模型推理段 / 工具调用（见 GsCoreAIAgent._emit_trace）
 TraceKind = Literal["thinking", "thinking_delta", "tool", "tool_result"]
 
-_FAKE_DONE_NUDGE = (
-    "（系统校验：你上一条回复声称已完成某个操作，但本轮没有任何工具调用记录，该声明是编造的。"
-    "现在立即调用对应工具真正执行（改/取消既有安排先用列表类工具定位目标）；若确实做不到，"
-    "就如实向用户说明「刚才说错了，还没有做」。绝不允许再输出不带工具调用支撑的完成话术。"
-    "本校验轮禁止抱怨式闲聊；做不到就角色短句或 <SILENCE>。）"
-)
-
-_SCHED_MUTATE_TOOLS: frozenset[str] = frozenset(
-    {
-        "list_scheduled_tasks",
-        "cancel_scheduled_task",
-        "modify_scheduled_task",
-        "pause_scheduled_task",
-        "resume_scheduled_task",
-    }
-)
-_MISSING_OFFERED_TOOL_RE = re.compile(r"没有.{0,16}工具")
-_DEFER_WORK_RE = re.compile(r"明天再|等我.{0,8}再(查|设|弄|翻)|等我.{0,16}(翻|查|搜)")
 _INFLIGHT_PROMISE_RE = re.compile(
-    r"(?:落好|搭好|挂好|建好|弄好|办好|做好|查好|画好|渲好|跑完|搭成|落成)之后.{0,10}(?:跟你说|叫你|喊你|唤你|告诉你|发你|给你)"
-    r"|搭成了.{0,8}先出.{0,6}给?你看"
-    r"|我还在(?:搭|挂|建|弄|配|改)[，,。；\s]"
-    r"|还在挂[，,。；\s]|挂在半路.{0,12}(?:盯到收口|接着)"
-    r"|我去把.{0,10}(?:重新系|接回去).{0,10}(?:一会儿|回头|稍后).{0,6}给?你"
-    r"|改完这一轮就停手.{0,10}下次再说"
+    r"(?:落好|搭好|挂好|建好|弄好|办好|做好|查好|画好|渲好|跑完|算完|写完)之后.{0,10}(?:跟你说|叫你|喊你|唤你|告诉你|发你|给你)"
+    r"|我还在(?:跑|查|搭|挂|算|画|弄|改).{0,12}(?:弄好|跑完|算完|画完|查完|好了|完了|完成)再(?:跟你说|告诉你|发你|给你)"
+    r"|(?:一会儿|回头|稍后|等下).{0,10}(?:弄好|跑完|做好|查完).{0,6}再?(?:发你|给你|告诉你|跟你说)"
 )
-
-
-def _claims_missing_offered_tool(text: str, offered: Sequence[str]) -> bool:
-    """声称没有工具，但本轮 schema 非空。"""
-    if not _MISSING_OFFERED_TOOL_RE.search(text or ""):
-        return False
-    return bool(offered)
-
-
-def _claims_deferred_work(text: str) -> bool:
-    """把该办的事推到明天或「等我…再动手」。"""
-    return bool(_DEFER_WORK_RE.search(text or ""))
 
 
 def _claims_inflight_without_backend(text: str) -> bool:
@@ -314,33 +291,9 @@ def _claims_inflight_without_backend(text: str) -> bool:
     return bool(_INFLIGHT_PROMISE_RE.search(body))
 
 
-# 结构假完成：被呼叫 + 池内有工具 + 零调用 + 非沉默/非极短寒暄（不解析用户话题词）
-_STRUCTURAL_ZERO_TOOL_NUDGE = (
-    "（系统校验：本轮你被直接呼叫（或同人省略续聊），且工具池非空，但你没有调用任何工具就结束了。"
-    "先判断你刚才的回答是否已经**完整**解决用户：若是纯概念/常识解释且你有把握、"
-    "或纯寒暄——只输出 <SILENCE>，不要重复或补充。"
-    "若用户在让你办事/查询/看图/出图/设安排而尚未办到——现在立即调对应工具；"
-    "缺具体参数时也先用上文实体或记忆/查询/搜索工具尝试一次，禁止只用澄清收束；"
-    "禁止假装已经查过或记过。）"
-)
-
-
 def _correction_nudge_markers() -> tuple[str, ...]:
-    """纠正指令在 history 里的识别锚点。
-
-    纠正轮结束后统一从持久 history 剥掉这些 user turn：它们是框架内部指令，
-    累积会污染上下文并破坏 provider 前缀缓存（方案四/五）。
-    现役纠正统一走 ``<control>`` 信封；其余常量保留仅为兼容尚未迁移的历史条目。
-    """
-
-    return (
-        f"<{CONTROL_ENVELOPE_TAG}",
-        _FAKE_DONE_NUDGE,
-        _STRUCTURAL_ZERO_TOOL_NUDGE,
-        _RENDER_DELEGATE_NUDGE,
-        _REPORT_SPEECH_NUDGE,
-        _STATUS_ZERO_TOOL_NUDGE,
-    )
+    """纠正指令在 history 里的识别锚点，持久落盘前剥除（防污染前缀缓存）。"""
+    return (f"<{CONTROL_ENVELOPE_TAG}",)
 
 
 _RENDER_TOOL_NAMES = frozenset({"render_html_to_image", "render_card", "render_markdown_to_image"})
@@ -391,7 +344,7 @@ _UNFINISHED_CAPABILITY_BANNER = "【未写成结论】执行体停在中途。�
 
 def result_silence_reason(text: str, *, existing: str, blocked: str) -> str | None:
     """空正文和沉默标签分开记。模型没打沉默标签时，不写成自己选择沉默。"""
-    from gsuid_core.ai_core.utils import is_silence_marker
+    from gsuid_core.ai_core.protocol_text import is_silence_marker
 
     body = text.strip()
     if is_silence_marker(body):
@@ -489,27 +442,24 @@ def _pool_overlaps_capability_agent(tool_names_in_pool: set[str]) -> str:
 
 
 def _capability_exclusive_tool_names() -> set[str]:
-    """能力代理**专属**工具名（不含主人格保底/日常基建）。
+    """能力代理**专属**工具名（不含主人格保底/日常基建与显式共享工具）。
 
-    主人格交互会话应剥离专业域工具，只留 create_subagent 委派入口——否则模型永远
-    走「直接调专业工具」捷径。共享集合 = task_basics + 保底分类(self/buildin/meta)
-    + 与主人格日常对话重叠的 common 基建（提醒管理/审批/表情等）——
-    能力代理可复用这些工具，但不得把它们从主人格池里「独占剥离」。
-    节点域下非 shared 工具全部 exclusive（含未写入 tool_names 的同域名）。
+    仅剥离节点显式声明的非共享 ``tool_names``，以及 ``tool_packs`` 中整族声明的域工具；
+    不再按单工具的 ``capability_domain`` 连坐封杀同域未列出的只读工具。
     """
     from gsuid_core.ai_core.register import (
-        find_tool_base,
         get_registered_tools,
         get_tools_by_capability_domain,
     )
     from gsuid_core.ai_core.agent_node import (
         DYNAMIC_PACK,
         TASK_BASICS_PACK,
+        INTERNAL_DATA_PACK,
         list_nodes,
         resolve_pack_tool_names,
     )
 
-    shared: set[str] = set(resolve_pack_tool_names([TASK_BASICS_PACK]))
+    shared: set[str] = set(resolve_pack_tool_names([TASK_BASICS_PACK, INTERNAL_DATA_PACK]))
     registered = get_registered_tools()
     # 保底分类永不独占剥离；common 只保留日常基建（有域白名单 / 无域=通用基建）
     for cat in ("self", "buildin", "meta"):
@@ -522,30 +472,19 @@ def _capability_exclusive_tool_names() -> set[str]:
             if not _dom or _dom in _daily_common_domains:
                 shared.add(_name)
 
+    skip_packs = frozenset({DYNAMIC_PACK, TASK_BASICS_PACK, INTERNAL_DATA_PACK})
     exclusive: set[str] = set()
     for node in list_nodes():
-        if node.source == "persona" or node.node_id == "capability_evaluator":
+        if node.source in ("persona", "mcp") or node.node_id == "capability_evaluator":
             continue
+        node_shared = shared | set(node.shared_tool_names)
         owned = set(resolve_pack_tool_names(node.tool_packs) + list(node.tool_names))
-        exclusive |= owned - shared
-        domains: set[str] = set()
+        exclusive |= owned - node_shared
         for pack in node.tool_packs:
-            if pack in (DYNAMIC_PACK, TASK_BASICS_PACK):
+            if pack in skip_packs or pack in _daily_common_domains:
                 continue
-            domain_tools = get_tools_by_capability_domain(pack)
-            if domain_tools:
-                domains.add(pack)
-        for name in owned:
-            tb = find_tool_base(name)
-            if tb is not None:
-                dom = tb.capability_domain
-                if dom:
-                    domains.add(dom)
-        for dom in domains:
-            if dom in _daily_common_domains:
-                continue
-            for tb in get_tools_by_capability_domain(dom):
-                if tb.name not in shared:
+            for tb in get_tools_by_capability_domain(pack):
+                if tb.name not in node_shared:
                     exclusive.add(tb.name)
     return exclusive
 
@@ -570,19 +509,28 @@ def _tool_call_targets_render_agent(part: ToolCallPart) -> bool:
     )
 
 
+def tool_output_is_error(content: object) -> bool:
+    """结构判据：识别全框架统一的 ❌ / ⚠️ 工具报错回执。不扫业务词。"""
+    if not isinstance(content, str):
+        return False
+    return content.lstrip().startswith(("❌", "⚠️"))
+
+
+def tool_return_is_hard_error(part: ToolReturnPart) -> bool:
+    """工具调用本身报错（非正常空数据集）：用于单轮连错熔断与子代理全败守卫。"""
+    return part.outcome != "success" or tool_output_is_error(part.content)
+
+
 def _tool_return_looks_failed(part: ToolReturnPart) -> bool:
-    """结构判据：outcome 非 success，或内容为空/空容器。不扫正文业务词。"""
-    if part.outcome != "success":
+    """结构判据：outcome 非 success、❌/⚠️ 报错前缀、或内容为空/空容器。不扫正文业务词。"""
+    if tool_return_is_hard_error(part):
         return True
     content = part.content
     if content is None:
         return True
     if isinstance(content, str):
         s = content.strip()
-        if not s:
-            return True
-        # 结构化空结果：list/dict/null 字面量（record_list 等常返回 "[]"）
-        if s in ("[]", "{}", "null", "None", "none"):
+        if not s or s in ("[]", "{}", "null", "None", "none"):
             return True
     if isinstance(content, (list, tuple, set, dict)) and len(content) == 0:
         return True
@@ -612,8 +560,8 @@ def turn_reply_metadata(ev: Optional[Event]) -> Dict[str, str]:
 
 
 #: 本轮工具回执正文的取材预算（超轮数兜底总结只拿得到这些 + 既有历史）
-RUN_TOOL_OUTPUT_BUDGET = 4000
-_RUN_TOOL_OUTPUT_ITEM_CAP = 1200
+RUN_TOOL_OUTPUT_BUDGET = 16_000
+_RUN_TOOL_OUTPUT_ITEM_CAP = 2_000
 #: 本轮 thinking 的取材预算。走这条路的按定义是最长那批 run（撞的是
 #: ``multi_agent_lenth`` 上限），裸拼会与完整 message_history 一起撑爆兜底 prompt。
 RUN_THINKING_BUDGET = 2000
@@ -625,6 +573,233 @@ def collect_run_thinking(segments: Sequence[str]) -> str:
     if len(body) <= RUN_THINKING_BUDGET:
         return body
     return "…[前略]" + body[-RUN_THINKING_BUDGET:]
+
+
+#: 墙钟软预算到期后留给模型收口的宽限上限（秒）与最多额外请求轮数。
+WALL_CLOCK_HARD_GRACE_SEC = 180.0
+WALL_CLOCK_POST_NUDGE_MAX_REQUESTS = 2
+#: 能力代理单次任务累计 Token 硬护栏（防高速推理绕过墙钟持续烧钱）。
+CAPABILITY_MAX_INPUT_TOKENS = 4_000_000
+CAPABILITY_MAX_OUTPUT_TOKENS = 200_000
+
+
+def request_limit_for(create_by: str, max_iterations: int | None = None) -> int:
+    """思考轮上限按 create_by 分档；传入正整数 max_iterations 时仅收紧上限（不放宽）。"""
+    from gsuid_core.ai_core.const import (
+        SHORT_RUN_CREATE_BY,
+        TASK_TURN_CREATE_BY,
+        SHORT_RUN_MAX_ITERATIONS,
+    )
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    if create_by in TASK_TURN_CREATE_BY:
+        base_limit: int = ai_config.get_config("task_max_iterations").data
+    elif create_by in SHORT_RUN_CREATE_BY:
+        base_limit = SHORT_RUN_MAX_ITERATIONS
+    else:
+        base_limit = ai_config.get_config("multi_agent_lenth").data
+    if max_iterations is not None and max_iterations > 0:
+        return min(base_limit, max_iterations)
+    return base_limit
+
+
+def wall_clock_budget_action(
+    *,
+    wall_clock_budget: float | None,
+    elapsed_sec: float,
+    requests_started: int,
+    nudge_request: int,
+    create_by: str = "",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+) -> Literal["ok", "nudge", "hard_stop", "token_nudge", "token_hard_stop"]:
+    """墙钟 / 能力代理累计 Token 门控：超阈先软收口，宽限用尽硬截断。
+
+    两套预算共用一个 ``nudge_request`` 宽限窗：任一先触发收口提示后不二次催促，
+    宽限耗尽时若墙钟已超时则按 ``hard_stop`` 归因。
+    """
+    wall_over = wall_clock_budget is not None and wall_clock_budget > 0 and elapsed_sec >= wall_clock_budget
+    token_over = create_by == "CapabilityAgent" and (
+        input_tokens >= CAPABILITY_MAX_INPUT_TOKENS or output_tokens >= CAPABILITY_MAX_OUTPUT_TOKENS
+    )
+    if not wall_over and not token_over:
+        return "ok"
+    if nudge_request <= 0:
+        return "nudge" if wall_over else "token_nudge"
+    if requests_started - nudge_request >= WALL_CLOCK_POST_NUDGE_MAX_REQUESTS or (
+        wall_over and wall_clock_budget is not None and elapsed_sec >= wall_clock_budget + WALL_CLOCK_HARD_GRACE_SEC
+    ):
+        return "hard_stop" if wall_over else "token_hard_stop"
+    return "ok"
+
+
+_STALE_TOOL_FOLD_MARK = "…[前轮长输出已折叠"
+_STALE_IMAGE_PRUNE_MARK = "[前轮图片已省略]"
+_STALE_CHAT_IMAGE_PRUNE_MARK = "[前轮图片已省略，如需复查请调 read_image]"
+
+
+def _is_inline_image_item(item: object) -> bool:
+    if isinstance(item, ImageUrl):
+        return True
+    return isinstance(item, BinaryContent) and str(item.media_type or "").startswith("image/")
+
+
+def _prune_inline_images_in_parts(
+    parts: Sequence[UserPromptPart],
+    *,
+    marker: str,
+) -> int:
+    pruned = 0
+    for part in parts:
+        if isinstance(part.content, str):
+            continue
+        if not any(_is_inline_image_item(item) for item in part.content):
+            continue
+        new_items: list[UserContent] = []
+        marked = False
+        for item in part.content:
+            if _is_inline_image_item(item):
+                if not marked:
+                    new_items.append(marker)
+                    marked = True
+                pruned += 1
+            else:
+                new_items.append(item)
+        part.content = new_items
+    return pruned
+
+
+def _split_history_turns(messages: Sequence[ModelMessage]) -> list[list[ModelMessage]]:
+    """按新用户轮次（不含 ToolReturnPart 的 ModelRequest）把历史切分为轮次列表。"""
+    turns: list[list[ModelMessage]] = []
+    for msg in messages:
+        starts_turn = isinstance(msg, ModelRequest) and not any(isinstance(p, ToolReturnPart) for p in msg.parts)
+        if starts_turn or not turns:
+            turns.append([msg])
+        else:
+            turns[-1].append(msg)
+    return turns
+
+
+def _is_framework_notice_turn(turn_msgs: Sequence[ModelMessage]) -> bool:
+    """后台任务完成等框架注入轮不计入人类追问轮次，避免提前剪掉用户刚发的图。"""
+    from gsuid_core.ai_core.control.lines import FRAMEWORK_NOTICE_PREFIX
+
+    if not turn_msgs or not isinstance(turn_msgs[0], ModelRequest):
+        return False
+    texts = [
+        p.content.strip()
+        for p in turn_msgs[0].parts
+        if isinstance(p, UserPromptPart) and isinstance(p.content, str) and p.content.strip()
+    ]
+    return bool(texts) and all(t.startswith(FRAMEWORK_NOTICE_PREFIX) for t in texts)
+
+
+def prune_stale_chat_images(
+    messages: Sequence[ModelMessage],
+    *,
+    keep_recent_turns: int = 1,
+    max_inline_images: int = 4,
+    immediate_prune_image_threshold: int = 4,
+) -> int:
+    """Chat 主会话视觉高水位剪枝（§1.7 显式豁免）：内联图超水位才成批剥离。
+
+    历史内联图总数未超 ``max_inline_images`` 时不改写任何历史消息，保全 KV 前缀缓存；
+    超水位（多图刷屏/多段动图）或单轮超 ``immediate_prune_image_threshold`` 时成批剥离旧轮。
+    """
+    turns = _split_history_turns(messages)
+    if not turns:
+        return 0
+    turn_imgs: list[tuple[int, list[UserPromptPart], int]] = []
+    total_images = 0
+    for idx, turn_msgs in enumerate(turns):
+        img_parts: list[UserPromptPart] = []
+        img_count = 0
+        for msg in turn_msgs:
+            if not isinstance(msg, ModelRequest):
+                continue
+            for part in msg.parts:
+                if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                    cnt = sum(1 for item in part.content if _is_inline_image_item(item))
+                    if cnt > 0:
+                        img_parts.append(part)
+                        img_count += cnt
+        if img_parts:
+            turn_imgs.append((idx, img_parts, img_count))
+            total_images += img_count
+    if total_images <= max(0, max_inline_images):
+        return 0
+    keep_n = max(0, keep_recent_turns)
+    human_idxs = [i for i, t in enumerate(turns) if not _is_framework_notice_turn(t)]
+    protected = set(human_idxs[-keep_n:]) if keep_n > 0 else set()
+    pruned = 0
+    for idx, img_parts, img_count in turn_imgs:
+        if idx not in protected or img_count > immediate_prune_image_threshold:
+            pruned += _prune_inline_images_in_parts(img_parts, marker=_STALE_CHAT_IMAGE_PRUNE_MARK)
+    return pruned
+
+
+def prune_stale_capability_images(
+    messages: Sequence[ModelMessage],
+    *,
+    max_groups: int = 3,
+    keep_first: int = 1,
+    keep_recent: int = 1,
+) -> int:
+    """能力代理视觉长跑护栏：历史内联图按注入分组超 ``max_groups`` 组时成批剪枝。"""
+    keep_first = max(0, keep_first)
+    keep_recent = max(0, keep_recent)
+    max_groups = max(keep_first + keep_recent, max_groups)
+    image_parts: list[UserPromptPart] = []
+    for msg in messages:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if isinstance(part, UserPromptPart) and not isinstance(part.content, str):
+                if any(_is_inline_image_item(item) for item in part.content):
+                    image_parts.append(part)
+    if len(image_parts) <= max_groups:
+        return 0
+    tail_parts = image_parts[-keep_recent:] if keep_recent > 0 else []
+    protected_ids = {id(p) for p in image_parts[:keep_first] + tail_parts}
+    victims = [p for p in image_parts if id(p) not in protected_ids]
+    return _prune_inline_images_in_parts(victims, marker=_STALE_IMAGE_PRUNE_MARK)
+
+
+def fold_stale_capability_tool_returns(
+    messages: Sequence[ModelMessage],
+    *,
+    keep_tail: int = 6,
+    trigger_chars: int = 160_000,
+    item_cap: int = 1200,
+) -> int:
+    """能力代理长跑的 §1.7 显式豁免：仅统计可折叠旧段，达高水位时成批折叠防雪球。
+
+    只计 ``messages[:-keep_tail]`` 中未折叠且超 ``item_cap`` 的 ``ToolReturnPart``；
+    ``keep_tail`` 不计入触发水位，折叠后可折叠总量为 0，避免每轮重建缓存。
+    """
+    if len(messages) <= keep_tail:
+        return 0
+    head = messages[:-keep_tail]
+    foldable_parts: list[ToolReturnPart] = []
+    foldable_total = 0
+    for msg in head:
+        if not isinstance(msg, ModelRequest):
+            continue
+        for part in msg.parts:
+            if type(part) is not ToolReturnPart or not isinstance(part.content, str):
+                continue
+            raw = part.content
+            if len(raw) <= item_cap or _STALE_TOOL_FOLD_MARK in raw:
+                continue
+            foldable_parts.append(part)
+            foldable_total += len(raw)
+    if foldable_total <= trigger_chars:
+        return 0
+    for part in foldable_parts:
+        raw = str(part.content)
+        part.content = f"{raw[:500]}\n{_STALE_TOOL_FOLD_MARK}，原长 {len(raw)} 字符]…\n{raw[-200:]}"
+    return len(foldable_parts)
 
 
 def iter_wrap_due(
@@ -655,6 +830,7 @@ def add_response_usage(
     response_model: str | None,
 ) -> None:
     """按单次模型响应累加。超轮数没有 result.usage，会话日志靠这份合计。"""
+    st.usage_requests += 1
     st.usage_input_tokens += input_tokens
     st.usage_output_tokens += output_tokens
     st.usage_cache_read_tokens += cache_read_tokens
@@ -698,20 +874,33 @@ def record_output_block(st: RunOnceState, logger: AISessionLogger, reason: str, 
     logger.log_output_block(why, body, policy=st.speech_policy)
 
 
-def record_run_tool_output(outputs: List[str], tool_name: str, content: Optional[str]) -> None:
-    """累计本轮真实工具回执正文，供超轮数兜底总结当材料。
+def format_salvage_tool_entry(tool_name: str, body: str, *, cap: int = _RUN_TOOL_OUTPUT_ITEM_CAP) -> str:
+    """格式化挽救材料单条工具回执；超限时保留头尾（保住首错与末尾退出码/汇总）。"""
+    raw = f"[{tool_name}] {body}"
+    if len(raw) <= cap:
+        return raw
+    placeholder_len = len(f"\n…[已省略 {len(raw)} 字符]…\n")
+    budget = max(20, cap - placeholder_len)
+    head_n = budget // 2
+    tail_n = budget - head_n
+    omitted = len(raw) - budget
+    return f"{raw[:head_n]}\n…[已省略 {omitted} 字符]…\n{raw[-tail_n:]}"
 
-    折叠会改写 ``part.content``，所以必须传折叠前那份。工具名证明不了有事实
-    （调了不等于查到），故只收非空正文；总量封顶，别把一整轮长回执塞进总结。
+
+def record_run_tool_output(outputs: List[str], tool_name: str, content: Optional[str]) -> None:
+    """按滚动尾窗累计本轮工具回执，供超轮数兜底总结保住最新写/改/校验事实。
+
+    折叠会改写 ``part.content``，所以必须传折叠前那份；超预算时淘汰最早条目。
     """
     if not content:
         return
     body = content.strip()
     if not body:
         return
-    if sum(len(x) for x in outputs) >= RUN_TOOL_OUTPUT_BUDGET:
-        return
-    outputs.append(f"[{tool_name}] {body}"[:_RUN_TOOL_OUTPUT_ITEM_CAP])
+    outputs.append(format_salvage_tool_entry(tool_name, body, cap=_RUN_TOOL_OUTPUT_ITEM_CAP))
+    total = sum(len(x) for x in outputs)
+    while len(outputs) > 1 and total > RUN_TOOL_OUTPUT_BUDGET:
+        total -= len(outputs.pop(0))
 
 
 def _tool_return_is_async_pending(part: ToolReturnPart) -> bool:

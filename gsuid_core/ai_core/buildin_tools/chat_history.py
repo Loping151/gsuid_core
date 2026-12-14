@@ -12,7 +12,7 @@ from gsuid_core.models import Event
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.message_history import MessageRecord
 from gsuid_core.ai_core.register import ai_tools
-from gsuid_core.ai_core.history_format import format_history_for_agent
+from gsuid_core.ai_core.thread_view import render_window
 from gsuid_core.message_history.manager import HistoryManager
 
 _RESULT_CAP = 40
@@ -37,7 +37,7 @@ def _wanted_session_id(current: Event, ref: str) -> str:
     raw = ref.strip()
     if not raw:
         return current.session_id
-    if raw.startswith("group:") or raw.startswith("private:"):
+    if raw.startswith(("group:", "private:")):
         prefix = _bot_prefix(current)
         if not prefix:
             return raw
@@ -49,14 +49,51 @@ def _is_private(ev: Event) -> bool:
     return ev.user_type == "direct"
 
 
+def _autonomy_allowed_groups(current: Event) -> set[str] | None:
+    """自主行动期间返回本轮底片允许的群号集合；非自主行动身份返回 None。"""
+    if not str(current.user_id or "").startswith("autonomy:"):
+        return None
+    from gsuid_core.ai_core.autonomy.tools import get_active_guard
+
+    guard = get_active_guard()
+    if guard is None:
+        return None
+    return set(guard.allowed_groups)
+
+
 def _may_read(current: Event, target: Event, *, is_master: bool) -> bool:
+    """群聊锁死仅当前群；私聊只可读本人私聊，以及各群中与本人相关的消息片段。"""
+    del is_master
     if not _same_bot(current, target):
         return False
-    if not _is_private(target):
-        return True
-    if is_master:
-        return True
-    return str(target.user_id) == str(current.user_id)
+    if not _is_private(current):
+        return target.session_id == current.session_id
+    if _is_private(target):
+        return str(target.user_id) == str(current.user_id)
+    allowed_groups = _autonomy_allowed_groups(current)
+    if allowed_groups is not None:
+        return bool(target.group_id and str(target.group_id) in allowed_groups)
+    return True
+
+
+def _visible_records_for_caller(
+    manager: HistoryManager,
+    current: Event,
+    target: Event,
+) -> list[MessageRecord]:
+    """群聊读本群全量；私聊读群会话时仅保留与当前用户直接相关的消息行。"""
+    records = manager.get_history(target)
+    if not records:
+        return []
+    if _is_private(current) and not _is_private(target):
+        allowed_groups = _autonomy_allowed_groups(current)
+        if allowed_groups is not None and target.group_id and str(target.group_id) in allowed_groups:
+            return records
+        from gsuid_core.ai_core.memory.privacy import filter_records_for_user
+
+        uid = str(current.user_id or "")
+        return filter_records_for_user(records, uid)
+    return records
 
 
 def _find_session(manager: HistoryManager, current: Event, ref: str) -> Event | None:
@@ -78,7 +115,7 @@ def _list_sessions(manager: HistoryManager, current: Event, *, is_master: bool) 
     for ev in manager.list_sessions():
         if not _may_read(current, ev, is_master=is_master):
             continue
-        records = manager.get_history(ev)
+        records = _visible_records_for_caller(manager, current, ev)
         if not records:
             continue
         lines.append(f"{_session_label(ev)} · {len(records)}条")
@@ -125,15 +162,21 @@ def _radius_seconds(radius_minutes: int) -> int:
     return span * 60
 
 
-def _query_hit(rec: MessageRecord, needle: str) -> bool:
+def _query_hit(rec: MessageRecord, needle: str, *, bot_self_id: str = "") -> bool:
     if not needle:
         return True
-    hay = f"{rec.user_name or ''} {rec.content}".casefold()
     folded = needle.casefold()
-    if folded in hay:
-        return True
+    # 助手消息的 rec.user_id 存的是触发者 UID，统一用 bot_self_id 作有效说话人 ID，防串查与子串误伤
+    effective_uid = (
+        bot_self_id.strip().casefold()
+        if (rec.role == "assistant" and bot_self_id.strip())
+        else (rec.user_id or "").strip().casefold()
+    )
+    text_hay = f"{rec.user_name or ''} {rec.content}".casefold()
     parts = [part for part in folded.split() if part]
-    return len(parts) > 1 and all(part in hay for part in parts)
+    if len(parts) <= 1:
+        return (bool(effective_uid) and folded == effective_uid) or folded in text_hay
+    return all((bool(effective_uid) and part == effective_uid) or part in text_hay for part in parts)
 
 
 def _first_match_span(hay: str, needle: str) -> tuple[int, int]:
@@ -197,6 +240,7 @@ def _select_hits(
     center: float | None,
     radius_s: int,
     cap: int,
+    bot_self_id: str = "",
 ) -> tuple[list[MessageRecord], int]:
     matched = records
     if center is not None:
@@ -205,7 +249,7 @@ def _select_hits(
         matched = [rec for rec in matched if lo <= rec.timestamp <= hi]
     needle = query.strip()
     if needle:
-        matched = [rec for rec in matched if _query_hit(rec, needle)]
+        matched = [rec for rec in matched if _query_hit(rec, needle, bot_self_id=bot_self_id)]
     total = len(matched)
     if center is not None:
         nearest = sorted(matched, key=lambda rec: (abs(rec.timestamp - center), rec.timestamp))
@@ -236,15 +280,22 @@ def read_chat_history_text(
     if target is None:
         return "没有这个会话的发言记录。session_id 用 list、group:群号 或 private:用户ID。"
     if not _may_read(current, target, is_master=is_master):
-        return "别人的私聊记录不能读。"
-    records = manager.get_history(target)
+        return "无权读取其他群聊或他人的私聊记录。"
+    records = _visible_records_for_caller(manager, current, target)
     label = _session_label(target)
     if not records:
-        return f"{label} 最近12小时没有留下发言。"
+        return (
+            f"{label} 最近12小时没有留下发言。"
+            "如需查看更早历史或跨期统计，请改用 get_period_overview、"
+            "search_cognition(intent='broad_summary') 或 search_turns。"
+        )
     needle = query.strip()
     clock = at.strip()
     if not needle and not clock:
-        return f"{label} · 最近12小时 {len(records)} 条。用 query 搜原文，或 at=HH:MM 看前后一段时间。不会一次倒出。"
+        return (
+            f"{label} · 最近12小时 {len(records)} 条。用 query 搜原文，或 at=HH:MM 看前后一段时间。"
+            "超过12小时的历史请用 get_period_overview、search_cognition 或 search_turns。"
+        )
     moment = time.time() if now is None else now
     center: float | None = None
     if clock:
@@ -258,24 +309,31 @@ def read_chat_history_text(
         center=center,
         radius_s=_radius_seconds(radius_minutes),
         cap=_result_cap(limit),
+        bot_self_id=str(current.bot_self_id or "").strip(),
     )
     if total == 0:
         if center is not None and not needle:
-            return f"{label} 这个时间附近没有发言。"
-        return f"{label} 没有命中。换个词，或用 at=HH:MM 指定时间。"
+            return (
+                f"{label} 这个时间附近没有发言（本工具仅保留最近12小时内存缓冲，"
+                "查更早记录请用 get_period_overview、search_cognition(intent='broad_summary') 或 search_turns）。"
+            )
+        return (
+            f"{label} 最近12小时内没有命中。换个词、用 at=HH:MM 指定时间，"
+            "或改用 get_period_overview / search_cognition / search_turns 查更早历史。"
+        )
     shown = [_clip_hit_record(rec, needle) for rec in picked]
-    body = format_history_for_agent(
-        shown,
-        block_header="[会话记录] 旧→新",
-        content_limit=_HIT_CONTENT_LIMIT * 2,
-    )
+    body = render_window(shown, session_id=target.session_id, bot_id=str(target.bot_id or ""))
     head = f"{label} · 命中 {total} 条"
     if total > len(picked):
         head += f"，这里是其中 {len(picked)} 条"
     return f"{head}（发言文本，不含图片内容）\n{body}"
 
 
-@ai_tools(category="buildin")
+@ai_tools(
+    category="buildin",
+    capability_domain="聊天记录",
+    covers=["查询聊天记录", "翻群聊历史消息", "按关键词搜索过往消息", "回看最近对话"],
+)
 async def read_chat_history(
     ctx: RunContext[ToolContext],
     session_id: str = "",
@@ -284,10 +342,12 @@ async def read_chat_history(
     radius_minutes: int = 15,
     limit: int = 40,
 ) -> str:
-    """在最近 12 小时的群或私聊记录里搜索，不一次读出全部。
+    """仅在内存里最近 12 小时的群或私聊记录中搜索，不一次读出全部。
 
+    超过 12 小时的过往聊天、跨期统计或阶段回顾请改用 ``get_period_overview``、
+    ``search_cognition(intent="broad_summary")`` 或 ``search_turns``，不要反复用本工具翻找历史日期。
     session_id 留空是当前会话。``list`` 只列会话和条数。
-    ``group:群号`` / ``private:用户ID`` 指定会话。别人的私聊只有主人能读。
+    ``group:群号`` / ``private:用户ID`` 指定会话。群聊仅查本群，私聊仅查本人私聊及各群与本人相关片段。
     query 按原文搜；at 用 HH:MM 或 YYYY-MM-DD HH:MM，看该时刻前后 radius_minutes 分钟。
     两者都空时只告诉条数。返回发言文本，不含图片内容。
 
@@ -295,7 +355,7 @@ async def read_chat_history(
         ctx: 工具执行上下文
         session_id: 空=当前；list=列会话；group:/private:/完整 session id
         query: 要搜的词，可多个（都要出现）
-        at: 时间点。HH:MM，或 YYYY-MM-DD HH:MM
+        at: 时间点。HH:MM，或 YYYY-MM-DD HH:MM（仅最近 12 小时内有效）
         radius_minutes: at 前后各多少分钟，默认 15，最大 120
         limit: 最多返回条数，默认 40，最大 80
     """

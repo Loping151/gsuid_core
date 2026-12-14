@@ -22,6 +22,10 @@ _TOOL_REGISTRY: Dict[str, Dict[str, ToolBase]] = {}
     covers=None,          # 数据覆盖面 → 检索文本
     aliases=None,         # 领域同义问法（须带领域前缀）
     visible_when=None,
+    timeout=60.0,
+    background=False,     # 超宽限转后台执行并回灌主会话（自动 code_callable=False）
+    background_grace=5.0,
+    approval=None,
     **check_kwargs,
 )
 async def my_tool(ctx: RunContext[ToolContext], ...) -> str: ...
@@ -34,6 +38,9 @@ async def my_tool(ctx: RunContext[ToolContext], ...) -> str: ...
 | `covers` | 数据/能力覆盖面列表；进 `ToolBase.retrieval_text` 与节点 roster「数据覆盖」 |
 | `aliases` | 同义问法列表，**须带领域前缀**（如 `原神·深渊阵容`） |
 | `visible_when` | 可选谓词 `(ctx)->bool`。**是否展示**阶段决定模型能否看到该工具（见 §7.6） |
+| `timeout` | 单次执行超时秒数（默认 `60.0`，`None` 不限时） |
+| `background` / `background_grace` | 长耗时工具后台宽限执行（见 §7.1c），开启后自动 `code_callable=False` |
+| `approval` | 强制审批级别（`"user"` / `"master"`），批准后经 `_execute_post_approval` 复用完整超时与后台链路 |
 | `**check_kwargs` | 传给 check_func 的额外参数 |
 
 > **智能参数注入**：`@ai_tools` 自动分析函数签名，把 `RunContext[ToolContext]` / `Event` /
@@ -52,9 +59,9 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 
 沙箱里能 `await` 的名字必须同时满足：本轮已暴露、`ToolBase.code_callable is True`、
 没被 `blocked_tool_names` 或人格工具范围拿掉。`code_callable` 默认 True，插件只读
-工具不用声明。框架把发消息、写入、委派、改状态、装技能、跑命令标成 `False`。
-插件写工具同样要显式 `code_callable=False`。`run_code` 自己不能被嵌套 await。
-系统提示和本工具 brief/docstring 都写：代码里只查不写，发消息和写入在代码外直调。
+工具不用声明。结构化记录与产物登记（`record_put`/`record_append`/`record_update`/`artifact_put`）
+允许在代码内按循环顺序 `await` 批量写入；发消息、渲染出图、子代理委派、找工具、装技能、跑宿主机命令标成 `False`，
+插件带外部副作用或直发消息的工具同样要显式 `code_callable=False`。`run_code` 自己不能被嵌套 await。
 
 宿主调用仍进原工具包装，并记进 session log（`tool_call_id` 前缀 `mc_`）。
 脚本的中间值不进模型上下文；交回的是最后一行表达式，`print` 不交回。
@@ -62,20 +69,31 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 整段脚本墙钟 230 秒；到点会取消还在跑的宿主回调（搜索 / 抓页的包装函数体一并停）。
 不挂文件系统，不开网络。一个 worker 崩溃只丢掉这一次脚本，池子自己换掉它。
 
+## 7.1c 长耗时工具后台执行与共享回灌（`background_tools.py` + `async_delivery.py`）
+
+`@ai_tools` 与 `SV.on_*(..., to_ai=...)` 共用 `register.execute_guarded_tool` 执行脊柱：
+`check_func → tool_health 熔断门 → approval 审批闸 → _execute_post_approval（后台宽限 / 同步超时 → 健康度 → 归一化）`。
+
+- **准入闸（`should_detach_background`）**：仅当 `allow_user_outbound=True`、非 `TEST`/`mcp_server`、`return_mode != "return"`、`ev.task_event is None` 且具备存活 WS 推送通道（`WS_BOT_ID in gss.active_bot` 或 `bot.bot.bot is not None`）时允许转后台；HTTP 接口、评测端点与子代理一律同步等待至 `timeout`。
+- **短宽限同步 → 超限转后台**：先等 `background_grace` 秒（默认 `5.0`），宽限内完成直返（内部 `asyncio.TimeoutError` 与同步路径一致记失败不炸环）；超限后保留任务在后台继续跑、释放主会话锁，返回以 `BACKGROUND_TOOL_PENDING_PREFIX` 开头的静态事实回执，并登记 `note_async_dispatch_user`。
+- **去重与生命周期**：按 `(tool_name, session/scope, user_id, sha256(args_key)[:12])` 去重防连点（异参/跨群不误吞）；`unregister_tools_of_plugin` 热重载卸载插件时取消在途任务，`cancel_background_tools_on_shutdown`（`priority=-10`）早于会话落盘取消在途任务。
+- **共享回灌内核（`async_delivery.py`）**：与 `kanban_executor` 共用 `build_delivery_event`（清空旧 `msg_id`/附件/`raw_text`/`task_event`）、`resolve_live_bot/session`、`build_delivery_hints`、`sanitize_fallback_spoken`（无 session 降级剥离资源 ID 与内部提示词）与 `note_delivery_followup_if_sent`。后台纯归一化只登记 RM 资源 ID、绝不提前 `bot.send()` 防重复发图。
+- **DeliveryGuard 与后置临时提示**：后台剥离置位 `_BACKGROUND_INFLIGHT_KEY` 与 `pending_async_delivery`（不写 `_DELEGATION_INFLIGHT_KEY`，不阻塞同轮委派；`send_message_by_ai` 发图不清后台在途态）。整批工具结束后由 `ToolCircuitBreaker.inject_post_return_nudges` 按用户维度出站账注入入史前自动剥除的 `ASYNC_DISPATCH_ACK_NUDGE` / `ASYNC_DISPATCH_SILENCE_NUDGE`。`lean_delivery_frame` 保留 `res_`/`img_` 句柄，`prepare.py` 同步置位 `delivery_has_image`。
+
 ## 7.2 工具分类（category）与加载方式
 
 | 分类 | 加载方式 | 典型工具 |
 |------|----------|----------|
-| `self` | 仅主 Agent 可执行；**不一定进通道核** | `send_message_by_ai`；`add_once_task`/`add_interval_task` 钉核，列出/改/删走 L2 或检索（白名单拦插件滥用 `self`） |
-| `buildin` | 可检索；核内只留通道能力 | 核：`search_cognition`、`read_handle`、`read_image`、`read_video`（有对应媒体才下发；视频默认还要本轮模型声明 video。未声明时 `find_tools` 仍能召回，召回后本轮可见）。`web_search_tool` / `get_self_info` / `state_*` 按需 |
-| `common` | 向量检索按需 | `create_subagent`、`collect_meme`、Kanban 管理类、`state_list`/`state_delete`/`state_append`。`search_image`/`search_meme`/`list_persisted_outputs`/`grep_persisted_outputs`/`artifact_get` 对主人格 `visible_to_capability_only`（回想走 `search_cognition`，深读走 `read_handle`） |
+| `self` | 仅主 Agent 可执行；**不一定进通道核** | `send_message_by_ai`、`schedule_task`（一次性/周期创建统一入口）钉核，列出/改/删等经 `find_tools` + `call_tool` 按需调用（白名单拦插件滥用 `self`） |
+| `buildin` | 可检索；核内只留通道能力 | 核：`search_cognition`、`read_handle`、`read_life_journal`、`web_search_tool`、`read_image`、`run_code`、`record_meme`、`dispute_directive`。`web_fetch_tool` / `read_video` / `get_self_info` / `get_self_persona_info` / `state_*` 经 `find_tools` + `call_tool` 按需调用 |
+| `common` | 向量检索按需 | `create_subagent`、`get_period_overview`、`lookup_person_memory`、`collect_meme`、Kanban 管理类、`state_list`/`state_delete`/`state_append`。未锁业务插件时，`find_tools` 保底核心状态域与记忆域（`记忆概览`/`记忆时间线`/`用户档案`）工具不被弱相关插件专用项误吞，并自动解锁 `search_turns`/`read_session` 的 `visible_when`。上述只读周期与档案工具同步纳入 `INTERNAL_DATA_PACK` 供插件节点按需复用。`search_image`/`search_meme`/`list_persisted_outputs`/`grep_persisted_outputs`/`artifact_get` 对主人格 `visible_to_capability_only`（回想走 `search_cognition`，深读走 `read_handle`） |
 | `media` | 向量检索按需；**主人格 exclusive 剥离** | `render_html_to_image`、`render_card`、`render_markdown_to_image`、**`render_chart_spec`**（声明式 SVG 图表；由 **`render_agent`** 白名单持有） |
 | `by_trigger` | 向量检索按需 | 插件 `to_ai` 自动注册的触发器工具 |
 | `mcp` | 启动按已保存清单注册，不连接；注册、注销、重载后用完整注册表同步向量。`find_tools` 的 `need` 等于工具名或插件名时直接挂上 | `mcp_{server}_{tool}`，插件名 `mcp_{server}` |
-| `default` | **子 Agent 专属**（`create_subagent` 调） | 文件读写、`execute_file`、`execute_shell_command`、`_get_current_date` |
-| `meta` | **不被向量检索**，由 gs_agent 按门控显式注入 | `find_tools`（见 §7.5） |
+| `default` | 框架内置 `default` 工具为**子 Agent 专属**；第三方插件默认注册的 `default` 工具可由主人格经 `call_tool` 按需调用 | 框架内置：`_get_current_date` |
+| `meta` | **不被向量检索**，由 gs_agent 按门控显式注入 | `find_tools`、`call_tool`（见 §7.5） |
 
-> **通道核是固定名单**（`MAIN_AGENT_CORE_TOOLS`，群/私同一份）：发现、回想、委派、发送、一次性/周期提醒入口，以及 `read_image` / `read_video`。后两个靠 `visible_when` 隐藏：没图不发 `read_image`；没视频，或本轮模型未声明 video，默认不发 `read_video`。模型没声明 video 时，`find_tools` 仍能按名字或「查看/读取视频」召回它，召回后本轮 schema 打开。
+> **通道核是固定名单**（`MAIN_AGENT_CORE_TOOLS`，群/私同一份，含 `find_tools` / `call_tool` 共 13 项）：发现（`find_tools`）、按需执行（`call_tool`）、沙箱代码（`run_code`）、委派（`create_subagent`）、回想（`search_cognition`）、深读（`read_handle`）、手账（`read_life_journal`）、发送（`send_message_by_ai`）、联网搜索（`web_search_tool`）、识图（`read_image`）、定时创建（`schedule_task`）、表情收藏（`record_meme`）、指令申诉（`dispute_directive`）。主会话对这 13 项做**线缆级永冻**（无图轮也保持 schema 稳定，避免抖动打穿前缀缓存；`read_video`、`capability_map` 均不占冻结核席位；定时任务统一入口为 `schedule_task`）。
 > `get_main_agent_tools()` 按该名单装配，不再把整个 `self`+`buildin` 分类铺进 schema。
 > 定时任务仍注册为 `self`（仅主人格可执行）；创建入口钉核，列出/改/删经状态信号 / `find_tools` / 本句检索进入附加池。
 >
@@ -84,7 +102,7 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 >
 > 主人格 system **不**贴工具族速览（避免把插件名写进每个会话的稳定前缀）。
 > `format_capability_family_overview` 只出现在 `find_tools` / `get_self_persona_info` 回执。
-> `capability_map` 与速览都不列 exclusive / `visible_to_capability_only` / media·plugin_dev·default·meta。
+> `capability_map` 与速览都不列 exclusive / `visible_to_capability_only` / media·default·meta。
 
 ## 7.3 主 Agent 三层工具池（`gs_agent.py::_execute_run`）
 
@@ -92,18 +110,18 @@ worker 子进程，脚本在那些 worker 里跑，不在 Core 的 Python 解释
 
 | 层 | 机制 | 作用 |
 |---|---|---|
-| L1 通道核 | `get_main_agent_tools()`：`MAIN_AGENT_CORE_TOOLS`（群/私同一份） | 发现/回想/委派/发送 + 一次性/周期提醒入口；列出/改/删走 L2 或检索 |
-| L2 状态驱动 | `get_state_driven_family_tools()`：按用户持久实体补能力族 | 跨轮追问定时任务/Kanban/record |
-| L3 会话驻留 | `_recent_tool_families`（sticky 3 轮） | 刚用过的族继续常驻数轮 |
+| L1 通道核 | `get_main_agent_tools()`：`MAIN_AGENT_CORE_TOOLS`（群/私同一份） | 发现/回想/委派/发送 + 一次性/周期提醒入口 |
+| L2 状态提示种子 | 在途任务/未完定时任务向 `turn_seeds` 注入查询/变更种子（渐进模式下仅当轮 user 侧提示 `find_tools`，不破冻结 schema） | 跨轮追问定时任务/Kanban 进度 |
+| L3 会话快照 | `_recent_tool_families`（sticky 3 轮）+ `_session_toolset_frozen` 首轮拍定后原样复用 | tools[] 跨轮不变 |
 | L4 族展开 | `expand_tools_to_families()` | 召回任一工具即带出整族（"能建就能改/删"） |
 | L5 本句检索 | 当前句向量召回未暴露工具（含 self/buildin）；省略跟进才拼上文 | 闲聊跳过；工具/问答必搜 |
-| 本轮种子 | 检索命中 + 触发词钉扎（含 `send_*`），`append_turn_seeds` | 当轮可见，**不写入**会话快照 |
+| 本轮种子 | 检索命中 + 触发词钉扎 + 在途状态种子，渐进模式下转 `turn_seed_hint_line` | 保住工具段前缀缓存；未点名/旁白轮复原冻结池并由执行门拦截 |
 
 保底池全保留；查询池族展开后受 `tool_extra_pool_max` 限制。本轮种子另计，最多 4 个。群画像标签不再把工具冻进快照，只在省略跟进时拼进检索 query。`send_*` 仍不进静态附加池，但本轮种子豁免这层剥离。
 
 > **在途短轮瘦池（2026-08-16）**：`has_active_task` 且剥壳后真人句 ≤48 字时置
 > `RunOnceState.in_flight_short`。装配层跳过语境标签池与向量检索，`max_extra_tools≤2`，
-> 仍保留 L2 状态驱动（kanban / `check_delegation`）。这是通道形态（句长 + 活跃任务），
+> 在途看板/产物查询工具经 `turn_seeds` 提示 `find_tools` 按需挂载。这是通道形态（句长 + 活跃任务），
 > 不是话题词特判。唤醒词只剥装配壳内「ASCII 直接贴非 ASCII」。
 
 > **L4 族展开的公平性（2026-07-15 修）**：`expand_tools_to_families` 曾是**赢家通吃**——
@@ -181,20 +199,33 @@ def get_registered_tools() -> Dict[str, Dict[str, ToolBase]]: ...  # 按分类
 - **子 Agent**（`create_subagent`）：`search_tools(non_category="self")`，加载 `buildin`/`common`/
   `default`。**不调 `self`**。有 `max_iterations=3` 硬限制（防"思考→执行→报错→思考"死循环）。
 
-## 7.5 渐进式工具暴露：`find_tools` + `RetrievableToolset`（2026-06-19）
+> **2026-11 永冻核心 + `call_tool` 更新**：主会话（`Chat` / `Agent`，`_frozen_core_eligible()` 唯一判定）固定挂载 13 个核心工具（含 `find_tools`、`call_tool`、`run_code`、`read_life_journal`、`schedule_task`、`dispute_directive` 等），并在首轮拍快照后全程线缆级冻结 `tools[]`（不跨轮追加工具、不发虚假 `tools_change`），彻底消除 `tools[]` 变动造成的 KV 前缀缓存击穿。长尾工具由 `find_tools` 在回执里返回紧凑 JSON 参数契约，再经 `call_tool(tool_name, arguments_json)` 统一校验权限/主人格边界/自主行动白名单/参数并透传多模态 `ToolReturn` 执行；控制台日志 API 展示层自动标注为 `call_tool(原函数)`。`Autonomy` 同样挂载 `call_tool`（受 `AUTONOMY_TOOL_ALLOWLIST` 严格约束），旧 `RetrievableToolset` 与 `add_once_task` / `add_interval_task` 已彻底移除。
+
+## 7.5 渐进式工具暴露：`find_tools` + `call_tool`
 
 **要解决的问题**：每轮按本轮用户消息静态检索装配工具，**跨轮澄清会漏召回**——
 "帮我查天气"→AI 反问"哪个城市"→用户"广州"，这轮只拿"广州"去检索，召不回天气工具。
 
-**做法**：利用 pydantic-ai 1.x 原生支持的**运行时动态工具集**（`AbstractToolset.get_tools(ctx)`
-每个 step 重新调用），让模型"调一次检索工具→下一步那些工具就真的可调用"。
+**统一执行后端（`call_tool`）**：
 
-三个组成部分：
+`find_tools` 在回执里附带每个命中工具的紧凑参数契约（`format_compact_tool_schema`），不修改 `tools[]` schema；模型下一步通过 `call_tool(tool_name, arguments_json)`（支持对象或 JSON 字符串）直接分派执行。`call_tool` 统一校验工具边界（`is_call_tool_allowed`，与 `run_code` 共用；自主行动会话同时受 `AUTONOMY_TOOL_ALLOWLIST` 守卫）、权限 `check_func`、熔断状态与 Pydantic 参数校验，并透传多模态 `ToolReturn`。
+
+一次永冻主会话 run 的时间线：
+
+```
+step1  tools[] = 13 项永冻核心（含 find_tools / call_tool）
+       ToolCall: find_tools(need="查询某城市实时天气")
+       回执: 列出 get_weather 及紧凑参数契约 (city: str)
+step2  tools[] 完全不变（KV 前缀缓存零击穿）
+       ToolCall: call_tool(tool_name="get_weather", arguments_json={"city": "广州"})
+```
+
+两个核心组成部分：
 
 1. **`ToolContext.dynamic_tool_names: Set[str]`**（`models.py`）——单轮共享集合（`ToolContext`
    每轮新建，作用域天然是"单次 run"，轮末自然丢弃）。
-2. **`find_tools` meta-tool**（`buildin_tools/dynamic_tool_discovery.py`，`category="meta"`）——
-   模型发现缺工具时调用。**不声明 `capability_domain`**。
+2. **`find_tools` + `call_tool` meta-tools**（`buildin_tools/dynamic_tool_discovery.py`、`buildin_tools/call_tool.py`，`category="meta"`）——
+   模型发现缺工具时先调 `find_tools`，再由 `call_tool` 校验并执行。**不声明 `capability_domain`**。
    **分档一次返回（专用能力 > 专用工具 > 通用能力 > 通用工具）**：
    0. **始终检索**，禁止因「列表已有专用工具」提前 return。已暴露且 covers/retrieval
       真正命中的专用工具并入分档回执（提醒直调），短 cover（不足 3 字）不算命中。
@@ -205,38 +236,22 @@ def get_registered_tools() -> Dict[str, Dict[str, ToolBase]]: ...  # 按分类
       向量检索报未启用时，已经按名字挂上的工具仍进入分档。
    1. 向量召族 + 节点匹配，代码分层后一组回执。exclusive 工具折叠成所属专用能力，不回灌主人格。
       折叠所属节点同样过对口检查。
-   2. 通用节点（research / memory_curator / internal_reporter / scheduler）不得压过插件专用工具。
+   2. 通用节点（research / memory_curator / scheduler）不得压过插件专用工具。
    3. **专用节点入档前必须对口**（`need_matches_node_text`：when_to_use / covers / ≥4 字窗口）。
       短关键词或语义邻居不算命中。对口专用才丢掉通用档；不对口保留通用调研/网页搜索。
       缺口文案禁止教模型「做不到」。系统提示只陈述分档，不写「优先 subagent」。
-3. **`RetrievableToolset(AbstractToolset)`**（`dynamic_toolset.py`）——`get_tools(ctx)` 每个 step
-   读 `dynamic_tool_names`，逐名 `find_tool_base` + `prepare_tool_def` 解析成可调用工具；用
-   `exclude_names`（本轮静态已装配工具名）去重避免跨 toolset 重名冲突。
 
 **装配门控**（`gs_agent.py`）：
 
 ```python
-ENABLE_PROGRESSIVE_TOOLS = True
-# 意图门：仅在 intent not in _PROGRESSIVE_TOOLS_SKIP_INTENTS（即非「闲聊」）注入 find_tools
-#         + 挂 RetrievableToolset；闲聊轮完全跳过（零开销）
+# 主会话：`_frozen_core_eligible()` 判定后始终冻结 13 项核心工具（含 find_tools + call_tool）；
+# Autonomy：通过 AUTONOMY_TOOL_ALLOWLIST 同样挂载 find_tools + call_tool。
+# 冻结与否由 `_frozen_core_active()` 统一判定，无独立开关。
 ```
 
-`meta` 已加入 `NON_SEARCHABLE_TOOL_CATEGORIES`，`find_tools` **永不被向量检索召回**，只由
-gs_agent 按门控显式注入。
+`meta` 已加入 `NON_SEARCHABLE_TOOL_CATEGORIES`，`find_tools` 与 `call_tool` **永不被向量检索召回**，只由 gs_agent 显式装配。
 
-一次 run 的时间线：
-
-```
-step1  工具列表 = 静态召回(L1–L5) + find_tools     模型缺"查天气"工具
-       ToolCall: find_tools(need="查询某城市实时天气")
-       工具体: search_tools_by_domain → dynamic_tool_names |= {get_weather,...}
-step2  RetrievableToolset 读集合 → get_weather 本步"出现"并可调用
-       ToolCall: get_weather(city="广州")   ← 同一轮内完成，无需用户再补话
-```
-
-> `find_tools` 是**安全网而非替代**：静态召回（L1–L5）仍处理常见场景，模型只在"静态召回没
-> 给到所需工具"时才调它。它依赖模型主动意识到"我缺工具"，弱模型可能不触发——所以**不能纯靠
-> 它**，保底/状态驱动仍在。总开关 `ENABLE_PROGRESSIVE_TOOLS=False` 即完全回退。
+> `find_tools` + `call_tool` 既解决跨轮澄清漏召回，又把 `tools[]` 线缆协议完全冻结。冻结是主会话唯一装配形态，无回退开关。
 
 ## 7.6 条件隐藏：`visible_when`（2026-06-19）
 
@@ -244,7 +259,7 @@ step2  RetrievableToolset 读集合 → get_weather 本步"出现"并可调用
 `prepare` 每个 step 对每个工具求值，返回 `None` 即本步对模型隐藏（schema 都不下发）。判定
 抛异常时**默认可见**。
 
-通用谓词集中在 `buildin_tools/visibility.py`，管理员专属工具共用 `visible_to_admin`（例如 `execute_shell_command`、`install_skill`）：
+通用谓词集中在 `buildin_tools/visibility.py`，管理员专属工具共用 `visible_to_admin`（例如 `install_skill`）：
 - **后台与能力代理（无 ev）**：返回 `True` 不隐藏，由 `check_func` 执行期兜底。
 - **交互式用户**：仅管理员（`ev.user_pm == 0`）可见。
 
@@ -260,7 +275,7 @@ step2  RetrievableToolset 读集合 → get_weather 本步"出现"并可调用
 > `_cmd_visible_to_master` / `_has_pending_for_master` **刻意不共用**：它们还叠加了命令执行器
 > `enable` 开关与 `operator_user_ids` 操作员白名单（后者无 ev 时偏隐藏），语义不同不要合并。
 >
-> **高危执行工具**（`execute_file` / `execute_shell_command`）不走 `visible_to_admin`。
+> **高危执行工具**（如 `run_command`、`run_skill_script` 及插件注册的高危工具）不走 `visible_to_admin`。
 > 它们用 `tool_risk.visible_to_master_operator` + `check_high_risk_operator`：只认
 > `core_config["masters"]`，**无 Event 也拒绝**（不认任务行上的 `user_pm`）。
 > 主人格和子代理同一道门。详见 [§8.3](./08-heartbeat-scheduled-planning.md)。
@@ -274,7 +289,7 @@ step2  RetrievableToolset 读集合 → get_weather 本步"出现"并可调用
 轮不下发其 schema，把保底实下发从 14 压到 ~12。两谓词都**连 `ctx.messages` 一起扫**（不只看
 `ev` 文本）——`web_fetch` 的 URL 常来自 `web_search_tool` 的**工具结果**，只看 `ev` 会在
 "search→fetch"时误隐藏（且 `visible_when` 同样作用于 `find_tools` 动态暴露，隐藏后现拉也救不回）。
-谓词一律**偏可见**。`read_video` 用 `context_has_video`：默认要有视频句柄且模型声明了 video。`find_tools` 召回后同一轮不再藏。详见 [`docs/AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md`](../../../AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md) §11。
+谓词一律**偏可见**。`read_image`（`context_has_image`）与 `read_video`（`context_has_video`）同时扫描顶层字段、上下文文本及合并转发 `ev.node_media_ids`；`read_video` 还要求模型声明 video，且 `find_tools` 召回后同一轮不再藏。`message_has_media_handles` 同样纳入 `ev.node_media_ids` 与 `ev.video_id_list`，防止群聊软唤醒转发媒体时误跳过工具检索。详见 [`docs/AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md`](../../../AI_CORE_TOOL_RETRIEVAL_UPGRADE_20260619.md) §11。
 
 > ⚠️ **约束**：`prepare` 每 step 对每个工具求值，`visible_when` 谓词**必须廉价、内存判定**，
 > 切忌每步查库/发网络。贵的前置条件走 L2 状态驱动（加载时判一次）。
@@ -283,7 +298,7 @@ step2  RetrievableToolset 读集合 → get_weather 本步"出现"并可调用
 `create_subagent` / `capability_map` / `search_cognition` **不再按点名硬拒**，是否调用交给
 模型（prompt 仍写「别人互聊就别调」）。调度新建/变更仍用 `sched_create_ok` /
 `sched_mutate_ok`（管理形藏新建，不要求 history 有 ToolCall）。装配层
-`snapshot_tool_allowed` 只按日程旗从本轮快照拿掉对应名。C-3 `@别人` 仍零工具。
+C-3 `@别人` 仍零工具。
 点名轮**不得**因误判闲聊跳过向量检索（瘦核已不含 `web_search_tool`）。
 
 ## 7.7 两段式 domain 检索（`search_tools_by_domain`）
@@ -315,16 +330,20 @@ search_tools_by_domain(query, domain_limit=3, per_domain_limit=6, recall=12)
 
 插件 `@sv.on_command(..., to_ai="...")` 声明非空 `to_ai`（作为 AI 工具 docstring）→ 插件加载时
 `_register_trigger_as_ai_tool()` 把触发器包成 AI 工具，注册到 `_TOOL_REGISTRY["by_trigger"]`，
-向量检索按需加载。
+向量检索按需加载。装饰器同时支持透传 `covers`、`aliases`、`timeout`、`background`、`background_grace`（仅 `to_ai` 非空时生效；`background=True` 自动置 `code_callable=False`，未填 `to_ai` 却传入非默认 `timeout`/`background=True` 时打 warning 忽略）。
 
 AI 调用时：
 
-1. **权限检查**（与用户直接触发一致）：`plugins.enabled`/`sv.enabled`、`user_pm <= sv.pm`。
-   不足则返回错误文本给 AI（配置改后实时生效）。
-2. `MockBot` 代理 `bot.send`：图片→`RM.register()` 返回资源 ID；纯文本→收集为工具返回值；
+1. **权限检查（召回 + 执行双层，实时热更）**：召回（`search_tools` / `find_tools` / 首轮种子）按 `ToolBase.effective_pm()` 动态读取 `min(sv.pm, plugin.pm)` 前置过滤高权限命令；群聊合批经 `effective_caller_pm(ev, events_by_seq)` 取批内最小 `user_pm` 作召回上界，执行期仍由 `call_tool(..., source_seq=...)` 校验 `plugins.enabled` / `sv.enabled` / `user_pm <= sv.pm`。
+2. **多前缀触发器（`command` / `prefix` / `fullmatch` 元组）**：自动在末尾暴露 `command: Literal[(*keywords, "")] = ""`（保留单关键词位置参数不变）。AI 可显式传 `command` 或留空按 `text` 前缀推断（ASCII 前缀带字母数字边界与大小写容错）；非法非空 `command` 直接拦截报错，不静默回退首项。
+3. `MockBot` 代理 `bot.send`：图片→`RM.register()` 返回资源 ID；纯文本→收集为工具返回值；
    `receive_resp` 返回 `None`（AI 不支持交互式等待）。
-3. 触发器内可 `ai_return()` 向 AI 返回纯文本中间结果。
-4. AI 据工具返回（文本摘要 + 资源 ID）决定是否 `send_message_by_ai(image_id=...)` 把图发给用户。
+4. 触发器内可 `ai_return()` 向 AI 返回纯文本中间结果。
+5. AI 据工具返回（文本摘要 + 资源 ID）决定是否 `send_message_by_ai(image_id=...)` 把图发给用户。
+
+> **工具 BM25 分词与权限隔离**：`rag/tool_lexical.py` 的 `tokenize()` 由 7 个 Qdrant `sparse_bm25_cjk_v1` 稀疏集合共享，**不可静默修改**；工具内存 BM25 独立使用 `tokenize_tools()`（≥2 字中文词段仅用 bigram 降噪）。`ensure_index(get_all_tools())` 恒基于全集建索引，权限与作用域过滤走 `lexical_scores(query, allowed)` 白名单。
+>
+> **内置 `@ai_tools` 权限规范**：不新增装饰器参数；复用 `check_func=check_pm` / `check_high_risk_operator` 或 `visible_when=visible_to_admin` / `visible_to_master_operator` 即可自动归入 `pm=0` 并在召回阶段对普通用户隐藏。
 
 > 详细 API（给插件作者）见 `gscore-ai-core-api` 的触发器桥接章。本章只描述框架侧机制。
 
@@ -339,6 +358,7 @@ RAG 的 `sync_tools` 在 MCP 注册之前跑完。启动时 `register_all_mcp_to
 工具名是 `mcp_{server}_{tool}`，插件名是 `mcp_{server}`。`find_tools` 的 `need` 等于工具名
 或该插件名时，向量库没有这个点也从注册表挂上。只把 MCP 工具传给 `sync_tools` 会删掉其它工具的向量。
 
+- **MCP 工具权限热更**：`_register_mcp_tool` 的 `ToolBase.pm_resolver` 与 `_build_mcp_check_func` 共用同一实时解析器，运行时调整 `tool_permissions` 在召回与执行两端即时对称生效。
 - **MCP 工具 ID 格式**：`{mcp_id} - {tool_name}`（如 `minimax - web_search`），用
   `parse_mcp_tool_id` / `format_mcp_tool_id` 解析组装。
 - **通用调用**：`mcp_tool_caller.call_mcp_tool(mcp_tool_id, arguments)` 不需注册为 AI 工具即可
@@ -354,7 +374,9 @@ RAG 的 `sync_tools` 在 MCP 注册之前跑完。启动时 `register_all_mcp_to
 ## 7.10 运行时 Skill 系统与统一安装链路（`ai_core/skills/`，2026-07）
 
 Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是两套体系（见
-`skills/__init__.py` 模块 docstring）。`resource.py` 持 `skills_toolset` 单例与 `skills` 字典；
+`skills/__init__.py` 模块 docstring）。`loader.py` 负责解析 `SKILL.md` 与生成紧凑中文索引
+`format_skills_index`，`resource.py` 持全局 `skills` 字典，`buildin_tools/skill_tools.py` 提供
+全中文工具（`load_skill` 常驻核，`list_skills` / `read_skill_resource` / `run_skill_script` 按需调用）；
 `operations.py` 是全部管理操作（增删改 + `_rebuild_skills` 热重载）的唯一入口。
 
 **统一安装函数 `operations.install_skill(source_url, skill_name, update)`**——git 克隆 / 下载
@@ -366,7 +388,7 @@ Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是�
 2. **先落临时目录再进 data**：找出全部含 `SKILL.md` 的技能根（支持嵌套、一包多技能），
    找不到 `SKILL.md` 直接拒装——这是防「Agent 照第三方 setup 文档把技能装到
    `~/.workbuddy` 等错误路径」的关键闸门。
-3. **目录名 = frontmatter `name`**：`pydantic_ai_skills` 以 frontmatter `name` 为 skills 字典键，
+3. **目录名 = frontmatter `name`**：自研 `loader.py` 以 frontmatter `name` 为 skills 字典键，
    安装目录名必须跟随它，否则 `delete_skill` 的 `SKILLS_PATH/<name>` 定位会失效。
    无 name 时依次退到入参 / 目录名 / URL 推导（含 `?slug=`），技能名一律过路径穿越校验。
 4. **安装/更新一体**：同名已存在默认报错，`update=True` 先整体解析命名与冲突再整批拷贝
@@ -377,7 +399,7 @@ Markdown Skill（`SKILL.md`，agentskills.io 约定）与 `@ai_tools` 工具是�
 （`category="common"` 向量检索按需召回，`check_pm` + `visible_to_admin` 双层限主人）。
 
 > ⚠️ `_rebuild_skills` 必须**就地** `skills.clear()+update()` ——`skills` dict 被 webconsole 与
-> toolset 按引用共享，用 `skills_toolset.reload()` 重绑引用会让旧引用者读到过期数据。
+> `skill_tools` 按引用共享，重新绑定新 dict 会让旧引用者读到过期数据。
 
 
 ## 7.11 AgentNode 统一与工具能力族（2026-07-07）
@@ -404,8 +426,7 @@ grant / 自动提交审批），不依赖 LLM 自觉。详见
 [`docs/AGENT_NODE_UNIFICATION_20260707.md`](../../../../docs/AGENT_NODE_UNIFICATION_20260707.md)。
 
 **MCP 能力节点（2026-11）**：启用且 `register_as_ai_tools` 的 MCP 服务在启动时自动
-注册 `source="mcp"` 的 AgentNode（`node_id = mcp_{config_id}`，`in_roster=False` 固定、
-不进主人格花名册）。`mcp/node_profile.py` 生成基线节点；用户在控制台改的名字/描述/关键词
+注册 `source="mcp"` 的 AgentNode（`node_id = mcp_{config_id}`，仅内置核心节点常驻主人格花名册，MCP/插件/用户节点均不直接逐行进 `system_prompt`）。`mcp/node_profile.py` 生成基线节点；用户在控制台改的名字/描述/关键词
 以**覆盖层**（`MCPNodeOverlay`，`capability_agents/persistence.py`）落盘并与基线合并；
 generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步补全并直接生效。
 `find_tools` 对同一 MCP server 直调工具最多暴露 2 个，命中时对应节点必入专用档
@@ -421,7 +442,7 @@ generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步�
 
 | 层 | 模块 | 职责 |
 |----|------|------|
-| **策略检测** | `angle_bracket_guard` / `output_firewall` | 独立可测；不直接发消息 |
+| **策略检测** | `angle_bracket_guard` / `control/outbound_detectors` | 独立可测；不直接发消息 |
 | **编排** | `output_gate.pre_send_gate` | **唯一**「能不能发 / 打回 / 熔断」入口 |
 | **环内接线** | `gs_agent` | TextPart 调 gate；`ModelRequest` 注入 feedback；run 末 `_resolve_output_gate_after_run` |
 | **呈现** | `send_chat_result` | report / meme / 长文出图 / 拆条 / 漏网 sanitize；**不做**策略打回 |
@@ -436,14 +457,14 @@ generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步�
    - 同一次 `ModelResponse` 内多 `TextPart`：`begin_response_batch` + `count_attempt=False` →
      **只计 1 次 attempt**；多段 feedback 用 `merge_rewrite_feedbacks` 合并后注入下一轮请求。
    - 检测启发式：形如 `</?Name…>`；`List<str>` 等 PascalCase 泛型 / 含 `@` 邮箱跳过，降假阳性。
-2. **`ooc`**（`output_firewall.check_ooc`）：
+2. **`ooc`**（`outbound_detectors.inspect_outbound_ooc` + `policy_ring.evaluate_ooc_gate`）：
    - 主路径：`machine_dump` → `REWRITE`+`defer_ooc`（与 never-release 同路：run 末让当前
      人格自己重说一句，**无罐头兜底**）；**`delivery_narration`
      → `FUSE`**（交付已完成，重说无意义，直接静默）；资金红线持续 `REWRITE`。
    - **软出戏**（`model_identity` / `ai_selfref` 等）：主/工具同一套——命中不强制剥模型名、
      不二次发送放行。注入 `（系统校验：…可能出戏）` 让模型自判；提醒送达后只放行**主路径
      下一句正文**。无下一轮请求时 run 末 `_ooc_rewrite_and_send` 按自判结果发送（可保持原文）。
-   - 工具路径（`tool_gate_feedback`）：软出戏持续打回，要求改用正文；资金 / 机器腔
+   - 工具路径（`pre_send_gate(channel="tool")`）：软出戏持续打回，要求改用正文；资金 / 机器腔
      **never-release** 持续打回。
    - OOC 类目：`model_identity` / `ai_selfref` / `system_term` / `fund_claim` /
      `machine_dump` / **`delivery_narration`** / **`capability_absence`**（工具/接口+没挂没装，
@@ -454,32 +475,15 @@ generated_profile 由 `mcp/profile_generator.py` 用 `task_level="high"` 异步�
 编排词、交付状态汇报、长结构报告体、完成态和在途多说仍然拦截。拦住后先让模型重说一次，重说仍不合格才沉默。已经说过一句等待的在途句，以及纠正轮里再次被拦的话，不再重说。`text=` 与 TextPart 共用 `should_block`。
 配图发送不再把多段说明判成 `report_speech`。`send_message_by_ai` 话术不合格时整次不发，把原因退回给模型改写。不是第二条说话人。
 
-**出图在途（2026-08-16）**：`create_subagent` 的 `agent_profile` 解析到 `render_agent` 时
-（只看 profile 字段），ToolCall 当下即 `silence_only`。失败且未 ack 则回滚。在途默认
-`<SILENCE>`。开场句一句（**不按 12 字**，对齐人格 `speech_len_hard`；编排词/过程动词/
-长结构仍拦）由 `create_subagent` 代发，见下文「委派开场句」；之后默认静默。
-清单/念白/第二执行者不占额度。
-群聊折叠卡无 `inline_head`，长委派回执同样折成卡。
-**一轮只说一句（2026-10-15）**：带**函数** ToolCall 的回复里，文字一律不由主循环发送，
-记 unsent，从 `new_messages` 尾部剥掉。工具结果回来后，无 ToolCall 的回复才开口。
-hosted 搜索不当函数工具。闲聊可以先 `search_cognition` 再答，用户只看到结果后的那一句。
-**委派开场句**：重任务例外，开工前先应一声。loop 在 CallToolsNode 用
-`agent_run/opening_line.arm_opening_line` 暂存同一次回复里的第一段文字（只在真人发起的
-交互主人格轮、本轮还没开口时）。`create_subagent` 派发成功、`kick_root` 之后调
-`release_opening_line`：过 `should_block`（silence_only 首句额度）与 `tool_gate_feedback`，
-通过才经 `send_chat_result` 发出，记进 `run_sent_texts`。槽被第一个调用取走，并列的第二个
-`create_subagent` 拿不到；校验被拒的派发不开口。回执 `format_deferred_subagent_ack` 写明
-「开场句已发：……，只输出 <SILENCE>」；没写或被闸拦时改为允许当前人格补一句，
-`PENDING_DELEGATION_HOLD` 换成 `PENDING_DELEGATION_OPENING`。下一次 ModelRequestNode 由
-`_absorb_opening_line` 记账（`main_channel_sends` / `wait_comfort_sent`）。
-框架不代写开场句：`persona.json` 的 `task_ack` 与 `ModelRetry` 打回重写都已删除。
-return 模式（网页对话 / 评测）只记账不经 bot 发送。轻工具（回想 / 网页检索）不开口。
-交互主人格 `create_subagent(..., transient=true)` 会被忽略（lookup 白名单除外），改走看板后台；
-transient 同步路径不发开场句。
+**一轮只说一句与后台派发后置接话（2026-11-30）**：带**函数** ToolCall 的回复里，文字一律不由主循环发送，
+记 unsent，从 `new_messages` 尾部剥掉；工具结果回来后，无 ToolCall 的回复才开口（hosted 搜索不当函数工具）。
+- **三层解耦**：`create_subagent`、`@ai_tools(background=True)` 与即时 `register_kanban_task` 的 `ToolReturnPart` 只写永久为真的静态事实（避免污染持久 `history` 或被 FileOS 长卡折叠吞掉规则），并调用 `note_async_dispatch_user` 记录触发用户 ID；
+- **并发屏障与多人合批隔离**：`send_message_by_ai` 与主通道发送按用户维度登记 `sent_user_ids`。等整批并发工具全部执行完、FileOS 折叠完成后，由 `ToolCircuitBreaker.inject_post_return_nudges` 比较 `async_dispatch_uids - sent_user_ids`：若发起人尚未收到本轮回复且非框架回灌轮，向当轮 `UserPromptPart` 注入 `ASYNC_DISPATCH_ACK_NUDGE`（提示角色简短应一声），否则注入 `ASYNC_DISPATCH_SILENCE_NUDGE`（提示 `<SILENCE>`），落盘前由 `_relean_user_turn` 自动剥除；
+- **出图在途标记**：`create_subagent` 目标为 `render_agent` 时置位 `delegated_render + pending_async_delivery`（派发前拒派且无在途时回滚）；内部轻量节点（`memory_curator` / `scheduler_assistant`）同步直跑，其余节点走看板后台。
 **委派并列（2026-09-25）**：同一次模型回复里的多个 `create_subagent` 由运行时一起开工。
 框架不会把一条任务自动拆成多次调用；模型没在这一次里并列发出的，deferred 回执之后
 同 run 再补会被挡住，等回灌再决定自己答还是 `render_agent`。
-HTTP SSE 的 `: ping` 不是开场句。只有图、模型没写字时直接出 attachment，不补固定台词。
+HTTP SSE 的 `: ping` 不是可见台词。只有图、模型没写字时直接出 attachment，不补固定台词。
 
 **状态**：仅 `ToolContext.extra["output_gate"]` → 类型化 `GateBag`（会话重启即丢，无旧键）。
 
@@ -496,7 +500,7 @@ HTTP SSE 的 `: ping` 不是开场句。只有图、模型没写字时直接出 
 > 已整体移除：耗时工具前的告知由 prompt 条款驱动 Agent 自行组织语言，框架不再替 AI 说
 > 固定话（历史上两次硬编码人格台词事故的根治，见 §12.22）。
 
-## 7.13 `send_chat_result` 的文本归一化链（`ai_core/utils.py`）
+## 7.13 `send_chat_result` 的文本归一化链（`ai_core/delivery.py`，`utils.py` 保留契约重导出）
 
 **呈现层**：在主路径 / `send_message_by_ai` 已过 `pre_send_gate`（或 proactive 无反馈通道）之后调用。
 **所有**下发给用户的 AI 文本都经此函数。按序大致为：
@@ -512,9 +516,9 @@ HTTP SSE 的 `: ping` 不是开场句。只有图、模型没写字时直接出 
 > ...914411529 早柚"狂飙 + 刷 markdown"）。此工具原来是**裸 `bot.send(MessageSegment.text)`**，
 > 绕过整条归一化——弱模型把它当**回复通道**一轮连发 3-4 条，`**加粗**` / 研报排版 / emoji 原样
 > 刷进群，且刚加的"长 markdown 出图"对它一次不生效。双修：① 文本改走 `send_chat_result(...,
-> ooc_check=False)`（入口已 `tool_gate_feedback` = `pre_send_gate(channel=tool)`，此处只做呈现），媒体
+> ooc_check=False)`（入口已 `pre_send_gate(channel="tool")`，此处只做呈现），媒体
 > 仍 `bot.send`；② 加 `PER_TURN_SEND_MESSAGE_LIMIT`（=2）单轮节流（与 `scheduler.py`
-> `add_once_task` 同构，key=`(session_id, turn_id)`，`gs_agent` finally `clear_turn_send_throttle`），
+> `schedule_task` 同构，key=`(session_id, turn_id)`，`gs_agent` finally `clear_turn_send_throttle`），
 > 超限直接拒发并提示"改用正文输出"。回归锁 `tests/test_send_message_by_ai_guard.py`。
 
 > 🧹 **内部资源句柄不许泄漏给用户——且要"补发"而非"留断链"**（`_resolve_and_deliver_leaked_handles`，
@@ -536,12 +540,12 @@ HTTP SSE 的 `: ping` 不是开场句。只有图、模型没写字时直接出 
 > 时，把未剥 markdown 的 `md_source` 交给 `render_agent` 出一张信息卡；没启用、或没交出图片，
 > 才用 `render_md_to_bytes`。兜底图样式在 `markdown_dark.css`：近黑底、奶油色标题、金色小节，
 > 列表用横线分隔，不画左侧色条。两路都失败则**优雅降级**回拆条。判定**刻意保守**（`_should_render_markdown_image`）：
-> 须够长（`markdown_image_min_chars`，默认 400）+ 拆分后 ≥3 段 + 含明确结构信号——**表格 / ≥2 个
+> 须够长（`_MARKDOWN_IMAGE_MIN_CHARS=400`）+ 拆分后 ≥3 段 + 含明确结构信号——**表格 / ≥2 个
 > ATX 标题 / ≥2 个整行粗体小标题（`**一、xxx**`）/ 编号列表 ≥2 项 / 无序列表 ≥3 项 / 水平线且 ≥1 标题**。
 > （agent 研报常用 `**粗体小标题** + 编号建议` 而非 markdown 表格 / `#` 标题，故一并纳入——否则像
 > session ...644256 药明康德那条会被拆成 ~8 段。）**纯口语连发短句、单段短文、代码块**都不命中
 > （代码块要可复制，保留文本行为）。OOC 兜底命中时（`clean_text` 已被替换成短兜底文本）也不出图。
-> 阈值 / 宽度 / 开关见 `ai_config`（`OutputRendering` 分组）。回归锁同下。
+> 总开关见 `ai_config.render_long_markdown_as_image`（最小字数 400 与最大宽度 760 已内置为常量）。回归锁同下。
 
 > 🔴 **尖括号协议（2026-08）**。仅 `<SILENCE>` / `<meme:…>` 合法。
 > - **`<br>`**：非法 → gate 打回；sanitize 漏网时落成 `\n`。

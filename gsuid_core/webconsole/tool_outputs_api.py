@@ -18,9 +18,11 @@ from gsuid_core.utils.path_safety import PathEscapeError, ensure_under_any
 from gsuid_core.webconsole.app_app import app
 from gsuid_core.webconsole.web_api import require_auth
 from gsuid_core.ai_core.planning.workspace import ARTIFACT_ROOT
-from gsuid_core.ai_core.planning.tool_output_index import delete_tool_output_index
-from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
-from gsuid_core.ai_core.planning.tool_output_protocol import load_payload_text
+from gsuid_core.ai_core.planning.tool_output_store import (
+    AIToolOutputRecord,
+    load_payload_text,
+    delete_tool_output_index,
+)
 
 from ._api_tags import TOOL_OUTPUTS
 
@@ -147,7 +149,7 @@ async def download_tool_output_raw(
         except PathEscapeError:
             return {
                 "status": 1,
-                "msg": t("msg.webconsole.tool_output.file_not_found"),
+                "msg": t("msg.webconsole.artifact.file_not_found"),
                 "data": None,
             }
         if p.exists() and p.is_file():
@@ -158,7 +160,7 @@ async def download_tool_output_raw(
             )
         return {
             "status": 1,
-            "msg": t("msg.webconsole.tool_output.file_not_found"),
+            "msg": t("msg.webconsole.artifact.file_not_found"),
             "data": None,
         }
     if rec.payload_inline is not None:

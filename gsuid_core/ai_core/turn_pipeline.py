@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import TYPE_CHECKING, List, Tuple, Optional, Sequence
+from typing import TYPE_CHECKING, Tuple, Optional, Sequence
 from datetime import datetime, timezone
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -20,22 +20,18 @@ from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.const import ERROR_QUOTA_EXHAUSTED
-from gsuid_core.ai_core.utils import (
+from gsuid_core.ai_core.delivery import send_chat_result
+from gsuid_core.ai_core.quota_guard import quota_breaker
+from gsuid_core.ai_core.agent_errors import (
     NO_RESULT_TEXT,
     ERROR_RESULT_PREFIX,
-    send_chat_result,
-    is_silence_marker,
     classify_error_type,
     sanitize_error_for_user,
     notify_master_of_agent_error,
     notify_master_of_budget_block,
 )
-from gsuid_core.ai_core.models import PendingImage
-from gsuid_core.message_history import get_history_manager
-from gsuid_core.ai_core.quota_guard import quota_breaker
 from gsuid_core.ai_core.control.lines import MSG_SECTION_HEAD
-from gsuid_core.ai_core.history_format import compose_group_history
-from gsuid_core.message_history.manager import MessageRecord
+from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.persona.settings import persona_name_from_event
 
 if TYPE_CHECKING:
@@ -186,94 +182,9 @@ def current_time_line(now: datetime | None = None) -> str:
 
 
 def stamp_current_time(user_messages: Sequence[UserContent], now: datetime | None = None) -> None:
-    """把精确时间钉在本轮发言块末尾（摘要之后、动态上下文之前）。
-
-    **只进 user 侧**：每轮变化的内容进 system 会让 provider 前缀缓存每轮失效。
-    ``now`` 只接受调用方显式传入的时钟（评测 ``clock_at``）；禁止从用户原文解析。
-    """
+    """把精确时间钉在本轮发言块末尾（摘要之后、动态上下文之前）。"""
     if isinstance(user_messages, list) and user_messages and isinstance(user_messages[0], str):
         user_messages[0] += f"\n{current_time_line(now)}"
-
-
-def extract_pending_unread_images(
-    event: Event,
-    read_image_ids: set[str],
-    *,
-    window_seconds: float = 180.0,
-    max_images: int = 3,
-) -> list[PendingImage]:
-    """提取同说话人在上次 AI 回复之后（<=180s）发出的挂起未读图片。"""
-    if not event.user_id:
-        return []
-    records = get_history_manager().get_history(event, limit=20)
-    if not records:
-        return []
-    now_ts = time.time()
-    pending: list[PendingImage] = []
-    search_records = records[:-1] if len(records) > 1 else []
-    for rec in reversed(search_records):
-        if rec.role == "assistant":
-            break
-        if now_ts - rec.timestamp > window_seconds:
-            break
-        if rec.role == "user" and str(rec.user_id) == str(event.user_id):
-            img_ids: list[str] = []
-            if rec.metadata and "image_id_list" in rec.metadata:
-                val = rec.metadata["image_id_list"]
-                if isinstance(val, list):
-                    img_ids.extend(str(x) for x in val if x)
-            elif rec.metadata and "image_id" in rec.metadata:
-                val = rec.metadata["image_id"]
-                if val:
-                    img_ids.append(str(val))
-            for iid in img_ids:
-                if iid and iid not in read_image_ids and not any(p.img_id == iid for p in pending):
-                    t_str = datetime.fromtimestamp(rec.timestamp).strftime("%H:%M:%S")
-                    desc = (rec.content or "").strip()[:80] or "图片"
-                    pending.append(PendingImage(img_id=iid, text=desc, time_str=t_str))
-                    if len(pending) >= max_images:
-                        break
-        if len(pending) >= max_images:
-            break
-    pending.reverse()
-    return pending
-
-
-def build_private_history_block(event: Event, *, is_cold_session: bool = False) -> str:
-    """私聊在冷启动时按需回灌近 8 条私聊记录。"""
-    if event.group_id or not is_cold_session:
-        return ""
-    raw = get_history_manager().get_history(event)
-    records = raw[:-1] if raw else []
-    if not records:
-        return ""
-    from gsuid_core.ai_core.history_format import format_private_recent_history
-
-    return format_private_recent_history(records[-8:])
-
-
-def build_group_history_block(event: Event, *, is_cold_session: bool = False) -> str:
-    """群聊 IM 历史块；私聊在冷启动时按需回灌近 8 条私聊记录。"""
-    if not event.group_id:
-        return build_private_history_block(event, is_cold_session=is_cold_session)
-
-    raw = get_history_manager().get_history(event)
-    records = raw[:-1] if raw else []
-    if not records:
-        return ""
-    nickname: Optional[str] = None
-    if event.sender and "nickname" in event.sender:
-        nick = event.sender["nickname"]
-        if isinstance(nick, str) and nick.strip():
-            nickname = nick.strip()
-    block = compose_group_history(
-        records,
-        current_user_id=str(event.user_id),
-        current_user_name=nickname,
-    )
-    if block:
-        logger.debug(t("log.ai.gscore_historical", p0=len(records)))
-    return block
 
 
 def classify_run_result(chat_result: str) -> Tuple[str, bool, bool]:
@@ -320,7 +231,8 @@ async def deliver_run_result(
             logger.info(t("log.ai.gscore_fallback_suppressed_repeat"))
         else:
             try:
-                await send_chat_result(bot, user_facing, ev=event, extra_metadata=turn_reply_metadata(event))
+                err_meta: dict[str, object] = {**turn_reply_metadata(event), "skip_ai_history": True}
+                await send_chat_result(bot, user_facing, ev=event, extra_metadata=err_meta)
             except Exception as e:
                 logger.warning(t("log.ai.gscore_sanitized_fallback", e=e))
         await notify_master_of_agent_error(
@@ -399,38 +311,6 @@ def prev_turn_used_tools(
         if seen >= max_assistant_turns:
             break
     return False
-
-
-def prior_turns_from_agent_history(history: Sequence[ModelMessage], query: str) -> List[str]:
-    """从 agent.history 抽出同用户先验（评测把请求 history 灌进 session 后用）。"""
-    from pydantic_ai.messages import ModelRequest, UserPromptPart
-
-    texts: List[str] = []
-    for msg in history:
-        if not isinstance(msg, ModelRequest):
-            continue
-        for part in msg.parts:
-            if isinstance(part, UserPromptPart) and isinstance(part.content, str) and part.content.strip():
-                texts.append(part.content)
-    if texts and texts[-1].strip() == query.strip():
-        texts = texts[:-1]
-    return texts[-4:]
-
-
-def prior_user_turns_for_intent(event: Event, query: str) -> Tuple[List[str], List[MessageRecord]]:
-    """意图分类的同用户先验。返回 ``(prior_turns, 本轮取到的历史)``。
-
-    handler 已把本轮用户句入库，prior 须去掉与 query 相同的末条，否则分类器会把
-    当前句当成「上一轮也这么说」的证据。
-    """
-    from gsuid_core.ai_core.classifier.mode_classifier import collect_prior_user_turns
-
-    history_manager = get_history_manager()
-    records = history_manager.get_history(event, limit=30)
-    prior = collect_prior_user_turns(records, str(event.user_id), max_turns=5)
-    if prior and prior[-1].strip() == query.strip():
-        prior = prior[:-1]
-    return prior[-4:], records
 
 
 def stale_request(

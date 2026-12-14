@@ -3,19 +3,33 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, TypeVar, Sequence
+from datetime import datetime, timezone
 
 from gsuid_core.ai_core.memory.retrieval.types import Episode, MemoryEventCue
 from gsuid_core.ai_core.memory.retrieval.event_time import (
-    order_topic_span,
+    effective_event_at,
     query_only_item_cap,
     temporal_search_query,
 )
 
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.memory.database.models import AIMemEdge
+
+_SampleT = TypeVar("_SampleT")
+
+
+def sample_equidistant(items: Sequence[_SampleT], cap: int) -> list[_SampleT]:
+    """按序列长度等距抽样至多 ``cap`` 项，保留首尾覆盖。"""
+    if cap <= 0 or not items:
+        return []
+    if len(items) <= cap:
+        return list(items)
+    step = (len(items) - 1) / max(1, cap - 1)
+    return [items[i] for i in sorted({int(round(j * step)) for j in range(cap)}) if 0 <= i < len(items)]
+
 
 def _topic_query(query: str) -> str:
-    span = order_topic_span(query)
-    if span:
-        return span
     topic = temporal_search_query(query)
     return topic if topic else (query or "").strip()
 
@@ -27,7 +41,8 @@ def session_aggregate_score(hits: list[float]) -> float:
 
 
 def _content_tokens(ep: Episode) -> set[str]:
-    from gsuid_core.ai_core.memory.retrieval.lexical import query_tokens, _speaker_stripped
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import _speaker_stripped
 
     raw = _speaker_stripped(ep["content"] or "")
     return {t.lower() for t in query_tokens(raw) if len(t) >= 4}
@@ -53,8 +68,8 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     """按 session 轮询取词面不重复的 turn，避免第一段套话占满 N 栏。"""
     if cap <= 0 or not episodes:
         return []
-    from gsuid_core.ai_core.memory.retrieval.lexical import (
-        _assistant_turn,
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import (
         _skip_order_noise,
         _speaker_stripped,
     )
@@ -62,7 +77,7 @@ def chrono_diverse_episodes(episodes: list[Episode], cap: int) -> list[Episode]:
     clean: list[Episode] = []
     seen: set[str] = set()
     for ep in sorted(episodes, key=lambda e: str(e["valid_at"] if "valid_at" in e else "")):
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         raw = _speaker_stripped(ep["content"] or "")
         if _skip_order_noise(raw):
@@ -246,13 +261,13 @@ async def recall_thread_candidates(
             if sid not in keep:
                 keep.append(sid)
     per_sess = max(8, cap_n * 2)
-    from gsuid_core.ai_core.memory.retrieval.lexical import _assistant_turn
+    from gsuid_core.ai_core.memory.privacy import is_assistant_episode
 
     rows = await AIMemEpisode.list_by_sessions(keep, limit=8000)
     by_sid: dict[str, list[Episode]] = {}
     for row in rows:
         ep = _episode_typed(row)
-        if _assistant_turn(ep["content"] or ""):
+        if is_assistant_episode(ep["content"] or ""):
             continue
         sid = ep["session_id"] if "session_id" in ep else ""
         if not sid:
@@ -267,7 +282,7 @@ async def recall_thread_candidates(
             eid = ep["id"] if "id" in ep else ""
             if eid and eid in have:
                 continue
-            if _assistant_turn(ep["content"] or ""):
+            if is_assistant_episode(ep["content"] or ""):
                 continue
             if eid:
                 have.add(eid)
@@ -299,25 +314,32 @@ async def recall_span_threads(
     if not query or not scope_keys:
         return [], []
     from gsuid_core.ai_core.memory.database.models import AIMemEdge, AIMemThread, AIMemEpisode
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_tokens
 
     threads: list[AIMemThread] = []
     for sk in scope_keys:
-        threads.extend(await AIMemThread.list_by_scope(sk, limit=80))
+        found = await AIMemThread.list_by_scope(sk, limit=80)
+        threads.extend(found)
     episodes: list[Episode] = []
     cues: list[MemoryEventCue] = []
     if threads:
-        terms = {tok.lower() for tok in _topic_query(query).split() if tok.strip()}
+        raw_terms = query_tokens(_topic_query(query))
+        terms = {tok.lower() for tok in raw_terms if tok.strip()}
         matched = [
             th
             for th in threads
-            if not terms or any(term in f"{th.title} {' '.join(th.aliases)}".lower() for term in terms)
+            if not terms or any(term in f"{th.title} {' '.join(th.aliases)} {th.summary}".lower() for term in terms)
         ]
-        if not matched:
-            matched = threads[:4]
+        if matched:
+            from gsuid_core.ai_core.memory.privacy import utc_timestamp
+
+            matched.sort(key=lambda th: (th.status != "archived", utc_timestamp(th.last_at) or 0.0), reverse=True)
+        else:
+            live = [th for th in threads if th.status != "archived"]
+            matched = live[:4] if live else threads[:4]
         for th in matched[:6]:
             milestones = await AIMemEdge.list_thread_milestones(th.scope_key, th.id, limit=120, ascending=True)
             for edge in milestones:
-                stamp = edge.event_at or edge.valid_at
                 cues.append(
                     {
                         "summary": edge.fact,
@@ -326,24 +348,28 @@ async def recall_span_threads(
                         "turn_episode_id": edge.source_episode_id or "",
                         "thread_id": th.id,
                         "source": "milestone",
+                        "scope_key": edge.scope_key,
+                        "source_id": edge.source_entity_id or "",
+                        "target_id": edge.target_entity_id or "",
                     }
                 )
                 if not edge.source_episode_id:
                     continue
                 row = await AIMemEpisode.get_one(edge.source_episode_id)
                 if row is not None:
-                    episodes.append(
-                        {
-                            "id": row.id,
-                            "content": row.content,
-                            "valid_at": str(stamp or row.valid_at),
-                            "scope_key": row.scope_key,
-                            "embedding": [],
-                            "session_id": row.session_id or "",
-                            "thread_id": row.thread_id or "",
-                            "turn_index": row.turn_index,
-                        }
-                    )
+                    ep_item: Episode = {
+                        "id": row.id,
+                        "content": row.content,
+                        "valid_at": str(row.valid_at),
+                        "scope_key": row.scope_key,
+                        "embedding": [],
+                        "session_id": row.session_id or "",
+                        "thread_id": row.thread_id or "",
+                        "turn_index": row.turn_index,
+                    }
+                    if edge.event_at is not None:
+                        ep_item["event_at"] = edge.event_at.strftime("%Y-%m-%d")
+                    episodes.append(ep_item)
     sample = await recall_thread_candidates(query, scope_keys)
     if sample:
         seen = {e["id"] for e in episodes if "id" in e}
@@ -359,5 +385,100 @@ async def recall_span_threads(
 
         episodes = await user_episodes_chrono_sample(user_id=user_id, group_id=group_id)
     if episodes:
-        episodes.sort(key=lambda e: e["valid_at"])
+        episodes.sort(key=effective_event_at)
     return episodes, cues
+
+
+def format_utc_local_day(
+    dt: datetime | None,
+    *,
+    fmt: str = "%Y-%m-%d",
+    preserve_midnight: bool = False,
+) -> str:
+    """将库内 naive/aware UTC 时间转为本地时区日期串；纯零点日历日期按需保留原日。"""
+    if dt is None:
+        return ""
+    if (
+        preserve_midnight
+        and dt.tzinfo is None
+        and dt.hour == 0
+        and dt.minute == 0
+        and dt.second == 0
+        and dt.microsecond == 0
+    ):
+        return dt.strftime(fmt)
+    utc_dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    return utc_dt.astimezone().strftime(fmt)
+
+
+def filter_dm_thread_edges(
+    edges: Sequence[AIMemEdge],
+    *,
+    user_entity_ids: frozenset[str],
+    user_scope: str = "",
+) -> list[AIMemEdge]:
+    """私聊读群故事线时仅保留连接本人实体的事实边，防同群他人事实泄露。"""
+    out: list[AIMemEdge] = []
+    for edge in edges:
+        sk = edge.scope_key or ""
+        if user_scope and sk == user_scope:
+            out.append(edge)
+        elif sk.startswith("group:"):
+            if edge.source_entity_id in user_entity_ids or edge.target_entity_id in user_entity_ids:
+                out.append(edge)
+        else:
+            out.append(edge)
+    return out
+
+
+def edge_state_tag(resolution_state: str) -> str:
+    """非 active 事实边的统一存疑/矛盾前缀；active 与未知态返回空。"""
+    from gsuid_core.ai_core.control.lines import MEMORY_RUMOR_DENIED_TAG, MEMORY_RUMOR_UNCONFIRMED_TAG
+
+    if resolution_state == "staging":
+        return MEMORY_RUMOR_UNCONFIRMED_TAG
+    if resolution_state == "contradicted":
+        return MEMORY_RUMOR_DENIED_TAG
+    return ""
+
+
+def compose_thread_summary(
+    summary: str,
+    *,
+    milestones: Sequence[AIMemEdge] = (),
+    fallback_facts: Sequence[AIMemEdge] = (),
+    episode_count: int = 0,
+    max_chars: int = 220,
+) -> str:
+    """合成故事线摘要：优先原摘要+里程碑；空摘要用里程碑或关联事实边兜底。非 active 边带存疑/矛盾前缀。"""
+    base = " ".join((summary or "").split()).strip()
+    ms_parts: list[str] = []
+    for edge in milestones:
+        fact = " ".join((edge.fact or "").split()).strip()
+        if not fact:
+            continue
+        if edge.event_at is not None:
+            stamp = format_utc_local_day(edge.event_at, fmt="%m-%d", preserve_midnight=True)
+        else:
+            stamp = format_utc_local_day(edge.valid_at, fmt="%m-%d")
+        tagged = f"{edge_state_tag(edge.resolution_state)}{fact}"
+        ms_parts.append(f"[{stamp}]{tagged}" if stamp else tagged)
+    if not base:
+        if ms_parts:
+            base = "；".join(ms_parts)
+            ms_parts = []
+        else:
+            fb_parts = [
+                f"{edge_state_tag(e.resolution_state)}{fact}"
+                for e in fallback_facts
+                if (fact := " ".join((e.fact or "").split()).strip())
+            ]
+            if fb_parts:
+                base = "；".join(fb_parts)
+    if base and ms_parts:
+        joined_ms = "；".join(ms_parts)
+        if joined_ms not in base:
+            return f"{base}｜里程碑: {joined_ms}"[:max_chars]
+    if base:
+        return base[:max_chars]
+    return f"共 {episode_count} 条记录"

@@ -1,14 +1,11 @@
 import sys
 from typing import Any, Dict, List, Type
 from pathlib import Path
+from collections.abc import Callable
 
 from pydantic import BaseModel
 
 from gsuid_core.utils.database.models import (
-    GsBind,
-    GsPush,
-    GsUser,
-    GsCache,
     CoreUser,
     CoreGroup,
     Subscribe,
@@ -67,6 +64,32 @@ class Site:
                 self._registered = {**front, **back}
 
         return admin_cls[0]
+
+    def unregister_plugin_admins(
+        self,
+        plugin_name: str,
+        belongs_fn: Callable[[object], bool],
+    ) -> int:
+        removed_count = 0
+        for page_key in (plugin_name, f"{plugin_name}.py"):
+            removed_admins = self.plugins_page.pop(page_key, None)
+            if removed_admins:
+                removed_count += len(removed_admins)
+        for key in list(self.plugins_page):
+            entries = self.plugins_page[key]
+            kept = [cls for cls in entries if not belongs_fn(cls)]
+            diff = len(entries) - len(kept)
+            if diff:
+                removed_count += diff
+                if kept:
+                    self.plugins_page[key] = kept
+                else:
+                    self.plugins_page.pop(key, None)
+        stale_registered = [cls for cls in self._registered if belongs_fn(cls)]
+        for cls in stale_registered:
+            self._registered.pop(cls, None)
+        removed_count += len(stale_registered)
+        return removed_count
 
 
 class SubscribeAdmin(GsAdminModel):
@@ -135,49 +158,61 @@ class GroupDatabase(GsAdminModel):
     model = CoreGroup
 
 
-class CKAdmin(GsAdminModel):
-    pk_name = "id"
-    page_schema = PageSchema(
-        label="CK管理",
-        icon="fa fa-database",
-    )  # type: ignore
-
-    # 配置管理模型
-    model = GsUser
-
-
-class PushAdmin(GsAdminModel):
-    pk_name = "id"
-    page_schema = PageSchema(
-        label="推送管理",
-        icon="fa fa-bullhorn",
-    )  # type: ignore
-
-    # 配置管理模型
-    model = GsPush
-
-
-class CacheAdmin(GsAdminModel):
-    pk_name = "id"
-    page_schema = PageSchema(
-        label="缓存管理",
-        icon="fa fa-recycle",
-    )  # type: ignore
-
-    # 配置管理模型
-    model = GsCache
-
-
-class BindAdmin(GsAdminModel):
-    pk_name = "id"
-    page_schema = PageSchema(
-        label="绑定管理",
-        icon="fa fa-users",
-    )  # type: ignore
-
-    # 配置管理模型
-    model = GsBind
-
-
 # 创建site实例 - 用于插件注册管理类
 site = Site()
+
+_LEGACY_MIHOYO_ADMINS: dict[str, type[GsAdminModel]] | None = None
+_MIHOYO_ADMIN_NAMES = frozenset({"CKAdmin", "PushAdmin", "CacheAdmin", "BindAdmin"})
+
+
+def get_legacy_mihoyo_admins() -> dict[str, type[GsAdminModel]]:
+    """惰性构造 30 天兼容期米哈游 Admin 类，避免启动期急切导入米家表模型。"""
+    global _LEGACY_MIHOYO_ADMINS
+    if _LEGACY_MIHOYO_ADMINS is None:
+        from gsuid_core.utils.database._legacy_mihoyo_models import (
+            GsBind,
+            GsPush,
+            GsUser,
+            GsCache,
+        )
+
+        class _CKAdmin(GsAdminModel):
+            pk_name = "id"
+            page_schema = PageSchema(label="CK管理", icon="fa fa-database")
+            model = GsUser
+
+        class _PushAdmin(GsAdminModel):
+            pk_name = "id"
+            page_schema = PageSchema(label="推送管理", icon="fa fa-bullhorn")
+            model = GsPush
+
+        class _CacheAdmin(GsAdminModel):
+            pk_name = "id"
+            page_schema = PageSchema(label="缓存管理", icon="fa fa-recycle")
+            model = GsCache
+
+        class _BindAdmin(GsAdminModel):
+            pk_name = "id"
+            page_schema = PageSchema(label="绑定管理", icon="fa fa-users")
+            model = GsBind
+
+        _LEGACY_MIHOYO_ADMINS = {
+            "CKAdmin": _CKAdmin,
+            "PushAdmin": _PushAdmin,
+            "CacheAdmin": _CacheAdmin,
+            "BindAdmin": _BindAdmin,
+        }
+    return _LEGACY_MIHOYO_ADMINS
+
+
+def __getattr__(name: str) -> object:
+    if name not in _MIHOYO_ADMIN_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from gsuid_core.utils._mihoyo_compat import resolve_mihoyo_symbol
+
+    return resolve_mihoyo_symbol(
+        __name__,
+        name,
+        f"core_mihoyo.api.{name}",
+        lambda: get_legacy_mihoyo_admins()[name],
+    )

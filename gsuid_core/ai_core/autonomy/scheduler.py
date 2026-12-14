@@ -6,22 +6,7 @@ import asyncio
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
-from gsuid_core.ai_core.autonomy.codec import dump_fact, dump_steps, dump_str_list
-from gsuid_core.ai_core.autonomy.gates import (
-    FAIL_BACKOFF_SECONDS,
-    FIRST_DELAY_MAX_SECONDS,
-    FIRST_DELAY_MIN_SECONDS,
-    gate_reason,
-    autonomy_is_due,
-    should_skip_model,
-)
-from gsuid_core.ai_core.persona.config import (
-    AUTONOMY_MODE,
-    normalize_ai_modes,
-    read_autonomy_runtime,
-    is_within_active_hours,
-    persona_config_manager,
-)
+from gsuid_core.ai_core.persona.config import persona_config_manager
 from gsuid_core.ai_core.autonomy.models import (
     FactPack,
     DriveKind,
@@ -30,17 +15,46 @@ from gsuid_core.ai_core.autonomy.models import (
     DeliveryDecision,
     AutonomyStepTrace,
     ObservationDigest,
+    dump_fact,
+    dump_steps,
+    dump_str_list,
 )
-from gsuid_core.ai_core.autonomy.runner import run_autonomy_agent
+from gsuid_core.ai_core.autonomy.runner import (
+    FAIL_BACKOFF_SECONDS,
+    FIRST_DELAY_MAX_SECONDS,
+    FIRST_DELAY_MIN_SECONDS,
+    gate_reason,
+    autonomy_is_due,
+    should_skip_model,
+    run_autonomy_agent,
+)
 from gsuid_core.ai_core.autonomy.select import render_digest, pins_from_digest
 from gsuid_core.ai_core.database.models import AIAutonomyActivity
 from gsuid_core.ai_core.persona.persona import Persona
-from gsuid_core.ai_core.autonomy.dispatch import STAGE_TTL_SECONDS, stage_text, route_delivery
+from gsuid_core.ai_core.proactive.policy import check_target_rate_and_gap
+from gsuid_core.ai_core.autonomy.delivery import (
+    STAGE_TTL_SECONDS,
+    stage_text,
+    fact_summary,
+    parse_footer,
+    extract_facts,
+    route_delivery,
+    output_is_failed,
+    take_is_grounded,
+    output_is_skipped,
+)
 from gsuid_core.ai_core.autonomy.observer import build_observation
-from gsuid_core.ai_core.autonomy.verifier import fact_summary, parse_footer, extract_facts, output_is_failed
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.ai_core.prompt_group.store import render_prompt
-from gsuid_core.ai_core.heartbeat.dispatcher import get_dispatcher, make_target_key
+from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
+from gsuid_core.ai_core.persona.config_rules import (
+    AUTONOMY_MODE,
+    is_persona_enabled,
+    normalize_ai_modes,
+    read_autonomy_runtime,
+    is_within_active_hours,
+)
+from gsuid_core.ai_core.proactive.dispatcher import get_dispatcher, make_target_key
 
 _JOB_ID = "ai_autonomy_tick"
 # 主动发言额度不进人格页，和巡检共用同一条频率账。
@@ -141,6 +155,8 @@ class AutonomyScheduler:
         return first
 
     async def run_persona(self, persona_name: str, *, force: bool) -> str:
+        if is_persona_frozen(persona_name):
+            return "resetting"
         reason = await self._blocked(persona_name, force=force)
         if reason:
             logger.info(t("log.ai.autonomy_tick_skip", persona_name=persona_name, reason=reason))
@@ -166,17 +182,19 @@ class AutonomyScheduler:
             return "rest"
         logger.info(t("log.ai.autonomy_run_start", persona_name=persona_name))
         card = await Persona(persona_name).load_content()
+        role = render_prompt(persona_name, "role_playing_start").strip()
         guide = render_prompt(persona_name, "autonomy_system_guide")
+        persona_block = f"{role}\n{card}" if role else card
+        # 规划轮需输出 6 行尾块，不附 framework_core 避免其 <SILENCE> 指令冲突。
+        autonomy_system = f"{persona_block}\n\n{guide}"
         report = await run_autonomy_agent(
             digest,
-            system_prompt=f"{card}\n\n{guide}",
+            system_prompt=autonomy_system,
             user_prompt=render_digest(digest, now=now),
         )
         parsed = parse_footer(report.text)
         facts = extract_facts(report.steps)
-        from gsuid_core.ai_core.persona.config import read_drive_traits
         from gsuid_core.ai_core.persona.presence import record_offscreen
-        from gsuid_core.ai_core.autonomy.verifier import take_is_grounded
         from gsuid_core.ai_core.autonomy.micro_arc import (
             prune_arcs,
             advance_arc,
@@ -187,6 +205,7 @@ class AutonomyScheduler:
         )
         from gsuid_core.ai_core.persona.homeostasis import touch_topic, load_homeostasis, save_homeostasis
         from gsuid_core.ai_core.interaction_scaffold import is_persistent_style_rule
+        from gsuid_core.ai_core.persona.config_rules import read_drive_traits
 
         decision = route_delivery(
             _plan(
@@ -207,6 +226,7 @@ class AutonomyScheduler:
             step.tool_name == "send_message_by_ai"
             and not step.is_error
             and not output_is_failed(step.output_text)
+            and not output_is_skipped(step.output_text)
             and step.output_text.strip().startswith("已成功向")
             for step in report.steps
         )
@@ -261,9 +281,25 @@ class AutonomyScheduler:
             if parsed.drive == "care_user":
                 from gsuid_core.ai_core.control.lines import OFFSCREEN_CARE_GENERIC
 
-                await record_offscreen(persona_name, OFFSCREEN_CARE_GENERIC, now)
+                care_scope = f"private:{pin.user_id}" if (pin is not None and pin.user_id) else "self"
+                care_uid = pin.user_id if pin is not None else ""
+                await record_offscreen(persona_name, OFFSCREEN_CARE_GENERIC, now, scope=care_scope, user_id=care_uid)
             elif take or parsed.fact:
-                await record_offscreen(persona_name, (take or parsed.fact)[:45], now)
+                off_scope = "self"
+                off_uid = ""
+                if pin is not None and pin.group_id:
+                    off_scope = str(pin.group_id)
+                    off_uid = pin.user_id or ""
+                elif pin is not None and pin.user_id:
+                    off_scope = f"private:{pin.user_id}"
+                    off_uid = pin.user_id
+                await record_offscreen(
+                    persona_name,
+                    (take or parsed.fact)[:45],
+                    now,
+                    scope=off_scope,
+                    user_id=off_uid,
+                )
             if mode == "staged_merge" and pin is not None and (parsed.fact or take):
                 get_dispatcher().stage_merge_context(
                     make_target_key(pin.group_id, pin.user_id or None),
@@ -290,6 +326,22 @@ class AutonomyScheduler:
         if facts.has_substantive_outcome and decision.drive != "rest":
             memo = f"{take}（{parsed.fact[:120]}）" if (_arc_ready and take) else decision.summary
             await _remember(persona_name, digest, pin, memo, facts, activity_id)
+        await _record_autonomy_journal(
+            persona_name=persona_name,
+            raw_text=report.text,
+            steps=report.steps,
+            spoken_text=parsed.spoken_text,
+            topic=parsed.topic,
+            fact=parsed.fact,
+            take=take,
+            decision=decision,
+            facts=facts,
+            pin=pin,
+            mode=mode,
+            tool_sent=tool_sent,
+            last_sent_group_id=report.last_sent_group_id,
+            last_sent_user_id=report.last_sent_user_id,
+        )
         self._advance(persona_name)
         logger.info(
             t(
@@ -311,14 +363,13 @@ class AutonomyScheduler:
         mode_list = (
             normalize_ai_modes([item for item in modes if isinstance(item, str)]) if isinstance(modes, list) else []
         )
-        scope = config.get_config("scope").data
         within = is_within_active_hours(list(runtime.active_hours), runtime.timezone)
         due = force or await self.due_at(persona_name) is not None
         enabled = ai_config.get_config("enable").data
         return gate_reason(
             ai_enabled=bool(enabled) if isinstance(enabled, bool) else False,
             mode_on=AUTONOMY_MODE in mode_list,
-            scope_enabled=scope != "disabled",
+            scope_enabled=is_persona_enabled(config),
             within_hours=within,
             chat_busy=interactive_llm_in_use() or has_pending_interactive_deliveries(),
             due=due,
@@ -359,11 +410,16 @@ def _plan(
     quota: set[str] = set()
     gap: set[str] = set()
     for key in _keys(care, groups):
-        if not dispatcher.should_suppress_by_rate(
-            key, max_per_hour=hour_cap, max_per_day=day_cap, persona_name=digest.persona_name
-        ):
+        gap_blocked, rate_blocked = check_target_rate_and_gap(
+            dispatcher,
+            key,
+            persona_name=digest.persona_name,
+            max_per_hour=hour_cap,
+            max_per_day=day_cap,
+        )
+        if not rate_blocked:
             quota.add(key)
-        if dispatcher.should_suppress_heartbeat(key):
+        if gap_blocked:
             gap.add(key)
     runtime = read_autonomy_runtime(persona_config_manager.get_config(digest.persona_name))
     within = is_within_active_hours(list(runtime.active_hours), runtime.timezone)
@@ -439,33 +495,25 @@ def _pin_for_tool_send(digest: ObservationDigest, user_id: str, group_id: str) -
     )
 
 
-async def _emit(pin: DeliveryPin, message: str, persona_name: str, source_group_id: str = "") -> bool:
-    from gsuid_core.models import Event
-    from gsuid_core.ai_core.proactive.emitter import emit_proactive_message
+_shutdown_registered = False
 
-    if not message.strip():
-        return False
-    bot_id = pin.bot_id or "Bot"
-    event = Event(
-        bot_id=bot_id,
-        real_bot_id=bot_id,
-        bot_self_id=pin.bot_self_id,
-        user_id=pin.user_id,
-        user_pm=6,
-        user_type="group" if pin.group_id else "direct",
-        group_id=pin.group_id,
-        WS_BOT_ID=pin.ws_bot_id or None,
-    )
-    return await emit_proactive_message(
-        event,
-        message.strip()[:400],
-        source="autonomy",
-        trigger_reason=f"{persona_name} 自主行动",
-        suppress_when_heartbeat_recent=True,
-        at_user_id=pin.user_id if (pin.group_id and pin.user_id) else None,
-        persona_name=persona_name,
-        source_group_id=source_group_id or pin.group_id or "",
-    )
+
+async def stop_autonomy() -> None:
+    await autonomy_scheduler.stop()
+
+
+async def init_autonomy() -> None:
+    """启动自主行动调度器、登记关闭钩子并同步已有磁盘笔记。"""
+    global _shutdown_registered
+    from gsuid_core.server import on_core_shutdown
+    from gsuid_core.ai_core.autonomy.tools import sync_persona_artifacts
+
+    if not _shutdown_registered:
+        on_core_shutdown(stop_autonomy)
+        _shutdown_registered = True
+    await autonomy_scheduler.start()
+    for persona_name in persona_config_manager.get_all_configs():
+        await sync_persona_artifacts(persona_name)
 
 
 async def _remember(
@@ -476,7 +524,7 @@ async def _remember(
     facts: FactPack,
     activity_id: int,
 ) -> None:
-    from gsuid_core.ai_core.memory.scope import self_scope_key
+    from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key, self_scope_key
     from gsuid_core.ai_core.cognition.types import CogKind
     from gsuid_core.ai_core.cognition.remember import MemoryWrite, remember
 
@@ -490,12 +538,22 @@ async def _remember(
         summary = obs[:500]
     if not summary:
         return
+    if pin is not None and pin.group_id:
+        note_scope = make_scope_key(ScopeType.GROUP, str(pin.group_id))
+        note_owner = pin.user_id or ""
+    elif pin is not None and pin.user_id:
+        note_scope = make_scope_key(ScopeType.USER_GLOBAL, str(pin.user_id))
+        note_owner = str(pin.user_id)
+    else:
+        note_scope = self_scope_key(bot_self, persona_name)
+        note_owner = ""
     ref = f"autonomy:{activity_id}" if activity_id else f"autonomy:{persona_name}:{int(time.time())}"
     await remember(
         MemoryWrite(
             kind=CogKind.SELF_NOTE,
             ref=ref,
-            scope_key=self_scope_key(bot_self, persona_name),
+            scope_key=note_scope,
+            owner_user_id=note_owner,
             title=f"{persona_name} 自主行动",
             summary=summary,
             source="autonomy",
@@ -541,3 +599,156 @@ async def _store(
 
 def _empty_facts() -> FactPack:
     return FactPack([], [], [], False)
+
+
+def _extract_note_handles_from_steps(persona_name: str, steps: list[AutonomyStepTrace]) -> list[str]:
+    """提取本轮自主行动成功调用 artifact_put 产出的全部 note: 句柄（去重保序，最新在前）。"""
+    import re as _re
+    import json as _json
+
+    from gsuid_core.ai_core.autonomy.tools import safe_filename
+
+    out_handle_re = _re.compile(r"(?:句柄\s*[:：]\s*)(note:[^\s）)]+)")
+    found: list[str] = []
+    for step in reversed(steps):
+        if step.tool_name != "artifact_put" or step.is_error or output_is_failed(step.output_text):
+            continue
+        m_out = out_handle_re.search(step.output_text or "")
+        if m_out is not None:
+            hid = m_out.group(1).strip()
+            if hid and hid not in found:
+                found.append(hid)
+            continue
+        raw_args = step.args_summary.strip()
+        if not raw_args:
+            continue
+        try:
+            parsed_args = _json.loads(raw_args)
+        except _json.JSONDecodeError:
+            continue
+        if isinstance(parsed_args, dict):
+            title_val = ""
+            if "title" in parsed_args and isinstance(parsed_args["title"], str) and parsed_args["title"].strip():
+                title_val = parsed_args["title"].strip()
+            elif (
+                "summary" in parsed_args and isinstance(parsed_args["summary"], str) and parsed_args["summary"].strip()
+            ):
+                title_val = parsed_args["summary"].strip()
+            if title_val:
+                stem = safe_filename(title_val).removesuffix(".txt")
+                if stem:
+                    hid = f"note:{persona_name}:{stem}"
+                    if hid not in found:
+                        found.append(hid)
+    return found
+
+
+async def _record_autonomy_journal(
+    *,
+    persona_name: str,
+    raw_text: str,
+    steps: list[AutonomyStepTrace],
+    spoken_text: str,
+    topic: str,
+    fact: str,
+    take: str,
+    decision: DeliveryDecision,
+    facts: FactPack,
+    pin: DeliveryPin | None,
+    mode: str,
+    tool_sent: bool,
+    last_sent_group_id: str,
+    last_sent_user_id: str = "",
+) -> None:
+    """在 parse_footer 之后写入干净的自主探索手账，杜绝 DRIVE: 协议行、429 报错与私聊关怀泄漏。"""
+    from datetime import datetime as _dt
+
+    from gsuid_core.ai_core.agent_errors import is_agent_error_text
+    from gsuid_core.ai_core.journal.manager import record_journal_entry
+    from gsuid_core.ai_core.journal.storage import JournalEntry
+    from gsuid_core.ai_core.journal.sanitizer import is_rejected_journal_body, sanitize_journal_summary
+
+    if not raw_text or not raw_text.strip() or is_agent_error_text(raw_text):
+        return
+    if decision.drive == "rest" and not facts.has_substantive_outcome and not tool_sent:
+        return
+
+    gid = ""
+    if tool_sent and last_sent_group_id:
+        gid = last_sent_group_id
+    elif mode in ("immediate_push", "staged_merge") and pin is not None and pin.group_id:
+        gid = pin.group_id
+
+    target_uid = last_sent_user_id or (pin.user_id if pin is not None and pin.user_id else "")
+    note_hids = _extract_note_handles_from_steps(persona_name, steps)
+    note_hid = note_hids[0] if note_hids else ""
+
+    # 无论群聊还是私聊关怀，先把本轮所有笔记回写至准确 scope，绝不滞留在 self:*
+    if note_hids and (gid or target_uid):
+        from gsuid_core.pool import to_thread
+        from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key
+        from gsuid_core.ai_core.autonomy.tools import stamp_note_scope_header
+        from gsuid_core.ai_core.cognition.nodes import AICogNode
+        from gsuid_core.ai_core.cognition.types import CogKind
+
+        re_scope = make_scope_key(ScopeType.GROUP, gid) if gid else make_scope_key(ScopeType.USER_GLOBAL, target_uid)
+        for nhid in note_hids:
+            parts = nhid.split(":", 2)
+            if len(parts) == 3 and parts[0] == "note":
+                note_ref = f"autonomy_note:{parts[1]}:{parts[2]}"
+                await to_thread(stamp_note_scope_header)(parts[1], parts[2], re_scope, target_uid)
+                await AICogNode.upsert(
+                    kind=CogKind.SELF_NOTE,
+                    ref=note_ref,
+                    scope_key=re_scope,
+                    owner_user_id=target_uid,
+                )
+
+    # 私聊主动关怀强制落盘到 users/{uid}.md；无明确 uid 时拒绝写手账，严禁落入 self.md
+    is_private_care = (
+        (tool_sent and not last_sent_group_id and bool(last_sent_user_id))
+        or (pin is not None and bool(pin.user_id) and not pin.group_id)
+        or (decision.drive == "care_user" and not gid)
+    )
+    clean_uid = target_uid.strip()
+    if is_private_care:
+        if not clean_uid:
+            return
+        gid = ""
+
+    candidates: list[str] = []
+    if spoken_text and not is_rejected_journal_body(spoken_text):
+        candidates.append(spoken_text)
+    if fact:
+        prefix = f"关注「{topic}」：{fact}" if topic and topic not in fact else fact
+        combined = f"{prefix}；{take}" if take and take not in prefix else prefix
+        candidates.append(combined)
+    elif take:
+        candidates.append(take)
+    if decision.summary:
+        candidates.append(decision.summary)
+
+    clean_summary = ""
+    for cand in candidates:
+        if is_rejected_journal_body(cand):
+            continue
+        cleaned = sanitize_journal_summary(cand, max_chars=110)
+        if cleaned:
+            clean_summary = cleaned
+            break
+    if not clean_summary:
+        return
+
+    entry_requested_by = clean_uid if (is_private_care or (gid and clean_uid)) else ""
+    now_dt = _dt.now()
+    entry = JournalEntry(
+        timestamp=now_dt.timestamp(),
+        date_str=now_dt.strftime("%Y-%m-%d"),
+        time_str=now_dt.strftime("%H:%M"),
+        tag="自主探索",
+        summary=clean_summary,
+        handle_id=note_hid,
+        group_id=gid,
+        requested_by=entry_requested_by,
+    )
+    await record_journal_entry(entry, target_personas=[persona_name])

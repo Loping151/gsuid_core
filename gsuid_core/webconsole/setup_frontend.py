@@ -38,6 +38,7 @@ def _import_webconsole_apis() -> None:
         git_update_api,
         http_trace_api,
         core_config_api,
+        github_auth_api,
         plugin_icon_api,
         plugin_page_api,
         # 会话管理（消息记录）：段渲染 / 实时推送 / 置顶备注拉黑
@@ -71,9 +72,13 @@ def _import_webconsole_apis() -> None:
         workspace_api,
         # Agent 套件槽位 / Hook 总线 / 关系温度的只读治理
         agent_kits_api,
+        # 评测收件箱批次（仅 LOCAL_TEST_MODE 挂载）
+        eval_inbox_api,
         mcp_config_api,
         # MCP 广场（ModelScope 市场 + logo 本地代理）
         mcp_market_api,
+        # CNB 表情包市场（目录浏览 / 预览代理 / 单分支安装 / 人格挂载）
+        meme_store_api,
         agent_debug_api,
         state_store_api,
         prompt_group_api,
@@ -81,6 +86,8 @@ def _import_webconsole_apis() -> None:
         ai_statistics_api,
         ai_memory_eval_api,
         ai_performance_api,
+        # 按任务覆盖模型（任务配置页高级面板）
+        ai_task_models_api,
         knowledge_base_api,
         ai_session_logs_api,
         # 运维诊断中心（Bot/Session/触发回放/配置快照等）

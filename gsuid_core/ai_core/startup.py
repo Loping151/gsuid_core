@@ -16,7 +16,6 @@
 
 import time
 import asyncio
-from enum import StrEnum
 from typing import Optional
 
 # 必须在此导入关系温度表迁移模块，确保在 @on_core_start_before 阻塞阶段执行。
@@ -52,6 +51,12 @@ async def _init_persona_scope_migration():
     from gsuid_core.ai_core.migrations.persona_scope_v1 import migrate_legacy_persona_scopes
 
     await migrate_legacy_persona_scopes()
+
+
+async def _init_cross_group_isolation_migration():
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import migrate_cross_group_isolation
+
+    await migrate_cross_group_isolation()
 
 
 async def _init_scheduled_task():
@@ -112,12 +117,28 @@ async def _init_statistics():
 
 
 async def _init_autonomy() -> None:
-    from gsuid_core.ai_core.autonomy.startup import init_autonomy
+    from gsuid_core.ai_core.autonomy.scheduler import init_autonomy
 
     await init_autonomy()
 
 
+async def _init_journal() -> None:
+    from gsuid_core.ai_core.configs.ai_config import ai_config
+
+    if not ai_config.get_config("enable").data:
+        return
+    from gsuid_core.ai_core.journal.dream import init_journal_scheduler
+
+    await init_journal_scheduler()
+
+
 async def _init_mcp_server():
+    from gsuid_core.ai_core.configs.ai_config import ai_config, mcp_server_config
+
+    if not ai_config.get_config("enable").data:
+        return
+    if not mcp_server_config.get_config("enable_mcp_server").data:
+        return
     from gsuid_core.ai_core.mcp.server import init_mcp_server
 
     await init_mcp_server()
@@ -134,15 +155,15 @@ async def _init_favor_decay():
     from gsuid_core.aps import scheduler
     from gsuid_core.ai_core.database import UserFavorability
     from gsuid_core.ai_core.configs.ai_config import ai_config
+    from gsuid_core.ai_core.relationship.engine import FAVOR_IDLE_DAYS, FAVOR_DAILY_DECAY
 
     async def _job() -> None:
         if not ai_config.get_config("enable").data:
             return
-        step = int(ai_config.get_config("favor_daily_decay").data)
+        step = FAVOR_DAILY_DECAY
         if step <= 0:
             return
-        idle_days = int(ai_config.get_config("favor_idle_days").data)
-        idle_before = int(_time.time()) - idle_days * 86400
+        idle_before = int(_time.time()) - FAVOR_IDLE_DAYS * 86400
         n = await UserFavorability.decay_idle_toward_neutral(step, idle_before)
         if n:
             logger.info(t("log.ai.userfavorability_daily_favorability_decay", n=n, step=step))
@@ -173,23 +194,13 @@ async def _init_agent_kits():
 
 
 async def _init_command_exec():
-    from gsuid_core.ai_core.command_exec.startup import init_command_exec
+    from gsuid_core.ai_core.command_exec import init_command_exec
 
     await init_command_exec()
 
 
-class AICoreInitPhase(StrEnum):
-    IDLE = "idle"
-    INITIALIZING = "initializing"
-    READY = "ready"
-    DEGRADED = "degraded"
-    DISABLED = "disabled"
-    FAILED = "failed"
-
-
 _AI_CORE_READY = False
 _AI_CORE_INITIALIZING = False
-_AI_CORE_PHASE: AICoreInitPhase = AICoreInitPhase.IDLE
 _AI_CORE_READY_EVENT: Optional[asyncio.Event] = None
 
 
@@ -198,23 +209,6 @@ def _get_ready_event() -> asyncio.Event:
     if _AI_CORE_READY_EVENT is None:
         _AI_CORE_READY_EVENT = asyncio.Event()
     return _AI_CORE_READY_EVENT
-
-
-def get_ai_core_init_phase() -> AICoreInitPhase:
-    """返回 AI 核心当前生命周期阶段。"""
-    if _AI_CORE_INITIALIZING:
-        return AICoreInitPhase.INITIALIZING
-    if not _AI_CORE_READY:
-        if _AI_CORE_PHASE == AICoreInitPhase.FAILED:
-            return AICoreInitPhase.FAILED
-        return AICoreInitPhase.IDLE
-    if _AI_CORE_PHASE in (
-        AICoreInitPhase.READY,
-        AICoreInitPhase.DEGRADED,
-        AICoreInitPhase.DISABLED,
-    ):
-        return _AI_CORE_PHASE
-    return AICoreInitPhase.READY
 
 
 def is_ai_core_ready() -> bool:
@@ -240,21 +234,39 @@ async def wait_ai_core_ready(timeout: float = 300.0) -> bool:
         return False
 
 
-# AI 各子系统按依赖拓扑顺序初始化（RAG 优先，MCP Server 靠后）。
+async def _init_sparse_bm25_migration() -> None:
+    from gsuid_core.ai_core.migrations.sparse_bm25_v1 import migrate_sparse_bm25_vectors
+
+    await migrate_sparse_bm25_vectors()
+
+
+async def _init_plugin_ai_registers() -> None:
+    from gsuid_core.ai_core.skills import register_builtin_core_skills
+    from gsuid_core.ai_core.register import run_ai_register_hooks
+
+    register_builtin_core_skills()
+    await run_ai_register_hooks()
+
+
+# AI 各子系统按依赖拓扑顺序初始化（先跑插件 AI 延迟注册，再同步 RAG，MCP Server 靠后）。
 _INIT_STEPS = [
     # 套件最先装：只挂 hook，却决定整条 loop 有没有情绪/关系/记忆/工具装配
     ("Agent 套件", _init_agent_kits),
+    ("插件 AI 延迟注册", _init_plugin_ai_registers),
     ("RAG", _init_rag),
     ("Persona", _init_persona),
     ("多人格隔离迁移", _init_persona_scope_migration),
+    ("跨群隐私隔离无损迁移", _init_cross_group_isolation_migration),
     ("审批中心", _init_approval),
     ("定时任务", _init_scheduled_task),
     ("长任务编排", _init_planning),
     ("Memory", _init_memory),
     ("MCP 工具", _init_mcp_tools),
     ("Meme", _init_meme),
+    ("BM25 稀疏向量迁移", _init_sparse_bm25_migration),
     ("统计", _init_statistics),
     ("自主行动", _init_autonomy),
+    ("生活手账", _init_journal),
     ("MCP Server", _init_mcp_server),
     ("命令执行", _init_command_exec),
 ]
@@ -263,7 +275,7 @@ _INIT_STEPS = [
 @on_core_start
 async def init_ai_core():
     """AI 核心统一初始化（后台执行，不阻塞 WS 启动）。"""
-    global _AI_CORE_READY, _AI_CORE_INITIALIZING, _AI_CORE_PHASE
+    global _AI_CORE_READY, _AI_CORE_INITIALIZING
 
     # 防并发初始化：状态判断与 _AI_CORE_INITIALIZING 之间无 await，保证原子置位。
     # 避免双流水线并发写 Qdrant 产生文件锁冲突。
@@ -277,14 +289,12 @@ async def init_ai_core():
     if not enable_ai:
         _AI_CORE_READY = True
         _AI_CORE_INITIALIZING = False
-        _AI_CORE_PHASE = AICoreInitPhase.DISABLED
         _get_ready_event().set()
         logger.info(t("log.ai.core_init_skip_import_ai_master"))
         return
 
     _AI_CORE_READY = False
     _AI_CORE_INITIALIZING = True
-    _AI_CORE_PHASE = AICoreInitPhase.INITIALIZING
     _get_ready_event().clear()
     start = time.time()
     logger.info(t("log.ai.ai_core_background_initialization_start"))
@@ -297,7 +307,6 @@ async def init_ai_core():
     except Exception as e:
         logger.exception(t("log.ai.core_init_fail_import_ai_heavy", e=e))
         _AI_CORE_INITIALIZING = False
-        _AI_CORE_PHASE = AICoreInitPhase.FAILED
         _get_ready_event().set()
         return
 
@@ -340,7 +349,6 @@ async def init_ai_core():
     finally:
         _AI_CORE_READY = True
         _AI_CORE_INITIALIZING = False
-        _AI_CORE_PHASE = AICoreInitPhase.DEGRADED if init_failed else AICoreInitPhase.READY
         _get_ready_event().set()
         # 挂载不进 _INIT_STEPS：READY 之后后台跑，失败不得把就绪改回 false。
         try:
@@ -376,9 +384,28 @@ async def close_qdrant_client_on_shutdown() -> None:
 @on_core_shutdown
 async def close_monty_pool_on_shutdown() -> None:
     """关掉代码沙箱的 worker 进程。没人用过 ``run_code`` 时池子不存在。"""
+    import sys
+
+    if "gsuid_core.ai_core.monty_exec" not in sys.modules:
+        return
     from gsuid_core.ai_core.monty_exec import close_monty_pool
 
     await close_monty_pool()
+
+
+@on_core_shutdown(priority=-10)
+async def cancel_background_tools_on_shutdown() -> None:
+    """框架关闭时先于会话落盘取消在途后台长耗时工具与审批续作，避免关机挂起或孤儿协程。"""
+    import sys
+
+    if "gsuid_core.ai_core.background_tools" in sys.modules:
+        from gsuid_core.ai_core.background_tools import shutdown_background_tools
+
+        await shutdown_background_tools()
+    if "gsuid_core.ai_core.approval.center" in sys.modules:
+        from gsuid_core.ai_core.approval.center import shutdown_approval_tasks
+
+        await shutdown_approval_tasks()
 
 
 @on_core_shutdown
@@ -398,3 +425,25 @@ async def flush_ai_sessions_on_shutdown() -> None:
             logger.info(t("log.ai.aisessionlogger_shutdown_persisted_closed", closed=closed))
     except Exception as e:  # noqa: BLE001
         logger.exception(t("log.ai.aisessionlogger_shutdown_persistence", e=e))
+
+
+@on_core_shutdown
+async def stop_journal_scheduler_on_shutdown() -> None:
+    """框架关闭时停止生活手账每小时定时整理任务。"""
+    try:
+        from gsuid_core.ai_core.journal.dream import stop_journal_scheduler
+
+        await stop_journal_scheduler()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(t("log.ai.journal_compact_fail", persona_name="system", e=e))
+
+
+@on_core_shutdown
+async def drain_artifact_index_tasks_on_shutdown() -> None:
+    """关闭前收敛在途产物索引任务；须在 priority=100 的 Qdrant close 之前跑完。"""
+    try:
+        from gsuid_core.ai_core.planning.workspace import drain_pending_index_tasks
+
+        await drain_pending_index_tasks()
+    except Exception as e:  # noqa: BLE001
+        logger.debug(t("log.ai.artifact_index_drain_fail", e=e))

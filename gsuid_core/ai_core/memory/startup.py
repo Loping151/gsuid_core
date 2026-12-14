@@ -4,6 +4,7 @@
 前置条件：rag/base.py 的 init_embedding_model() 必须已执行。
 """
 
+import os
 from typing import TYPE_CHECKING, Optional
 from collections.abc import Collection
 
@@ -69,6 +70,31 @@ async def init_memory_system():
         logger.error(t("log.memory.initialize_qdrant_collection", e=e))
         return
 
+    # 2.5 v2.1 无损存量纠偏（秒级纯 SQLite 原位修复 + Core 就绪后后台低优补向量）
+    try:
+        from gsuid_core.ai_core.migrations.memory_nondestructive_v2_1 import migrate_memory_nondestructive_v2_1
+
+        await migrate_memory_nondestructive_v2_1()
+    except Exception as e:
+        logger.warning(t("log.memory.v2_1_migration_fail", e=e))
+
+    # 2.6 无损清理存量撞人设群称呼与误标 msg_id 假人实体
+    try:
+        from gsuid_core.ai_core.migrations.memory_alias_cleanup_v1 import migrate_memory_alias_cleanup_v1
+
+        await migrate_memory_alias_cleanup_v1()
+    except Exception as e:
+        logger.warning(t("log.memory.alias_cleanup_fail", e=e))
+
+    # 2.7 存量实体开放标签接地、膨胀摘要压缩与边向量富化（仅开启记忆时后台限速执行，零阻塞）
+    if ai_config.get_config("enable_memory").data:
+        try:
+            from gsuid_core.ai_core.migrations.memory_entity_grounding_v1 import migrate_memory_entity_grounding_v1
+
+            await migrate_memory_entity_grounding_v1(spawn_background=True)
+        except Exception as e:
+            logger.warning(t("log.memory.grounding_migration_fail", e=e))
+
     # 3. 启动 IngestionWorker 后台任务（主事件循环上的 task，LLM 调用为
     # await 网络 I/O 不阻塞循环；独立线程双循环架构曾因跨循环取消击穿主循环，已废弃）
     global _ingestion_worker
@@ -76,10 +102,15 @@ async def init_memory_system():
         logger.info(t("log.memory.ingestionworker_exists_skipping_duplicate"))
     else:
         try:
+            from .config import memory_config
             from .ingestion.worker import IngestionWorker
 
-            _ingestion_worker = IngestionWorker()
-            _ingestion_worker.start()
+            _sem_override = os.getenv("GSUID_MEMORY_LLM_SEMAPHORE", "").strip()
+            if _sem_override.isascii() and _sem_override.isdigit():
+                memory_config.llm_semaphore_limit = max(1, min(32, int(_sem_override)))
+            worker = IngestionWorker()
+            worker.start()
+            _ingestion_worker = worker
             logger.info(t("log.memory.task_ingestionworker_background_started"))
         except Exception as e:
             logger.error(t("log.memory.start_ingestionworker", e=e))
@@ -130,9 +161,9 @@ def get_ingestion_worker():
     return _ingestion_worker
 
 
-def get_ingestion_worker_or_none() -> Optional["IngestionWorker"]:
-    """检索/观察热路径用：worker 未启动时返回 None，不打 warning。"""
-    return _ingestion_worker
+def is_ingestion_worker_ready() -> bool:
+    """只读就绪检查，供评测轮询使用，未初始化时不打印 warning。"""
+    return _ingestion_worker is not None and _ingestion_worker.is_ready
 
 
 def peek_ingestion_buffers(scope_keys: Collection[str]) -> list["ObservationRecord"]:
@@ -144,10 +175,23 @@ def peek_ingestion_buffers(scope_keys: Collection[str]) -> list["ObservationReco
 
 @on_core_shutdown(priority=20)
 async def shutdown_memory_system():
-    """关闭记忆系统后台摄入任务。
+    """关闭记忆系统后台摄入与迁移任务。
 
-    priority=20 保证在数据库引擎 dispose 之前完成关闭前的最后一次 flush。
+    priority=20 保证在数据库引擎 dispose 之前完成取消/flush。
     """
+    try:
+        from gsuid_core.ai_core.migrations.memory_entity_grounding_v1 import stop_grounding_migration
+
+        await stop_grounding_migration()
+    except Exception as e:
+        logger.warning(t("log.memory.grounding_migration_fail", e=e))
+    try:
+        from gsuid_core.ai_core.migrations.memory_nondestructive_v2_1 import stop_v2_1_backfill
+
+        await stop_v2_1_backfill()
+    except Exception as e:
+        logger.warning(t("log.memory.v2_1_vector_backfill_fail", e=e))
+
     global _ingestion_worker
     if _ingestion_worker is None:
         return

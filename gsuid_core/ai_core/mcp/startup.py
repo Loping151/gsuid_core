@@ -5,8 +5,12 @@ MCP 工具启动注册模块
 真正调用工具时才建立连接。清单为空时启动跳过；控制台单独注册才会去连。
 """
 
+from __future__ import annotations
+
+import asyncio
 import inspect
-from typing import Any, Dict, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, Literal, Callable, Optional, TypedDict
+from dataclasses import dataclass
 
 from pydantic_ai import RunContext
 from pydantic_ai.tools import Tool
@@ -16,13 +20,16 @@ from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.server import on_core_shutdown
 from gsuid_core.ai_core.models import ToolBase, ToolContext
-from gsuid_core.ai_core.mcp.client import MCPClient
 from gsuid_core.ai_core.mcp.config_manager import (
     MCPConfig,
     MCPToolDefinition,
     mcp_config_manager,
     input_schema_to_parameters,
 )
+
+if TYPE_CHECKING:
+    from gsuid_core.ai_core.register import CheckFunc
+    from gsuid_core.ai_core.mcp.client import MCPClient
 
 # 延迟导入 _TOOL_REGISTRY 避免循环依赖。
 
@@ -182,6 +189,7 @@ def _input_schema_from_json_schema(raw: object) -> JsonSchemaObject:
 
 
 def _make_mcp_client(config: MCPConfig, creds: Optional[Dict[str, str]] = None) -> MCPClient:
+    from gsuid_core.ai_core.mcp.client import MCPClient
     from gsuid_core.ai_core.mcp.credential_store import render_client_kwargs
 
     kwargs = render_client_kwargs(config, creds)
@@ -197,12 +205,22 @@ def _make_mcp_client(config: MCPConfig, creds: Optional[Dict[str, str]] = None) 
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ScopeResolution:
+    """private scope 裁决结果；outcome 供证据观测定性（§4.5）。"""
+
+    client: "MCPClient | None"
+    error: "str | None"
+    creds: "Dict[str, str] | None"
+    outcome: Literal["ok", "auth_required", "error"]
+
+
 async def _resolve_scope_client(
     config_id: str,
     config: MCPConfig,
     ev: Optional["Event"],
-) -> "tuple[MCPClient | None, str | None, Dict[str, str] | None]":
-    """裁决 private 执行 scope → (client, 错误/BIND_GUIDE, creds map)。
+) -> ScopeResolution:
+    """裁决 private 执行 scope → client / 错误文案 / creds map / outcome。
 
     发起人本人凭据；未绑/过期→BIND_GUIDE；ev None→按
     allow_autonomous_private 决定（mutating 由调用方先拒）。
@@ -217,8 +235,10 @@ async def _resolve_scope_client(
 
     if ev is None:
         if not config.allow_autonomous_private:
-            return None, "该工具需要用户凭据，且服务未允许无人任务使用共享凭据执行", None
-        return _make_mcp_client(config), None, dict(config.env)
+            return ScopeResolution(
+                None, "该工具需要用户凭据，且服务未允许无人任务使用共享凭据执行", None, "auth_required"
+            )
+        return ScopeResolution(_make_mcp_client(config), None, dict(config.env), "ok")
 
     scope = _user_scope(ev.bot_id, ev.user_id)
     cache_key = _scope_key(config_id, scope)
@@ -226,15 +246,16 @@ async def _resolve_scope_client(
     creds, row = await resolve_user_creds(config_id, ev.bot_id, ev.user_id)
     if creds is None:
         _mcp_clients.pop(cache_key, None)
-        return None, bind_guide_for_tool(config_id), None
+        who = ev.sender["nickname"] if ev.sender and "nickname" in ev.sender else f"用户ID:{ev.user_id}"
+        return ScopeResolution(None, bind_guide_for_tool(config_id, who=who), None, "auth_required")
 
     cached = _mcp_clients.get(cache_key)
     if cached is not None:
-        return cached, None, creds
+        return ScopeResolution(cached, None, creds, "ok")
 
     client = _make_mcp_client(config, creds)
     _mcp_clients[cache_key] = client
-    return client, None, creds
+    return ScopeResolution(client, None, creds, "ok")
 
 
 # 共享 scope 下拒绝的账号指针参数（public 工具不该收这些）
@@ -297,6 +318,9 @@ def _json_schema_type_to_python(json_type: str) -> type:
     return type_map.get(json_type, str)
 
 
+_MCP_CALL_TIMEOUT_S = 60.0
+
+
 def _build_mcp_tool_function(
     client: MCPClient,
     tool_name: str,
@@ -305,6 +329,8 @@ def _build_mcp_tool_function(
     config_id: str = "",
     config: "MCPConfig | None" = None,
     tool_def: "MCPToolDefinition | None" = None,
+    check_func: Optional["CheckFunc"] = None,
+    registered_name: str = "",
 ) -> Any:
     """
     为 MCP 工具动态创建包装函数。
@@ -376,14 +402,46 @@ def _build_mcp_tool_function(
         )
 
     # 创建包装函数
+    health_name = registered_name or tool_name
+
     async def mcp_tool_wrapper(ctx: RunContext[ToolContext], **kwargs: Any) -> str:
-        """MCP 工具包装函数：scope 裁决 → 凭据注入 → mutating 审批 → 调用。"""
+        """MCP 工具包装函数：权限校验 → 健康度熔断 → scope 裁决 → 凭据注入 → mutating 审批 → 超时调用。"""
         from gsuid_core.ai_core.mcp.pii import mask_pii
+        from gsuid_core.ai_core.register import run_tool_check_func
+        from gsuid_core.ai_core.tool_health import (
+            is_tool_frozen,
+            frozen_tool_reply,
+            record_tool_failure,
+            record_tool_success,
+        )
+        from gsuid_core.ai_core.evidence.capture import current_evidence_mark
 
         ev = ctx.deps.ev if ctx.deps is not None else None
+        mark = current_evidence_mark()
+        if mark is not None:
+            mark.service = config_id or client.name
+            mark.mutating = mutating
+            mark.credential_owner = "shared" if exposure != "private" else (ev.user_id if ev is not None else "shared")
+
+        # 0. 权限检查（对齐 @ai_tools check_func，覆盖直调与 call_tool 两条路径）
+        if check_func is not None:
+            is_passed, deny_msg = await run_tool_check_func(check_func, ctx)
+            if not is_passed:
+                if mark is not None:
+                    mark.outcome_hint = "error"
+                return deny_msg
+
+        # 0.5 工具健康度熔断（与 @ai_tools 一致）
+        if is_tool_frozen(health_name):
+            if mark is not None:
+                mark.outcome_hint = "error"
+            need = ev.raw_text or "" if ev is not None else ""
+            return await frozen_tool_reply(health_name, ctx.deps.extra, need)
 
         # mutating + 无人执行体无条件拒（写操作必须有人确认）
         if mutating and ev is None:
+            if mark is not None:
+                mark.outcome_hint = "error"
             return "该工具会修改账号状态，无人任务不允许执行。"
 
         # 1. scope 裁决：private→发起人凭据；public→共享凭据
@@ -391,16 +449,24 @@ def _build_mcp_tool_function(
         scope_creds: "Dict[str, str] | None" = dict(config.env) if config is not None else None
         if exposure == "private":
             if config is None or not config_id:
+                if mark is not None:
+                    mark.outcome_hint = "error"
                 return "MCP 配置缺失，无法执行私有工具。"
-            run_client, err, scope_creds = await _resolve_scope_client(config_id, config, ev)
-            if run_client is None:
-                return err or "需要绑定凭据。"
+            resolution = await _resolve_scope_client(config_id, config, ev)
+            if resolution.client is None:
+                if mark is not None:
+                    mark.outcome_hint = "error" if resolution.outcome == "error" else "auth_required"
+                return resolution.error or "需要绑定凭据。"
+            run_client = resolution.client
+            scope_creds = resolution.creds
 
         # 2. 过滤 None + sensitive_args 掩码（参数不记日志/trace）
         call_args = {k: v for k, v in kwargs.items() if v is not None}
         if exposure == "public" or ev is None:
             pointer_err = _reject_shared_pointer_args(tool_name, call_args)
             if pointer_err is not None:
+                if mark is not None:
+                    mark.outcome_hint = "error"
                 return pointer_err
 
         safe_args_repr = mask_pii(repr(call_args)) if sensitive_args else repr(call_args)
@@ -424,7 +490,10 @@ def _build_mcp_tool_function(
                     if p in scope_creds:
                         inject_args[p] = scope_creds[p]
             try:
-                result = await run_client.call_tool(tool_name, inject_args)
+                result = await asyncio.wait_for(
+                    run_client.call_tool(tool_name, inject_args),
+                    timeout=_MCP_CALL_TIMEOUT_S,
+                )
                 if result.is_error:
                     error_text = result.text
                     logger.warning(
@@ -435,10 +504,22 @@ def _build_mcp_tool_function(
                             error_text=error_text,
                         )
                     )
+                    record_tool_failure(health_name, error_text)
+                    if mark is not None:
+                        mark.outcome_hint = "error"
                     return f"MCP 工具执行失败: {error_text}"
+                record_tool_success(health_name)
                 return result.text
+            except asyncio.TimeoutError:
+                record_tool_failure(health_name, "timeout")
+                if mark is not None:
+                    mark.outcome_hint = "error"
+                return f"⚠️ MCP 工具 {health_name} 执行超时（超过 {int(_MCP_CALL_TIMEOUT_S)} 秒），请稍后重试或换个方式"
             except Exception as e:
                 logger.error(t("log.mcp.mcp_tool_name_call_fail", p0=client.name, tool_name=tool_name, e=e))
+                record_tool_failure(health_name, type(e).__name__)
+                if mark is not None:
+                    mark.outcome_hint = "error"
                 return f"MCP 工具调用异常: {e}"
 
         if mutating:
@@ -461,34 +542,36 @@ def _build_mcp_tool_function(
     return mcp_tool_wrapper
 
 
+def _make_mcp_pm_resolver(config: Optional[MCPConfig], config_id: str, tool_name: str) -> Callable[[], int]:
+    """实时读取 MCP 工具权限要求（支持控制台热改 tool_permissions）。"""
+
+    def _resolve() -> int:
+        live = mcp_config_manager.get_config(config_id) if config_id else None
+        if live is not None:
+            return live.get_tool_required_pm(tool_name)
+        return config.get_tool_required_pm(tool_name) if config is not None else 6
+
+    return _resolve
+
+
 def _build_mcp_check_func(
-    config: MCPConfig,
+    config: Optional[MCPConfig],
     tool_name: str,
-) -> Any:
-    """根据 MCPConfig 的 tool_permissions 为工具生成权限检查函数。
-
-    权限等级与 Event.user_pm 对比：
-    - pm=0: 仅 master 用户
-    - pm=1: superuser 及以上
-    - pm=2: 群主及以上
-    - pm=3: 群管理员及以上
-    - pm=6: 所有用户（默认，不生成检查函数）
-
-    Args:
-        config: MCP 服务器配置
-        tool_name: MCP 工具名称
-
-    Returns:
-        权限检查函数，如果不需要权限检查则返回 None
-    """
-    required_pm = config.get_tool_required_pm(tool_name)
-
-    # required_pm >= 6 表示所有人可用，无需检查
-    if required_pm >= 6:
+    *,
+    pm_resolver: Optional[Callable[[], int]] = None,
+) -> Optional["CheckFunc"]:
+    """根据 MCPConfig 的 tool_permissions 为工具生成实时权限检查函数。"""
+    resolve_pm = pm_resolver or (_make_mcp_pm_resolver(config, "", tool_name) if config is not None else None)
+    if resolve_pm is None:
         return None
 
-    async def _mcp_check_func(ev: Any) -> tuple[bool, str]:
-        """MCP 工具权限检查函数"""
+    async def _mcp_check_func(ev: Optional["Event"]) -> tuple[bool, str]:
+        """MCP 工具实时权限检查函数"""
+        required_pm = resolve_pm()
+        if required_pm >= 6:
+            return True, ""
+        if ev is None:
+            return False, (f"❌ 权限不足：MCP 工具 '{tool_name}' 需要 pm<={required_pm}，当前无用户上下文。")
         if ev.user_pm > required_pm:
             return False, (
                 f"❌ 权限不足：MCP 工具 '{tool_name}' 需要 pm<={required_pm}，当前用户权限等级为 {ev.user_pm}。"
@@ -520,8 +603,10 @@ def _register_mcp_tool(
         config: MCP 服务器配置（用于权限检查）
         covers: 检索短语（服务级描述 + 工具描述首行）
     """
-    # 使用 client.name 作为前缀避免工具名冲突
-    registered_name = f"mcp_{client.name}_{tool_name}"
+    from gsuid_core.ai_core.mcp.node_profile import mcp_plugin_name, mcp_registered_tool_name
+
+    # 生成合法标识符作为注册名，并同步给 Tool 对象保证 find_tool_base 一致
+    registered_name = mcp_registered_tool_name(config_id or client.name, tool_name)
 
     # 检查是否已注册
     tool_registry = _get_tool_registry()
@@ -535,6 +620,19 @@ def _register_mcp_tool(
             if candidate.name == tool_name:
                 tool_def = candidate
                 break
+    # 召回与执行共用同一实时 pm_resolver，确保热改 tool_permissions 两端对称生效
+    pm_resolver = _make_mcp_pm_resolver(config, config_id, tool_name) if (config is not None or config_id) else None
+    required_pm = pm_resolver() if pm_resolver is not None else 6
+    check_func = _build_mcp_check_func(config, tool_name, pm_resolver=pm_resolver)
+    if check_func is not None and required_pm < 6:
+        logger.info(
+            t(
+                "log.mcp.registered_name_permission_check",
+                registered_name=registered_name,
+                p0=required_pm,
+            )
+        )
+
     wrapper_func = _build_mcp_tool_function(
         client,
         tool_name,
@@ -543,41 +641,57 @@ def _register_mcp_tool(
         config_id=config_id,
         config=config,
         tool_def=tool_def,
+        check_func=check_func,
+        registered_name=registered_name,
     )
+    wrapper_func.__name__ = registered_name
 
-    # 根据 tool_permissions 生成权限检查函数
-    check_func = None
-    if config is not None:
-        check_func = _build_mcp_check_func(config, tool_name)
-        if check_func is not None:
-            logger.info(
-                t(
-                    "log.mcp.registered_name_permission_check",
-                    registered_name=registered_name,
-                    p0=config.get_tool_required_pm(tool_name),
-                )
-            )
+    # 创建 PydanticAI Tool 对象（显式对齐注册名，避免裸名导致检索反查断链）
+    tool_obj = Tool(wrapper_func, takes_ctx=True, name=registered_name)
 
-    # 创建 PydanticAI Tool 对象
-    tool_obj = Tool(wrapper_func, takes_ctx=True)
+    cn_name = ""
+    if (
+        config is not None
+        and "chinese_name" in config.market_meta
+        and isinstance(config.market_meta["chinese_name"], str)
+    ):
+        cn_name = config.market_meta["chinese_name"].strip()
+    header = f"[MCP:{client.name}/{cn_name}]" if cn_name and cn_name != client.name else f"[MCP:{client.name}]"
 
     # 创建 ToolBase 并注册
     tool_base = ToolBase(
         name=registered_name,
-        description=f"[MCP:{client.name}] {tool_description}",
-        plugin=f"mcp_{client.name}",
+        description=f"{header} {tool_description}",
+        plugin=mcp_plugin_name(config_id, client.name),
         tool=tool_obj,
         check_func=check_func,
         category=MCP_CATEGORY,
         covers=covers or [],
+        check_in_wrapper=True,
+        pm=required_pm,
+        pm_resolver=pm_resolver,
     )
 
     if MCP_CATEGORY not in tool_registry:
         tool_registry[MCP_CATEGORY] = {}
     tool_registry[MCP_CATEGORY][registered_name] = tool_base
 
+    from gsuid_core.ai_core.evidence.providers import register_private_mcp_service
+
+    if tool_def is not None and tool_def.exposure == "private" and config_id:
+        register_private_mcp_service(config_id)
+
     logger.info(t("log.mcp.register_registered_name", registered_name=registered_name, p0=client.name))
     return registered_name
+
+
+def _note_mcp_service_changed(config_name: str, client_name: str = "") -> None:
+    from gsuid_core.ai_core.register import note_service_changed
+
+    if config_name:
+        note_service_changed(config_name)
+    if client_name and client_name != config_name:
+        note_service_changed(client_name)
 
 
 async def _register_mcp_server(config_id: str, config: MCPConfig) -> list[str]:
@@ -601,22 +715,30 @@ async def _register_mcp_server(config_id: str, config: MCPConfig) -> list[str]:
     # 保存客户端引用（shared scope；用户 scope 客户端按需另建）
     _mcp_clients[_scope_key(config_id, _SHARED_SCOPE)] = client
 
-    # 回写工具清单：重启后按目录直注册，不再依赖此刻可连服务器。
-    ok, save_msg = mcp_config_manager.update_config(
-        config_id,
-        {
-            "tools": [
-                {
-                    "name": tool_info.name,
-                    "description": tool_info.description,
-                    "parameters": input_schema_to_parameters(tool_info.input_schema),
-                }
-                for tool_info in tools
-            ]
-        },
-    )
+    # 回写工具清单（保留已有的 exposure / mutating / credential_params 等分级配置）
+    existing_by_name = {td.name: td for td in config.tools}
+    default_exposure = "private" if (config.env or config.headers) else "public"
+    merged_defs: dict[str, MCPToolDefinition] = {}
+    persisted_tools: list[dict[str, object]] = []
+    for tool_info in tools:
+        old_td = existing_by_name[tool_info.name] if tool_info.name in existing_by_name else None
+        td = MCPToolDefinition(
+            name=tool_info.name,
+            description=tool_info.description,
+            parameters=input_schema_to_parameters(tool_info.input_schema),
+            exposure=old_td.exposure if old_td is not None else default_exposure,
+            mutating=old_td.mutating if old_td is not None else False,
+            sensitive_args=old_td.sensitive_args if old_td is not None else False,
+            credential_params=list(old_td.credential_params) if old_td is not None else [],
+        )
+        merged_defs[tool_info.name] = td
+        persisted_tools.append(td.to_dict())
+    ok, save_msg = mcp_config_manager.update_config(config_id, {"tools": persisted_tools})
     if not ok:
         logger.warning(t("log.mcp.catalog_persist_failed", p0=config.name, p1=save_msg))
+
+    old_sig = [(td.name, td.description) for td in config.tools]
+    new_sig = [(tool_info.name, tool_info.description) for tool_info in tools]
 
     registered_names: list[str] = []
     for tool_info in tools:
@@ -629,32 +751,39 @@ async def _register_mcp_server(config_id: str, config: MCPConfig) -> list[str]:
                     _input_schema_from_json_schema(tool_info.input_schema),
                     config=config,
                     config_id=config_id,
+                    tool_def=merged_defs[tool_info.name],
                     covers=mcp_tool_covers(config, tool_info.description),
                 )
             )
         except Exception as e:
             logger.error(t("log.mcp.fail_register_tool_failed", p0=config.name, p1=tool_info.name, e=e))
 
+    if old_sig != new_sig:
+        _note_mcp_service_changed(config.name, client.name)
+
     return registered_names
 
 
 def _forget_mcp_server(config_id: str) -> int:
     """从注册表摘掉该服务器的工具。不写向量库。"""
+    from gsuid_core.ai_core.mcp.node_profile import mcp_plugin_name
+
     tool_registry = _get_tool_registry()
     if MCP_CATEGORY not in tool_registry:
         return 0
 
     config = mcp_config_manager.get_config(config_id)
     if config is None:
-        client = _mcp_clients.get(_scope_key(config_id, _SHARED_SCOPE))
+        shared_key = _scope_key(config_id, _SHARED_SCOPE)
+        client = _mcp_clients[shared_key] if shared_key in _mcp_clients else None
         server_name = client.name if client is not None else config_id
     else:
         server_name = config.name
 
-    # 按 ToolBase.plugin 精确匹配，避免 "a" 误摘 "a_b" 的工具。
-    plugin_name = f"mcp_{server_name}"
+    # 同时匹配 config_id 与旧服务名，改名或删配置都不会遗留孤儿工具
+    plugin_names = {mcp_plugin_name(config_id, server_name), f"mcp_{server_name}"}
     tools_to_remove = [
-        name for name, tool_base in tool_registry[MCP_CATEGORY].items() if tool_base.plugin == plugin_name
+        name for name, tool_base in tool_registry[MCP_CATEGORY].items() if tool_base.plugin in plugin_names
     ]
 
     for tool_name in tools_to_remove:
@@ -714,7 +843,10 @@ async def unregister_mcp_server(config_id: str) -> int:
     from gsuid_core.ai_core.agent_node import unregister_agent_node
     from gsuid_core.ai_core.mcp.node_profile import mcp_node_id
 
+    cfg = mcp_config_manager.get_config(config_id)
     removed = _forget_mcp_server(config_id)
+    if removed > 0 and cfg is not None:
+        _note_mcp_service_changed(cfg.name)
     unregister_agent_node(mcp_node_id(config_id))
     await _sync_tool_index()
     return removed
@@ -743,17 +875,24 @@ async def register_single_mcp_server(config_id: str) -> tuple[int, str]:
         removed = await unregister_mcp_server(config_id)
         return 0, f"配置 '{config.name}' 已禁用，移除了 {removed} 个旧工具"
 
-    _forget_mcp_server(config_id)
+    removed_prev = _forget_mcp_server(config_id)
 
     if not config.register_as_ai_tools:
         # 不注册工具也不建节点；call_mcp_tool 业务调用不受影响。
+        if removed_prev > 0:
+            _note_mcp_service_changed(config.name)
         unregister_agent_node(mcp_node_id(config_id))
         await _sync_tool_index()
         return 0, f"配置 '{config.name}' 未开启 AI 工具注册"
 
     names: list[str] = []
+    used_catalog = False
     try:
         names = await _register_mcp_server(config_id, config)
+        if not names and config.tools:
+            # 远程握手超时或待用户绑定凭据时，回退已保存的初始工具清单注册
+            names = _register_catalog(config_id, config)
+            used_catalog = bool(names)
     finally:
         await _sync_tool_index()
 
@@ -766,6 +905,8 @@ async def register_single_mcp_server(config_id: str) -> tuple[int, str]:
     else:
         unregister_agent_node(mcp_node_id(config_id))
 
+    if used_catalog:
+        return len(names), f"远程握手未通，已按预设清单注册 {len(names)} 个工具（调用时再连接）"
     return len(names), f"注册完成，共 {len(names)} 个工具"
 
 
@@ -789,6 +930,7 @@ async def register_single_from_catalog(config_id: str) -> tuple[int, str]:
     names = _register_catalog(config_id, config)
     await _sync_tool_index()
     if names:
+        _note_mcp_service_changed(config.name)
         register_agent_node(build_mcp_node(config_id, config, names))
         await _warm_agent_node_index()
         from gsuid_core.ai_core.mcp.profile_generator import schedule_profile_generation

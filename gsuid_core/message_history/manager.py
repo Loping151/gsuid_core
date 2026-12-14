@@ -1,53 +1,135 @@
-"""
-通用消息历史管理器
-
-管理每个 session（群聊/私聊）最近 12 小时的 Bot 消息输入/输出记录。
-超过 12 小时从队头丢掉。本模块不涉及任何 AI 功能。
-
-群聊场景：整个群共享历史记录（不区分用户）
-私聊场景：单独维护用户历史记录
-
-保留边界是 12 小时，不按日历日截断，也不按 token 提前丢掉。
-Token 估算仍用于统计（1 中文字符 ≈ 2 tokens，1 英文单词 ≈ 1.3 tokens）。
-"""
+"""通用消息历史管理器：按群聊/私聊维护最近 12 小时滚动消息记录（与 AI 开关解耦）。"""
 
 from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, List, Tuple, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Mapping, Optional, Sequence
 from itertools import islice
 from threading import Lock
 from collections import deque
-from dataclasses import field, dataclass
+from dataclasses import field, replace, dataclass
 
-from gsuid_core.models import Event, Message
+from gsuid_core.models import NODE_MAX_MEDIA, Event, Message
+from gsuid_core.message_history.link import EventLink, current_outbound
+
+if TYPE_CHECKING:
+    from gsuid_core.bot import _Bot
 
 
-def node_items_to_history(items: List[Message], *, register_media: bool = True) -> List[Dict[str, Any]]:
-    """node 子项序列化为可 JSON 化的 [{type, data}]，供 metadata 存回放。
+_NODE_FALLBACK_LABELS: Dict[str, str] = {"image": "[图片]", "record": "[语音]", "video": "[视频]"}
 
-    只留 http(s) 直链：图片的本地路径原样留着，前端直接显示路径文本；base64 降级为
-    类型占位
+
+def _matches_rm_handle(msg_type: str, value: str) -> bool:
+    from gsuid_core.utils.resource_manager import _AUD_ID_RE, _IMG_ID_RE, _VID_ID_RE
+
+    if msg_type == "image":
+        return bool(_IMG_ID_RE.match(value))
+    if msg_type == "video":
+        return bool(_VID_ID_RE.match(value))
+    if msg_type == "record":
+        return bool(_AUD_ID_RE.match(value))
+    return False
+
+
+def register_node_media(
+    items: Sequence[Message],
+    *,
+    max_items: int = NODE_MAX_MEDIA,
+    group_id: str = "",
+) -> Dict[int, str]:
+    """将展平后的 node 媒体子项登记到 RM，返回 {子项索引: resource_id}。"""
+    from gsuid_core.utils.resource_manager import RM
+
+    registered: Dict[int, str] = {}
+    count = 0
+    for idx, item in enumerate(items):
+        if count >= max_items:
+            break
+        msg_type = item.type or ""
+        if msg_type not in _NODE_FALLBACK_LABELS:
+            continue
+        data = item.data
+        payload: str | bytes
+        if isinstance(data, str):
+            stripped = data.strip()
+            if not stripped:
+                continue
+            if _matches_rm_handle(msg_type, stripped):
+                # 复用已存在的 RM 句柄；若句柄已过期则跳过，绝不把 ID 字符串二次包装成坏句柄
+                if RM.has(stripped, group_id=group_id if msg_type == "image" else ""):
+                    registered[idx] = stripped
+                    count += 1
+                continue
+            payload = stripped
+        elif isinstance(data, bytes):
+            if not data:
+                continue
+            payload = data
+        else:
+            continue
+        if msg_type == "image":
+            registered[idx] = RM.register(payload)
+            count += 1
+        elif msg_type == "video":
+            registered[idx] = RM.register_video(payload)
+            count += 1
+        elif msg_type == "record":
+            registered[idx] = RM.register_audio(payload)
+            count += 1
+    return registered
+
+
+def _find_node_resource(meta: Mapping[str, object], resource_id: str) -> tuple[bool, Optional[str]]:
+    node_list = meta["node"] if "node" in meta else None
+    if not isinstance(node_list, list):
+        return False, None
+    for node_item in node_list:
+        if isinstance(node_item, dict) and "resource_id" in node_item and node_item["resource_id"] == resource_id:
+            cand = node_item["data"] if "data" in node_item else None
+            url = cand if isinstance(cand, str) and cand.startswith(("http://", "https://")) else None
+            return True, url
+    return False, None
+
+
+def node_items_to_history(
+    items: List[Message],
+    *,
+    register_media: bool = True,
+    media_ids: Optional[Dict[int, str]] = None,
+) -> List[Dict[str, object]]:
+    """node 子项序列化为可 JSON 化的 [{type, data, resource_id?}]，供 metadata 存回放。
+
+    优先保留 http(s) 直链与本地路径；已登记 RM 的媒体同时落 resource_id 供 AI 与回查复用。
     """
     from gsuid_core.utils.image.image_tools import normalize_image_for_history
 
-    result: List[Dict[str, Any]] = []
-    for item in items:
+    resolved_ids = media_ids if media_ids is not None else (register_node_media(items) if register_media else {})
+    result: List[Dict[str, object]] = []
+    for idx, item in enumerate(items):
         msg_type = item.type or "unknown"
         data = item.data
-        if msg_type in ("image", "record", "video"):
-            raw = data.strip() if isinstance(data, str) else ""
-            if raw.startswith("link://"):
-                raw = raw[len("link://") :]
+        if msg_type in _NODE_FALLBACK_LABELS:
+            raw = data.strip().removeprefix("link://") if isinstance(data, str) else ""
+            rid = resolved_ids[idx] if idx in resolved_ids else ""
             url = normalize_image_for_history(raw)
+            entry: Dict[str, object]
             if url:
-                result.append({"type": msg_type, "data": url})
-            elif msg_type == "image" and raw and not raw.startswith("base64://"):
-                result.append({"type": "image", "data": raw})
+                entry = {"type": msg_type, "data": url}
+            elif (
+                msg_type == "image"
+                and raw
+                and not raw.startswith(("base64://", "data:"))
+                and not _matches_rm_handle(msg_type, raw)
+            ):
+                entry = {"type": "image", "data": raw}
+            elif rid:
+                entry = {"type": msg_type, "data": f"/api/history/resource/{rid}"}
             else:
-                label = {"image": "[图片]", "record": "[语音]", "video": "[视频]"}.get(msg_type, f"[{msg_type}]")
-                result.append({"type": "text", "data": label})
+                entry = {"type": "text", "data": _NODE_FALLBACK_LABELS[msg_type]}
+            if rid:
+                entry["resource_id"] = rid
+            result.append(entry)
         elif msg_type == "node":
             # normalize_node_items 已把内层 node 展开，残留的只剩超深占位
             continue
@@ -57,19 +139,7 @@ def node_items_to_history(items: List[Message], *, register_media: bool = True) 
 
 
 def _estimate_tokens(text: str) -> int:
-    """快速估算文本的 Token 数量
-
-    使用字符比例法进行快速估算，不需要加载 tiktoken 库：
-    - 中文字符：约 2 tokens/字符
-    - 英文单词：约 1.3 tokens/单词
-    - 标点符号和数字：约 1 token/字符
-
-    Args:
-        text: 要估算的文本
-
-    Returns:
-        估算的 Token 数量
-    """
+    """按字符比例快速估算文本 Token 数量（无需 tiktoken）。"""
     if not text:
         return 0
 
@@ -96,6 +166,7 @@ class MessageRecord:
     user_avatar: Optional[str] = None  # 发送者头像URL
     timestamp: float = field(default_factory=time.time)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    link: Optional[EventLink] = None  # 会话内序号与引用/@边，skip_ai_history 不分配
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
@@ -107,11 +178,14 @@ class MessageRecord:
             "user_avatar": self.user_avatar,
             "timestamp": self.timestamp,
             "metadata": self.metadata,
+            "link": self.link.to_dict() if self.link is not None else None,
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> MessageRecord:
         """从字典创建实例"""
+        link_raw: object = data["link"] if "link" in data else None
+        link = EventLink.from_dict(link_raw) if isinstance(link_raw, dict) else None
         return cls(
             role=data["role"],
             content=data["content"],
@@ -120,6 +194,7 @@ class MessageRecord:
             user_avatar=data.get("user_avatar"),
             timestamp=data.get("timestamp", time.time()),
             metadata=data.get("metadata", {}),
+            link=link,
         )
 
 
@@ -150,6 +225,8 @@ class HistoryManager:
         self._msg_id_cache: Dict[Tuple["Event", str], Optional[MessageRecord]] = {}
         self._command_hit_msg_ids: set[str] = set()
         self._command_hit_queue: deque[str] = deque(maxlen=5000)
+        # 每会话单调事件序号，锁内分配；进程重启从 1 起（内存历史本就为空）
+        self._session_seq: Dict["Event", int] = {}
         self._lock = Lock()
 
     def _get_storage_event(self, event: "Event") -> "Event":
@@ -208,22 +285,67 @@ class HistoryManager:
                 user_avatar=user_avatar,
                 metadata=meta,
             )
-        record = MessageRecord(
-            role=role,
-            content=content,
-            user_id=event.user_id,
-            user_name=user_name,
-            user_avatar=user_avatar,
-            metadata=meta,
-        )
+        # 群聊 user_id 不参与会话标识，存储 key 统一置空；通过 WS_BOT_ID 与 bot_self_id 隔离。
+        storage_event = self._get_storage_event(event)
+
+        # 引用边在锁外先查（find_by_msg_id 自取同一把锁，不能嵌套）
+        reply_to_seq: Optional[int] = None
+        reply_to_author: Optional[str] = None
+        reply_id_str = ""
+        if role == "user":
+            reply_id = meta["reply_id"] if "reply_id" in meta else None
+            if reply_id is not None and str(reply_id).strip():
+                reply_id_str = str(reply_id).strip()
+                quoted = self.find_by_msg_id(storage_event, reply_id_str)
+                if quoted is not None:
+                    if quoted.link is not None:
+                        reply_to_seq = quoted.link.seq
+                    if quoted.role == "assistant" or str(quoted.user_id) == str(event.bot_self_id):
+                        reply_to_author = "self"
+                    else:
+                        reply_to_author = str(quoted.user_id)
+        at_targets: Tuple[str, ...] = ()
+        if role == "user" and "at_list" in meta and isinstance(meta["at_list"], list):
+            seen_targets: set[str] = set()
+            normalized: List[str] = []
+            for item in meta["at_list"]:
+                key = str(item)
+                if key and key not in seen_targets:
+                    seen_targets.add(key)
+                    normalized.append(key)
+            at_targets = tuple(normalized)
+        quote_auto_at = bool(meta["quote_auto_at"]) if "quote_auto_at" in meta else False
+        # 引用出窗时单次前置 @Bot 按 quote_self 降级过 TurnRouter（有意取舍：偶发手打单 @ 仍会由路由判答）
+        if role == "user" and reply_to_author is None and reply_id_str and quote_auto_at and not at_targets:
+            reply_to_author = "self"
+        at_self = bool(meta["at_bot"] if "at_bot" in meta else False) and reply_to_author != "self"
+        binding = current_outbound() if role == "assistant" else None
 
         # 估算新消息的 Token 数
         new_tokens = _estimate_tokens(content)
 
-        # 群聊 user_id 不参与会话标识，存储 key 统一置空；通过 WS_BOT_ID 与 bot_self_id 隔离。
-        storage_event = self._get_storage_event(event)
-
         with self._lock:
+            seq = (self._session_seq[storage_event] if storage_event in self._session_seq else 0) + 1
+            self._session_seq[storage_event] = seq
+            record = MessageRecord(
+                role=role,
+                content=content,
+                user_id=event.user_id,
+                user_name=user_name,
+                user_avatar=user_avatar,
+                metadata=meta,
+                link=EventLink(
+                    seq=seq,
+                    msg_id=str(meta["msg_id"]) if "msg_id" in meta and meta["msg_id"] is not None else "",
+                    reply_to_seq=reply_to_seq,
+                    reply_to_author=reply_to_author,
+                    at_targets=at_targets,
+                    at_self=at_self,
+                    seen_seq=binding.seen_seq if binding is not None else None,
+                    in_reply_to_seqs=binding.in_reply_to_seqs if binding is not None else (),
+                    evidence=binding.evidence if binding is not None else (),
+                ),
+            )
             if storage_event not in self._histories:
                 self._histories[storage_event] = deque()
                 self._session_tokens[storage_event] = 0
@@ -296,21 +418,8 @@ class HistoryManager:
             current -= _estimate_tokens(oldest.content)
         self._session_tokens[storage_event] = current if current > 0 else 0
 
-    def get_history(
-        self,
-        event: "Event",
-        limit: Optional[int] = None,
-    ) -> List[MessageRecord]:
-        """
-        获取指定session的历史记录
-
-        Args:
-            event: Event 事件对象
-            limit: 返回的最大消息数，默认返回全部
-
-        Returns:
-            消息记录列表（按时间顺序）
-        """
+    def get_history(self, event: "Event", limit: Optional[int] = None) -> List[MessageRecord]:
+        """获取指定 session 的历史消息列表（时间正序）。"""
         storage_event = self._get_storage_event(event)
         with self._lock:
             history = self._histories.get(storage_event, deque())
@@ -375,36 +484,50 @@ class HistoryManager:
             return []
         tokens = [tok for tok in re.findall(r"[^\s，。！？、；：,.!?;:]{2,}", q)]
         picked: List[tuple[MessageRecord, float]] = []
+        from gsuid_core.ai_core.memory.privacy import filter_records_for_user
+
+        # 锁内仅拷贝快照，O(N) 过滤与打分移到锁外避免阻塞并发写路径
+        snapshots: List[tuple[bool, str, List[MessageRecord]]] = []
         with self._lock:
             for ev, meta in self._session_metadata.items():
                 bot_meta = str(meta["bot_id"]) if "bot_id" in meta else ev.bot_id
                 if bot_id and bot_meta != bot_id:
                     continue
                 gid_meta = meta["group_id"] if "group_id" in meta else ev.group_id
+                is_group_session = bool(gid_meta or ev.group_id)
                 if group_id:
                     if str(gid_meta or "") != str(group_id):
                         continue
                 else:
-                    if gid_meta or ev.group_id:
-                        continue
-                    uid_meta = str(meta["user_id"]) if "user_id" in meta else ev.user_id
-                    if uid_meta != user_id:
-                        continue
+                    if not is_group_session:
+                        uid_meta = str(meta["user_id"]) if "user_id" in meta else ev.user_id
+                        if uid_meta != user_id:
+                            continue
                 history = self._histories.get(ev)
                 if history is None:
                     continue
-                for rec in history:
-                    body = (rec.content or "").lower()
-                    if not body:
-                        continue
-                    if q in body:
-                        score = 1.0
-                    elif tokens:
-                        score = sum(1 for tok in tokens if tok in body) / len(tokens)
-                    else:
-                        score = 0.0
-                    if score <= 0:
-                        continue
+                gid_str = str(gid_meta or ev.group_id or "")
+                snapshots.append((is_group_session, gid_str, list(history)))
+
+        for is_group_session, gid_str, records_list in snapshots:
+            visible = (
+                filter_records_for_user(records_list, user_id) if (not group_id and is_group_session) else records_list
+            )
+            for rec in visible:
+                body = (rec.content or "").lower()
+                if not body:
+                    continue
+                if q in body:
+                    score = 1.0
+                elif tokens:
+                    score = sum(1 for tok in tokens if tok in body) / len(tokens)
+                else:
+                    score = 0.0
+                if score <= 0:
+                    continue
+                if not group_id and is_group_session and gid_str:
+                    picked.append((replace(rec, content=f"[群:{gid_str}] {rec.content}"), score))
+                else:
                     picked.append((rec, score))
         picked.sort(key=lambda item: item[1], reverse=True)
         return picked[: max(1, limit)]
@@ -415,6 +538,32 @@ class HistoryManager:
         with self._lock:
             history = self._histories.get(storage_event, deque())
             return len(history)
+
+    def head_seq(self, event: "Event") -> int:
+        """会话 A 轨当前已分配的最大 seq；无记录为 0。"""
+        storage_event = self._get_storage_event(event)
+        with self._lock:
+            return self._session_seq[storage_event] if storage_event in self._session_seq else 0
+
+    def records_after(self, event: "Event", seq: int) -> List[MessageRecord]:
+        """取 seq 之后的全部记录（无 link 的旧记录不在其内）。"""
+        storage_event = self._get_storage_event(event)
+        with self._lock:
+            if storage_event not in self._histories:
+                return []
+            history = self._histories[storage_event]
+            return [r for r in history if r.link is not None and r.link.seq > seq]
+
+    def find_by_seq(self, event: "Event", seq: int) -> Optional[MessageRecord]:
+        """按 seq 反查单条记录。"""
+        storage_event = self._get_storage_event(event)
+        with self._lock:
+            if storage_event not in self._histories:
+                return None
+            for record in self._histories[storage_event]:
+                if record.link is not None and record.link.seq == seq:
+                    return record
+            return None
 
     def find_by_msg_id(self, event: "Event", msg_id: str) -> Optional[MessageRecord]:
         """按平台消息 ID 在当前会话滑动窗口中倒序反查单条消息。"""
@@ -451,6 +600,193 @@ class HistoryManager:
                     self._msg_id_cache.pop(k, None)
             self._msg_id_cache[cache_key] = None
         return None
+
+    def attach_msg_id(self, record: MessageRecord, msg_id: str) -> None:
+        """回写出站记录的平台 msg_id，并清掉 _msg_id_cache 中同 ID 的负缓存。"""
+        clean_id = str(msg_id).strip()
+        if not clean_id:
+            return
+        with self._lock:
+            if record.metadata is not None:
+                record.metadata["msg_id"] = clean_id
+                if "msg_id_list" not in record.metadata or not isinstance(record.metadata["msg_id_list"], list):
+                    record.metadata["msg_id_list"] = []
+                m_list = record.metadata["msg_id_list"]
+                if clean_id not in m_list:
+                    m_list.append(clean_id)
+            if record.link is not None and not record.link.msg_id:
+                record.link = replace(record.link, msg_id=clean_id)
+            stale_keys = [k for k, v in self._msg_id_cache.items() if k[1] == clean_id and v is None]
+            for k in stale_keys:
+                del self._msg_id_cache[k]
+
+    @staticmethod
+    def _matches_target(ev_key: "Event", target_type: str, target_id: str) -> bool:
+        if target_type == "direct":
+            return ev_key.user_type == "direct" and str(ev_key.user_id or "") == target_id
+        return ev_key.user_type != "direct" and str(ev_key.group_id or "") == target_id
+
+    @staticmethod
+    def _meta_last_access(meta: Dict[str, object]) -> float:
+        raw = meta["last_access"] if "last_access" in meta else 0.0
+        return float(raw) if isinstance(raw, (int, float)) else 0.0
+
+    def resolve_session_identity(
+        self,
+        *,
+        ws_bot_id: Optional[str],
+        bot_id: str,
+        target_type: str,
+        target_id: Optional[str],
+    ) -> Tuple[str, str]:
+        """出站缺少 bot_self_id 时，从活跃会话反查真实 (bot_id, bot_self_id)。"""
+        if not target_id:
+            return bot_id, ""
+        tid = str(target_id)
+        best_rank, best_pair = (-1, -1.0), (bot_id, "")
+        with self._lock:
+            for ev_key, meta in self._session_metadata.items():
+                cand_self = str(ev_key.bot_self_id or "").strip()
+                if not cand_self or cand_self == "0" or not self._matches_target(ev_key, target_type, tid):
+                    continue
+                ws_hit = 1 if (ws_bot_id and ev_key.WS_BOT_ID == ws_bot_id) else 0
+                bid_hit = 1 if (bot_id and ev_key.bot_id == bot_id) else 0
+                rank = (ws_hit * 2 + bid_hit, self._meta_last_access(meta))
+                if rank > best_rank:
+                    best_rank, best_pair = rank, (ev_key.bot_id or bot_id, cand_self)
+        return best_pair
+
+    def resolve_ws_bot_id(
+        self,
+        *,
+        bot_id: str,
+        bot_self_id: str,
+        target_type: str,
+        target_id: Optional[str],
+        active_ws_ids: Optional[set[str]] = None,
+    ) -> str:
+        """缺少或失效 WS_BOT_ID 时，从活跃会话反查真实适配器连接 WS_BOT_ID。"""
+        if not target_id:
+            return ""
+        tid = str(target_id)
+        best_rank, best_ws = (-1, -1.0), ""
+        with self._lock:
+            for ev_key, meta in self._session_metadata.items():
+                ws_cand = str(ev_key.WS_BOT_ID or "").strip()
+                if not ws_cand or (active_ws_ids is not None and ws_cand not in active_ws_ids):
+                    continue
+                if not self._matches_target(ev_key, target_type, tid):
+                    continue
+                self_hit = 1 if (bot_self_id and str(ev_key.bot_self_id or "") == bot_self_id) else 0
+                bid_hit = 1 if (bot_id and str(ev_key.bot_id or "") == bot_id) else 0
+                rank = (self_hit * 2 + bid_hit, self._meta_last_access(meta))
+                if rank > best_rank:
+                    best_rank, best_ws = rank, ws_cand
+        return best_ws
+
+    def pick_active_ws_bot_id(
+        self,
+        *,
+        ws_bot_id: Optional[str],
+        bot_id: str,
+        bot_self_id: str,
+        target_type: str,
+        target_id: Optional[str],
+        active_bots: Dict[str, "_Bot"],
+    ) -> Tuple[str, bool]:
+        """解析可用 WS_BOT_ID：优先已有连接→会话反查→同平台 bot_id→首个活跃连接。"""
+        if not active_bots:
+            return "", False
+        if ws_bot_id and ws_bot_id in active_bots:
+            return ws_bot_id, True
+        cand = self.resolve_ws_bot_id(
+            bot_id=bot_id,
+            bot_self_id=bot_self_id,
+            target_type=target_type,
+            target_id=target_id,
+            active_ws_ids=set(active_bots.keys()),
+        )
+        if cand and cand in active_bots:
+            return cand, True
+        if bot_id:
+            by_bid = next((wid for wid, b in active_bots.items() if b.bot_id == bot_id), "")
+            if by_bid:
+                return by_bid, True
+        return next(iter(active_bots)), False
+
+    def resolve_resource_fallback(self, resource_id: str) -> Tuple[Optional[str], str]:
+        """线程安全反查淘汰后的资源直链或所属群号（严禁跨群读取）。"""
+        with self._lock:
+            for ev_key, hist in self._histories.items():
+                gid = str(ev_key.group_id or "")
+                for msg in hist:
+                    meta = msg.metadata
+                    raw_ids = meta["image_id_list"] if "image_id_list" in meta else None
+                    ids = list(raw_ids) if isinstance(raw_ids, list) else []
+                    if "image_id" in meta and meta["image_id"]:
+                        ids.append(str(meta["image_id"]))
+                    if resource_id in ids:
+                        raw_imgs = meta["images"] if "images" in meta else None
+                        idx = ids.index(resource_id)
+                        cand = raw_imgs[idx] if isinstance(raw_imgs, list) and idx < len(raw_imgs) else None
+                        if isinstance(cand, str) and cand.startswith(("http://", "https://")):
+                            return cand, gid
+                        if gid:
+                            return None, gid
+                    node_found, node_url = _find_node_resource(meta, resource_id)
+                    if node_found:
+                        if node_url is not None:
+                            return node_url, gid
+                        if gid:
+                            return None, gid
+        return None, ""
+
+    def attach_visual_digest(self, session_id: str, image_id: str, digest: str) -> bool:
+        """将视觉摘要写回对应消息记录（单事实源供线程视图与记忆摄入共用）。"""
+        clean_id, clean_digest = image_id.strip(), " ".join(digest.split()).strip()[:80]
+        if not clean_id or not clean_digest:
+            return False
+        matched = False
+        with self._lock:
+            for ev_key, history in self._histories.items():
+                if session_id and ev_key.session_id != session_id:
+                    continue
+                for rec in reversed(history):
+                    meta = rec.metadata
+                    imgs = meta["image_id_list"] if "image_id_list" in meta else None
+                    single = meta["image_id"] if "image_id" in meta else None
+                    if (
+                        (isinstance(imgs, list) and clean_id in imgs)
+                        or single == clean_id
+                        or _find_node_resource(meta, clean_id)[0]
+                    ):
+                        if "visual_digests" not in meta or not isinstance(meta["visual_digests"], dict):
+                            meta["visual_digests"] = {}
+                        meta["visual_digests"][clean_id] = clean_digest
+                        matched = True
+        return matched
+
+    def lookup_visual_digests(self, *, group_id: Optional[str], user_id: str, image_ids: List[str]) -> Dict[str, str]:
+        """按群/私聊作用域读取指定 image_ids 已落定的视觉摘要。"""
+        wanted = {iid for iid in image_ids if iid}
+        if not wanted:
+            return {}
+        found: Dict[str, str] = {}
+        t_type, t_id = ("group", str(group_id)) if group_id else ("direct", user_id)
+        with self._lock:
+            for ev_key, history in self._histories.items():
+                if not self._matches_target(ev_key, t_type, t_id):
+                    continue
+                for rec in reversed(history):
+                    digs = rec.metadata["visual_digests"] if "visual_digests" in rec.metadata else None
+                    if not isinstance(digs, dict):
+                        continue
+                    for iid in wanted - found.keys():
+                        if iid in digs and isinstance(digs[iid], str) and digs[iid]:
+                            found[iid] = digs[iid]
+                    if len(found) == len(wanted):
+                        return found
+        return found
 
     def mark_command_hit(self, session: Event | str, msg_id: Optional[str] = None) -> bool:
         """标记一条消息命中命令触发器（command_hit=True）。
@@ -531,16 +867,7 @@ class HistoryManager:
             return str(msg_id).strip() in self._command_hit_msg_ids
 
     def get_last_user_message(self, event: "Event") -> Optional[Dict[str, Any]]:
-        """获取指定session中最后一条用户消息
-
-        从历史记录中倒序查找 role="user" 的消息，返回其 user_id、user_name、user_avatar 和 message。
-
-        Args:
-            event: Event 事件对象
-
-        Returns:
-            包含 user_id、user_name、user_avatar、message 的字典，无用户消息时返回 None
-        """
+        """倒序获取指定 session 最后一条用户消息摘要。"""
         storage_event = self._get_storage_event(event)
         with self._lock:
             history = self._histories.get(storage_event, deque())
@@ -563,10 +890,15 @@ class HistoryManager:
         with self._lock:
             if storage_event in self._histories:
                 self._histories[storage_event].clear()
+            self._session_seq.pop(storage_event, None)
             keys_to_del = [k for k in self._msg_id_cache if k[0] == storage_event]
             for k in keys_to_del:
                 del self._msg_id_cache[k]
             existed = storage_event in self._histories
+        from gsuid_core.ai_core.inbox.scheduler import _scheduler as _inbox_sched
+
+        if _inbox_sched is not None:
+            _inbox_sched.reset_session(storage_event.session_id)
         self._publish_session_event("cleared", storage_event.session_id)
         return existed
 
@@ -585,6 +917,7 @@ class HistoryManager:
                 del self._session_metadata[storage_event]
             if storage_event in self._session_tokens:
                 del self._session_tokens[storage_event]
+            self._session_seq.pop(storage_event, None)
 
         if deleted:
             self._publish_session_event("deleted", storage_event.session_id)
@@ -627,6 +960,11 @@ class HistoryManager:
             target_history.extend(merged_records)
             self._session_tokens.pop(source_key, None)
             self._session_tokens[target_key] = sum(_estimate_tokens(rec.content) for rec in target_history)
+            self._session_seq.pop(source_key, None)
+            self._session_seq[target_key] = max(
+                (rec.link.seq for rec in target_history if rec.link is not None),
+                default=0,
+            )
             self._retain_rolling(target_key)
 
             now = time.time()

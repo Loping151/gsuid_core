@@ -39,6 +39,8 @@ register_agent_node(
         tool_packs=[TASK_BASICS_PACK],    # artifact/state/record/search/web
         tool_names=["my_plugin_tool_a", "my_plugin_tool_b"],
         boundary_override="",             # 空=默认 DELIVERY_BOUNDARY
+        workspace_writable=False,         # 自带本地工作区写入工具时设 True
+        allow_task_backfill=True,         # 封闭白名单节点（禁向量回填）设 False
         source="plugin",
     )
 )
@@ -48,25 +50,27 @@ register_agent_node(
 |------|------|
 | `node_id` | 稳定句柄；主人格应填 **node_id**，勿自造 |
 | `prompt` | 纯职能、无角色口癖；**不要**手写「禁止 send_message_by_ai」长段（默认边界会叠） |
-| `tool_packs` | 多数业务挂 `task_basics`；**纯渲染节点**可 `[]` 并关掉回填（见 `render_agent`） |
+| `tool_packs` | 多数业务挂 `task_basics`；**纯渲染节点**可 `[]` 并设 `allow_task_backfill=False`（见 `render_agent`） |
 | `tool_names` | 业务工具白名单；trigger 的 `to_ai` 名 = 处理函数名 |
 | `match_keywords` | `resolve_node` **按注册序首个命中**；勿与兄弟节点抢词 |
 | `boundary_override` | 仅特殊通道（如允许渲染工具发图）时覆写 |
+| `workspace_writable` | 节点持有自定义本地工作区写入工具时设 `True`，使 Kanban 注入真实文件 `artifact_put` 契约与工作区边界提示 |
+| `allow_task_backfill` | 默认 `True`；纯封闭白名单节点设 `False` 以跳过运行时 task 向量回填 |
+| `wall_clock_budget` | 可选，节点墙钟预算（秒，建议 `<= 720`）；`None` 走默认 `420s` |
+| `tool_fold_chars` | 可选，节点工具返回折叠阈值（字符）；`None` 走默认 `4000`，`0` 表示直通不折叠 |
+| `salvage_context_builder` | 可选，超时/达上限兜底时注入节点实况快照（纯内存可同步，涉 I/O 须用 `async def`，上限 2000 字符） |
 
-> 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但废弃；新代码只用 `AgentNode`。
+> 旧 `CapabilityAgentProfile` / `register_capability_agent` 仍兼容但已废弃（下个大版本移除）；新代码只用 `AgentNode`。
 > 预算不在节点上：全局 `task_max_iterations` / `task_max_tokens`。
 
-## 14.3 框架内置节点（7 通用 + 内部评估器）
+## 14.3 框架内置节点（4 通用 + 内部评估器）
 
 | node_id | 职责 | 出图？ |
 |---------|------|--------|
 | `research_agent` | 外部检索 → **事实包**（来源+时点） | 否 → 主人格再派 `render_agent` |
 | **`render_agent`** | 已给定事实包 → 美观 HTML/卡片图 | **是**（持有 `render_*`） |
-| `code_agent` | 沙盒写代码 / PIL 真文件图 | 脚本产物，非模板 HTML |
-| `internal_reporter` | 内部库报告 | 可短 md 图 |
 | `memory_curator` | 记忆维护 | 否 |
 | `scheduler_assistant` | 定时任务 | 否 |
-| `plugin_developer_agent` | 写插件（主人） | 否 |
 | `capability_evaluator` | 仅评估用 | — |
 
 **主人格出图主路径（2026-08）**：
@@ -93,7 +97,7 @@ create_subagent(agent_profile="render_agent", task=完整事实包+版式要求)
 ```
 
 `task_basics` 会带上 `web_search_tool`——**白名单挡不住 web**，靠 prompt + 交付自检。
-若节点**绝不该搜网**（如纯渲染），设 `tool_packs=[]` 并在 runner 对 `node_id` 跳过 task 回填
+若节点**绝不该搜网**（如纯渲染），设 `tool_packs=[]` 且 `allow_task_backfill=False` 跳过 task 向量回填
 （框架已对 `render_agent` 这样做）。
 
 ### ② 数据时效自检（通用，非业务词）
@@ -230,18 +234,15 @@ create_subagent(agent_profile="render_agent", task=事实包)  # 通用美观出
 7. **交付边界**：默认禁止直发用户；长文出图一律主人格→`render_agent`，勿让业务节点
    自渲或 `send_message_by_ai` 念长文。
 
-## 14.9 旧 API import（勿用于新代码）
+## 14.9 从旧 API 迁移
 
-```python
-# 废弃兼容
-from gsuid_core.ai_core.capability_agents import (
-    CapabilityAgentProfile,
-    register_capability_agent,
-)
-```
+`CapabilityAgentProfile` / `register_capability_agent` 已废弃（兼容入口将在下个大版本移除）。
+旧插件请按下表改写为 `register_agent_node(AgentNode(...))`：
 
-## 十四附、`plugin_developer_agent`
-
-框架元能力：主人让 AI 写插件。工具在 `buildin_tools/plugin_developer.py`，
-流程 scaffold → 写码 → validate → 审批安装 → load → `test_plugin_command`。
-详见该模块 docstring 与本 SKILL 其它章节（目录 / 触发器 / AGENTS.md）。
+| 旧字段 | 新写法 |
+|------|------|
+| `profile_id` | `node_id` |
+| `system_prompt` | `prompt`（删掉手写的交付边界段，框架会叠加） |
+| `display_name` / `when_to_use` / `match_keywords` / `tool_names` / `tool_query` | 同名字段，原样保留 |
+| `max_iterations` / `max_tokens` | 删除。预算走全局 `task_max_iterations` / `task_max_tokens` |
+| （无） | 补 `tool_packs=[TASK_BASICS_PACK]`，与旧兼容层的默认装配一致 |

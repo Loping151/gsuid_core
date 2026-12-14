@@ -18,11 +18,9 @@ from gsuid_core.ai_core.register import find_tool_base
 from gsuid_core.ai_core.configs.models import to_request_method
 from gsuid_core.ai_core.agent_run.state import RunOnceState, _require_context
 from gsuid_core.ai_core.configs.attribution import split_provider_config_name
-from gsuid_core.ai_core.configs.openai_config import get_openai_config
-from gsuid_core.ai_core.configs.anthropic_config import get_anthropic_config
+from gsuid_core.ai_core.configs.provider_config_manager import provider_manager
 
 LOCAL_WEB_SEARCH_TOOL = "web_search_tool"
-HOSTED_WEB_SEARCH_TOOL = "web_search"
 # Anthropic 没有 Chat/Responses 分叉，Messages API 本身就能挂 hosted 工具
 ANTHROPIC_NATIVE_METHOD = "native"
 
@@ -47,22 +45,13 @@ def read_remote_web_search_flag(config_full_name: str | None) -> tuple[bool, str
     if not config_full_name:
         return False, "chat_completions"
     provider, config_name = split_provider_config_name(config_full_name)
-    if not config_name:
+    if not config_name or provider not in ("openai", "anthropic"):
         return False, "chat_completions"
+    cfg = provider_manager(provider).get_config(config_name)
+    enabled = str(cfg.get_config("remote_web_search").data).strip().lower() == "on"
     if provider == "openai":
-        oconfig = get_openai_config(config_name)
-        enabled = str(oconfig.get_config("remote_web_search").data).strip().lower() == "on"
-        method = to_request_method(str(oconfig.get_config("request_method").data))
-        return enabled, method
-    if provider == "anthropic":
-        aconfig = get_anthropic_config(config_name)
-        enabled = str(aconfig.get_config("remote_web_search").data).strip().lower() == "on"
-        return enabled, ANTHROPIC_NATIVE_METHOD
-    return False, "chat_completions"
-
-
-def is_hosted_web_search_name(tool_name: str | None) -> bool:
-    return (tool_name or "") == HOSTED_WEB_SEARCH_TOOL
+        return enabled, to_request_method(str(cfg.get_config("request_method").data))
+    return enabled, ANTHROPIC_NATIVE_METHOD
 
 
 def attach_remote_web_search(st: RunOnceState, config_full_name: str | None) -> Optional[WebSearch[Any]]:

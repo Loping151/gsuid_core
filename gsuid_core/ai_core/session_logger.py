@@ -61,6 +61,7 @@ Heartbeat / ScheduledTask / Kanban / 工具主动发送 / 记忆·meme·评估�
         ended_at,
         entry_count,
         type_counts,  # 预先算好的各类型条目计数，供列表接口免解析 entries
+        usage,  # 预先聚合的 token 用量，供整链统计免解析 entries
     )
     linked_agents, linked_agent_count
     entries  # 始终是最后一个顶层字段（供 webconsole 头部快速读取）
@@ -96,12 +97,15 @@ import uuid
 import base64
 import asyncio
 import hashlib
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Tuple, Literal, Optional, TypedDict
 from pathlib import Path
 from datetime import datetime
 
+from pydantic_ai.messages import FileUrl, BinaryContent
+
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.models import SessionUsageModelUnit
 from gsuid_core.ai_core.resource import (
     AI_SESSION_LOGS_PATH,
     AI_SUBAGENT_LOGS_PATH,
@@ -112,6 +116,7 @@ if TYPE_CHECKING:
     from gsuid_core.ai_core.models import (
         SessionLogEntry,
         LinkedAgentRecord,
+        SessionUsageStats,
         SessionLogFileData,
     )
 
@@ -169,6 +174,7 @@ SESSION_ENTRY_TYPES: frozenset[str] = frozenset(
         "tool_call",
         "tool_return",
         "tools_list",
+        "wire_tools_list",
         "tools_change",
         # 统计 / 节点 / 错误
         "token_usage",
@@ -185,7 +191,6 @@ SESSION_ENTRY_TYPES: frozenset[str] = frozenset(
         # 前缀缓存失配探针（每 run 一条，data.reason 见 PrefixBreakReason）
         "prefix_break",
         "outbound_audit",
-        "task_ack",
         # 话术闸 / 收尾拦住的台词。reason 是拦住当时的原因码，不随后续改判定而变。
         "output_block",
     }
@@ -266,21 +271,8 @@ def externalize_base64_images(text: str) -> str:
     return _DATAURI_IMAGE_RE.sub(_repl, text)
 
 
-def normalize_user_message_to_text(user_message: Any) -> str:
-    """把用户消息归一为「保留真实换行 + base64 已外置」的纯文本，供 user_input 日志使用。
-
-    - ``str``：原样（仅外置 base64）。
-    - ``list`` / ``tuple``（pydantic_ai 的 ``list[UserContent]``，模型支持图片时
-      gs_agent 传入的形态）：逐元素转文本——字符串元素保留原文（含真实换行），
-      ``ImageUrl`` 等带 ``url`` 字段的内容取其 url 单独成行——再用**真实换行** ``\n``
-      拼接。**绝不**用 ``str(list)``：那会用 Python repr 把字符串里的换行转义成字面
-      ``\n``（前端按纯文本渲染时无法换行），并把图片包成 ``ImageUrl(url='data:...')``
-      这样的噪声。
-    - 其他类型：退化为 ``str()``。
-
-    最后统一调用 ``externalize_base64_images``，确保任何形态里的 base64 图片都被落盘
-    为 ``images/<hash>.<ext>`` 引用（这是"base64 不写入日志"的兜底，且不依赖 repr 格式）。
-    """
+def normalize_user_message_to_text(user_message: object) -> str:
+    """把用户消息归一为「保留真实换行 + base64 已外置」的纯文本，供 user_input 日志使用。"""
     if isinstance(user_message, str):
         text = user_message
     elif isinstance(user_message, (list, tuple)):
@@ -288,11 +280,17 @@ def normalize_user_message_to_text(user_message: Any) -> str:
         for item in user_message:
             if isinstance(item, str):
                 parts.append(item)
+            elif isinstance(item, FileUrl):
+                parts.append(item.url)
+            elif isinstance(item, BinaryContent):
+                mime = str(item.media_type or "")
+                if mime.startswith("image/"):
+                    b64 = base64.b64encode(item.data).decode("ascii")
+                    parts.append(f"data:{mime};base64,{b64}")
+                else:
+                    parts.append(f"[二进制媒体: {mime or 'unknown'}, {len(item.data)} bytes]")
             else:
-                # ImageUrl / BinaryContent 等：优先取 url 字段（base64 DataURI 在此），
-                # 取不到再退化为 str(item)，交由 externalize_base64_images 兜底外置。
-                url = getattr(item, "url", None)
-                parts.append(url if isinstance(url, str) else str(item))
+                parts.append(str(item))
         text = "\n".join(parts)
     else:
         text = str(user_message)
@@ -301,15 +299,138 @@ def normalize_user_message_to_text(user_message: Any) -> str:
 
 def _attach_reason_text(data: dict[str, str], reason: str) -> None:
     """有原因码才写入当时的中文。没有中文的旧日志不补这个字段。"""
-    from gsuid_core.ai_core.control.reason_text import reason_text
+    from gsuid_core.ai_core.control.directive import reason_text
 
     text = reason_text(reason)
     if text:
         data["reason_text"] = text
 
 
+def _usage_num(v: Any) -> int:
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+
+
+def extract_session_usage(entries: List["SessionLogEntry"]) -> "SessionUsageStats":
+    """从一段 entries 聚合 token 用量与按模型归并的计价单元（webconsole 前端同口径）。
+
+    - 总量优先按各轮 ``token_usage``（结算总量）；无任何 ``token_usage`` 时回退 ``step_usage``；
+    - 计价单元按 run 隔离：run 内收集 ``step_usage``（每步真实模型），该 run 无
+      step_usage 时收集其 ``token_usage``；无 run_start/run_end 包裹时扁平扫描兜底；
+    - 最终按 model 归并（LLM 按百万 token 线性计价，同模型合并数学等价）。
+    """
+    inp = out = cr = cw = runs = 0
+    has_token_usage = False
+    for e in entries:
+        if e["type"] != "token_usage":
+            continue
+        has_token_usage = True
+        d = e["data"]
+        inp += _usage_num(d.get("input_tokens"))
+        out += _usage_num(d.get("output_tokens"))
+        cr += _usage_num(d.get("cache_read_tokens"))
+        cw += _usage_num(d.get("cache_write_tokens"))
+        runs += 1
+
+    if not has_token_usage:
+        for e in entries:
+            if e["type"] != "step_usage":
+                continue
+            d = e["data"]
+            inp += _usage_num(d.get("input_tokens"))
+            out += _usage_num(d.get("output_tokens"))
+            cr += _usage_num(d.get("cache_read_tokens"))
+            cw += _usage_num(d.get("cache_write_tokens"))
+            runs += 1
+
+    models: Dict[str, "SessionUsageModelUnit"] = {}
+
+    def _add(model: str, i: int, o: int, r: int, w: int) -> None:
+        slot = models.get(model)
+        if slot is None:
+            slot = SessionUsageModelUnit(
+                model=model,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+            )
+            models[model] = slot
+        slot["input_tokens"] += i
+        slot["output_tokens"] += o
+        slot["cache_read_tokens"] += r
+        slot["cache_write_tokens"] += w
+
+    cur_steps: List[Tuple[str, int, int, int, int]] = []
+    cur_run_usage: Optional[Tuple[str, int, int, int, int]] = None
+    in_run = False
+
+    def _flush_run() -> None:
+        nonlocal cur_steps, cur_run_usage
+        if cur_steps:
+            for m, i, o, r, w in cur_steps:
+                _add(m, i, o, r, w)
+        elif cur_run_usage is not None:
+            _add(*cur_run_usage)
+        cur_steps = []
+        cur_run_usage = None
+
+    for e in entries:
+        etype: str = e["type"]
+        d = e["data"]
+        if etype == "run_start":
+            if in_run or cur_steps or cur_run_usage is not None:
+                _flush_run()
+            in_run = True
+        elif etype == "run_end":
+            if in_run:
+                _flush_run()
+                in_run = False
+        elif etype in ("step_usage", "token_usage"):
+            model = d.get("model_name")
+            if not isinstance(model, str) or not model:
+                continue
+            unit = (
+                model,
+                _usage_num(d.get("input_tokens")),
+                _usage_num(d.get("output_tokens")),
+                _usage_num(d.get("cache_read_tokens")),
+                _usage_num(d.get("cache_write_tokens")),
+            )
+            if etype == "step_usage":
+                cur_steps.append(unit)
+            else:
+                cur_run_usage = unit
+
+    if in_run or cur_steps or cur_run_usage is not None:
+        _flush_run()
+
+    # 无 run 包裹的日志（旧文件 / 后台调用）扁平扫描兜底
+    if not models:
+        for e in entries:
+            if e["type"] not in ("step_usage", "token_usage"):
+                continue
+            model = e["data"].get("model_name")
+            if isinstance(model, str) and model:
+                _add(
+                    model,
+                    _usage_num(e["data"].get("input_tokens")),
+                    _usage_num(e["data"].get("output_tokens")),
+                    _usage_num(e["data"].get("cache_read_tokens")),
+                    _usage_num(e["data"].get("cache_write_tokens")),
+                )
+
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": cr,
+        "cache_write_tokens": cw,
+        "runs": runs,
+        "models": list(models.values()),
+    }
+
+
 def _silence_result_data(output: str, tool_calls: list[str], silence_reason: str) -> dict[str, str | list[str]]:
-    from gsuid_core.ai_core.control.reason_text import reason_text
+    from gsuid_core.ai_core.control.directive import reason_text
 
     data: dict[str, str | list[str]] = {
         "output": output,
@@ -351,11 +472,13 @@ class AISessionLogger:
         persona_name: Optional[str] = None,
         create_by: str = "LLM",
         is_subagent: bool = False,
+        task_kind: Optional[str] = None,
     ):
         self.session_id: str = session_id
         self.system_prompt: Optional[str] = system_prompt
         self.persona_name: Optional[str] = persona_name
         self.create_by: str = create_by
+        self.task_kind: Optional[str] = task_kind.strip() if isinstance(task_kind, str) and task_kind.strip() else None
         self.is_subagent: bool = is_subagent
 
         self.ended_at: Optional[float] = None
@@ -397,6 +520,10 @@ class AISessionLogger:
         # 滚动出的新分段不重复记 system_prompt（连续性由 chain 承载）；置位后下方跳过补记
         system_prompt_seeded: bool = False
         resumed_entries: List[SessionLogEntry] = resumed.get("entries", []) if resumed is not None else []
+        if self.task_kind is None and resumed is not None and "task_kind" in resumed:
+            resumed_tk = resumed["task_kind"]
+            if isinstance(resumed_tk, str) and resumed_tk.strip():
+                self.task_kind = resumed_tk.strip()
 
         if resumed is not None and resumed_path is not None and len(resumed_entries) < MAX_ENTRIES_PER_FILE:
             # A) 窗口内且未达上限 → 回放续写同一文件
@@ -827,10 +954,6 @@ class AISessionLogger:
         _attach_reason_text(data, reason)
         self._add_entry("output_block", data)
 
-    def log_task_ack(self, content: str, *, source: str) -> None:
-        """记录 create_subagent 代发的开场句（模型自己写的台词，框架不代写）。"""
-        self._add_entry("task_ack", {"content": content, "source": source})
-
     def log_result(
         self,
         output: Any,
@@ -840,7 +963,7 @@ class AISessionLogger:
     ) -> None:
         """记录单次 run 的最终结果"""
         out_str = str(output).strip()
-        from gsuid_core.ai_core.utils import is_silence_marker
+        from gsuid_core.ai_core.protocol_text import is_silence_marker
 
         if is_silence_marker(out_str) or not out_str:
             why = silence_reason or "model_voluntary"
@@ -949,6 +1072,10 @@ class AISessionLogger:
     def log_tools_list(self, tools: List[str]) -> None:
         """记录本次传给 AI 的工具列表（去重后）"""
         self._add_entry("tools_list", {"tools": tools})
+
+    def log_wire_tools_list(self, tools: List[str]) -> None:
+        """记录实际发往模型的线缆层 function_tools 名单（经 prepare_tool_def 过滤后）。"""
+        self._add_entry("wire_tools_list", {"tools": tools})
 
     def log_tools_change(
         self,
@@ -1098,7 +1225,7 @@ class AISessionLogger:
         if self._closed:
             return
 
-        from gsuid_core.ai_core.session_log_path import relative_session_log_path
+        from gsuid_core.ai_core.resource import relative_session_log_path
 
         stored = relative_session_log_path(log_file) if log_file else log_file
         link_record: LinkedAgentRecord = {
@@ -1279,11 +1406,11 @@ class AISessionLogger:
     def _build_data(self) -> "SessionLogFileData":
         """构建完整的日志数据结构。
 
-        ``type_counts`` 在落盘时预先算好并持久化，``entries`` 作为**最后一个**顶层字段
-        写出——这样 webconsole 列表/概览/分类接口只需读取 entries 之前的元数据头
-        （含 type_counts / linked_agents）即可构建摘要，无需解析庞大的 entries 数组
-        （详见 ai_session_logs_api._read_log_header）。遍历 entries 统计 type_counts
-        的开销相对 json.dump 序列化同一批 entries 可忽略。
+        ``type_counts`` / ``usage`` 在落盘时预先算好并持久化，``entries`` 作为**最后一个**
+        顶层字段写出——这样 webconsole 列表/概览/分类/整链用量接口只需读取 entries 之前的
+        元数据头（含 type_counts / usage / linked_agents）即可构建摘要，无需解析庞大的
+        entries 数组（详见 ai_session_logs_api._read_log_header）。遍历 entries 统计
+        type_counts / usage 的开销相对 json.dump 序列化同一批 entries 可忽略。
         """
         type_counts: Dict[str, int] = {}
         for entry in self.entries:
@@ -1295,6 +1422,7 @@ class AISessionLogger:
             "session_uuid": self.session_uuid,
             "persona_name": self.persona_name,
             "create_by": self.create_by,
+            "task_kind": self.task_kind,
             "is_subagent": self.is_subagent,
             # 逻辑会话链三元组（放在 entries 之前，保持头部快速读取契约）
             "chain_id": self.chain_id,
@@ -1305,11 +1433,18 @@ class AISessionLogger:
             "ended_at": self.ended_at,
             "entry_count": len(self.entries),
             "type_counts": type_counts,
+            "usage": extract_session_usage(self.entries),
             "linked_agents": self.linked_agents,
             "linked_agent_count": len(self.linked_agents),
             # entries 必须保持在最后，供 webconsole 头部快速读取（见上）
             "entries": self.entries,
         }
+
+    def flush(self) -> None:
+        """整写落盘当前日志并刷新文件头，但不写 session_ended、不关闭会话（供挂起待续作使用）。"""
+        if self._closed:
+            return
+        self._persist_sync(force_full=True)
 
     def close(self) -> None:
         """

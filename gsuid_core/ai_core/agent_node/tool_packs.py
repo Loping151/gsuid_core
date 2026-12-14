@@ -2,8 +2,8 @@
 
 一个 pack = 一组可整体挂载到 AgentNode 的工具。三类来源：
 
-- ``dynamic``：**标记族**——运行时五层自动装配（保底池 + 状态池 + 驻留池 +
-  语境池 + 向量检索 + find_tools 渐进暴露），由 gs_agent 逐轮执行，不在此解析。
+- ``dynamic``：**标记族**——运行时分层自动装配（保底池 + 状态池 + 驻留池 +
+  向量检索 + find_tools 渐进暴露），由 gs_agent 逐轮执行，不在此解析。
 - 静态族：``register_tool_pack`` 显式注册的名单（框架内置 ``task_basics``）。
 - capability_domain 族：pack 名命中某 ``@ai_tools(capability_domain=...)`` 时
   整族解析（如 "定时任务"）。
@@ -16,6 +16,26 @@ from gsuid_core.logger import logger
 
 DYNAMIC_PACK = "dynamic"
 TASK_BASICS_PACK = "task_basics"
+INTERNAL_DATA_PACK = "internal_data"
+
+# 内部只读数据族：仅框架内部库查询与产物留档，不含 run_code / web_search / web_fetch。
+_INTERNAL_DATA_TOOLS: List[str] = [
+    "artifact_put",
+    "artifact_get",
+    "artifact_list",
+    "state_get",
+    "state_list",
+    "record_get",
+    "record_list",
+    "record_summary",
+    "search_cognition",
+    "get_period_overview",
+    "lookup_person_memory",
+    "search_turns",
+    "read_session",
+    "read_handle",
+    "list_persisted_outputs",
+]
 
 # 任务基础族：能力代理 task-mode 的常备工具（原 runner._ALWAYS_TOOLS）。
 # 刻意不含破坏性的 record_delete——需要删行的节点在 tool_names 显式声明。
@@ -37,11 +57,18 @@ _TASK_BASICS_TOOLS: List[str] = [
     "web_search_tool",
     "web_fetch_tool",
     "read_handle",
+    "load_skill",
+    "list_skills",
+    "read_skill_resource",
+    "run_skill_script",
     "run_code",
     "list_persisted_outputs",
 ]
 
-_STATIC_PACKS: Dict[str, List[str]] = {TASK_BASICS_PACK: list(_TASK_BASICS_TOOLS)}
+_STATIC_PACKS: Dict[str, List[str]] = {
+    TASK_BASICS_PACK: list(_TASK_BASICS_TOOLS),
+    INTERNAL_DATA_PACK: list(_INTERNAL_DATA_TOOLS),
+}
 
 
 def register_tool_pack(pack_name: str, tool_names: List[str]) -> None:

@@ -36,6 +36,7 @@ from gsuid_core.ai_core.configs.models import (
     get_model_config_for_task,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
+from gsuid_core.ai_core.configs.task_kinds import TASK_IMAGE_UNDERSTAND
 
 
 def _get_provider() -> str:
@@ -94,10 +95,10 @@ def _resolve_native_image_model(
     返回类型扩大到 AnyModel（含 GoogleModel）：当前仅由调用方 if isinstance 区分
     OpenAI/Anthropic 三家；gemini 多模态原生支持存在但本函数未直接走, 后续可扩展。
     """
-    model_config = get_model_config_for_task(task_level)
+    model_config = get_model_config_for_task(task_level, TASK_IMAGE_UNDERSTAND)
     model_support = model_config.get_config("model_support").data
     if "image" in model_support:
-        return get_model_for_task(task_level)
+        return get_model_for_task(task_level, TASK_IMAGE_UNDERSTAND)
     return None
 
 
@@ -122,9 +123,9 @@ async def _understand_image_native(
             内存注册表时，把本次图片理解的 subagent 日志 link 到调用方 session 的
             linked_agents，便于 webconsole 下钻（"附到调用方 session"策略）。
     """
-    from gsuid_core.ai_core.utils import materialize_image_url
     from gsuid_core.ai_core.gs_agent import create_agent
     from gsuid_core.ai_core.session_registry import get_ai_session_registry
+    from gsuid_core.ai_core.multimodal.payload import materialize_image_url
 
     agent = create_agent(
         # §21 不确定性表述：主体/动作/方向类判断易反（生产实录把"狗打猫"读成"猫踩狗"
@@ -137,6 +138,7 @@ async def _understand_image_native(
         max_tokens=1024,
         create_by="ImageUnderstand",
         task_level=task_level,
+        task_kind=TASK_IMAGE_UNDERSTAND,
         is_subagent=True,
     )
     try:

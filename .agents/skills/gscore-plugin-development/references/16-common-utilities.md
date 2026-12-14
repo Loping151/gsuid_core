@@ -118,7 +118,20 @@ async def render_dashboard(uid: str, mode: str) -> bytes:
 - 缓存过期自动清理。
 - **副作用函数（写库 / 发消息）不要加** ——只有"纯输入 → 输出"的渲染 / 计算函数才适合。
 
-## 16.6 字体：`core_font`
+## 16.6 二维码图片：`make_qrcode`
+
+```python
+from gsuid_core.utils.image.qrcode import make_qrcode
+
+qr = make_qrcode(url, fill_color=(92, 64, 40), back_color=None, size=300)
+poster.paste(qr, (x, y), qr)   # back_color=None 时返回透明背景 RGBA, 粘贴时以自身作 mask
+```
+
+- 纯同步返回 `PIL.Image`；`back_color=None` 为 RGBA 透明底（贴海报用），否则 RGB。
+- `size` 按最近邻缩放保持码块锐利；`error_correction` 可选 `"L"/"M"/"Q"/"H"`（中间叠 logo 用 `"H"`）。
+- 米游社扫码登录要画品牌卡片时，配合 `core_mihoyo.api.qrcode_login(..., render=...)` 使用。
+
+## 16.7 字体：`core_font`
 
 ```python
 from gsuid_core.utils.fonts.fonts import core_font
@@ -130,7 +143,7 @@ draw.text((10, 10), "雷电将军", font=font, fill="white")
 
 **不要 hardcode 字体路径**，`core_font` 内部用框架自带的 `MiSansVF.ttf`。
 
-## 16.7 同步代码异步桥接：`to_thread`
+## 16.8 同步代码异步桥接：`to_thread`
 
 GsCore 是全异步项目，但偶尔需要跑 CPU 密集型同步函数：
 
@@ -148,7 +161,7 @@ result = await heavy_calc(my_list)
 适合：图片合成、数据分析、`requests` / `PIL.Image.thumbnail` 等无法异步化的库。
 **不适合**：网络 I/O（应该用 `httpx.AsyncClient`）、数据库 I/O（应该用 `@with_session` / `@with_read_session`）。
 
-## 16.8 第三方 API 缓存：`@cache_data`
+## 16.9 第三方 API 缓存：`@cache_data`
 
 ```python
 from gsuid_core.utils.api.utils import cache_data
@@ -163,7 +176,7 @@ async def fetch_role_info(uid: str, role_id: int) -> dict:
 按"函数名 + 参数 hash"在内存中缓存结果（默认 TTL 由实现给定）。适合频繁查询、变更少的
 外部接口（角色基础信息、武器图标 URL 等）。
 
-## 16.9 群组 / 私聊批量播报：`send_board_cast_msg`
+## 16.10 群组 / 私聊批量播报：`send_board_cast_msg`
 
 如果你已经手动构造好"哪些群 / 哪些私聊收哪条消息"的字典，可以一把推：
 
@@ -185,7 +198,44 @@ await send_board_cast_msg(msgs)
 > 一般场景下 **优先用 `gs_subscribe`**，[`send_board_cast_msg`](../references/16-common-utilities.md) 仅在你已经有外部数据源
 > （比如从某 API 拉到的目标列表）时使用。
 
-## 16.10 速查表：常用 import
+## 16.11 登记备份建议路径：`register_backup_path`
+
+插件告诉框架「`data/` 下哪些目录是用户数据 / 配置 / 可重新下载的资源」。WebConsole
+`/backup` 页有「按建议」视图列出全部建议；`user_data` 与显式 `default_selected=True`
+的建议会被**一次性**自动加进 `backup_dir`（含定时备份），用户取消勾选后不会回填
+（记录在 `backup_hint_applied` 里）。
+
+```python
+def _register_backup_hints() -> None:
+    try:
+        from gsuid_core.utils.backup.hints import register_backup_path
+    except ImportError:
+        return  # 旧 Core 没有该模块，直接跳过
+    register_backup_path("MyPlugin", "MyPlugin/players", "user_data", "按 UID 存档的抽卡记录与面板")
+    register_backup_path("MyPlugin", "MyPlugin/config.json", "config", "插件配置", default_selected=True)
+    register_backup_path("MyPlugin", "MyPlugin/resource", "regenerable", "可用命令重新下载的素材")
+
+
+_register_backup_hints()
+```
+
+- `kind` 判定：`user_data` = 删了就回不去的用户内容（存档、绑定、记录）；`config` = 用户改过
+  的配置与自定义素材（背景图等）；`regenerable` = 能用命令 / 网络重新拉取的资源。
+- `plugin` 必须等于 `Plugins(name=...)` 的名字：热重载按这个名字注销建议，写错会残留。
+- 默认勾选只生效一次：`user_data` 默认勾，`config` 显式 `default_selected=True` 才勾，
+  `regenerable` 一律不勾。框架**从不自动移除**用户已勾选的路径。
+- `path` 必须落在 `data/` 内（相对 `data/` 或其下绝对路径，越界抛 `ValueError`），
+  不要求路径已存在。
+- 搬目录用 `replaces`：`register_backup_path(..., replaces=["MyPlugin/old_dir"])`。
+  旧路径还在用户的勾选里就自动换成新路径（与 `default_selected` 无关）；旧路径曾被
+  自动勾选又被用户取消，则新路径同样不自动补回。**目录里的文件迁移是插件自己的事**，
+  `replaces` 只迁勾选记录不搬文件。
+- 同一 `rel` 重复登记后者覆盖，热重载安全；热重载会自动注销该插件的建议，无需手动
+  `unregister_backup_paths`（插件目录内主动卸载时仍可调用，参数是 `Plugins` 名）。
+- 不要登记缓存目录（`IMAGE_TEMP`、`data_cache` 等在备份树里本就不展示），也不要登记
+  临时 / 可重建产物。
+
+## 16.12 速查表：常用 import
 
 ```python
 # —— 框架核心 ——
@@ -236,7 +286,7 @@ from gsuid_core.utils.image.image_tools import (
 from gsuid_core.utils.image.convert import convert_img
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.html_render import (
-    render_html_to_bytes, render_md_to_bytes, render_text_to_bytes,
+    register_html_font, render_html_to_bytes, render_md_to_bytes, render_text_to_bytes,
 )
 
 # —— 通用工具 ——

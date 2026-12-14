@@ -11,19 +11,21 @@ session_id / 产物挂 ``AIAgentArtifact``）。本模块只做两件事：
 
 from __future__ import annotations
 
+import re
 import asyncio
-from typing import Literal, Sequence
+from typing import Literal
 from dataclasses import dataclass
 
 DELEGATION_HANDLE_PREFIX = "dlg_"
+_ORDINAL_HANDLE_RE = re.compile(r"^(?:(?:事项|任务|task)\s*#?|#)\s*(\d+)$", re.IGNORECASE)
 
-DelegationStatus = Literal["running", "done", "failed", "cancelled", "waiting_approval"]
+DelegationStatus = Literal["running", "paused", "done", "failed", "cancelled", "waiting_approval"]
 
-# AIAgentTask.status → 对模型暴露的终态语义（pending/paused 对模型都是「还在跑」）
+# AIAgentTask.status → 对模型暴露的状态语义
 _STATUS_MAP: dict[str, DelegationStatus] = {
     "pending": "running",
     "running": "running",
-    "paused": "running",
+    "paused": "paused",
     "completed": "done",
     "failed": "failed",
     "cancelled": "cancelled",
@@ -73,11 +75,27 @@ def root_task_id_of(handle: str) -> str:
 
 
 def is_delegation_handle(handle: str) -> bool:
-    return (handle or "").strip().startswith(DELEGATION_HANDLE_PREFIX)
+    hid = (handle or "").strip()
+    return hid.startswith(DELEGATION_HANDLE_PREFIX) or _ORDINAL_HANDLE_RE.match(hid) is not None
 
 
-async def load_delegation(handle: str) -> Delegation | None:
-    """读取委派状态与产物；找不到返回 None。"""
+def _parse_ordinal_handle(handle: str) -> int | None:
+    hid = (handle or "").strip()
+    if hid.isdigit():
+        return int(hid)
+    m = _ORDINAL_HANDLE_RE.match(hid)
+    if m is not None:
+        return int(m.group(1))
+    return None
+
+
+async def load_delegation(
+    handle: str,
+    *,
+    owner_user_id: str = "",
+    session_id: str = "",
+) -> Delegation | None:
+    """读取委派状态与产物；支持 ``dlg_<uuid>``、裸 UUID 及同会话 ``#ordinal``。"""
     from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
 
     root_id = root_task_id_of(handle)
@@ -85,13 +103,25 @@ async def load_delegation(handle: str) -> Delegation | None:
         return None
     task = await AIAgentTask.get_by_id(root_id)
     if task is None:
+        ordinal = _parse_ordinal_handle(root_id)
+        if ordinal is not None:
+            task = await AIAgentTask.get_root_by_ordinal(
+                ordinal,
+                owner_user_id=owner_user_id,
+                session_id=session_id,
+            )
+    if task is None:
         return None
-    # 按 root 取：产物登记在**执行节点**上（多节点树是 child），list_for_task(root)
-    # 只能命中叶子根模式，树模式会永远返回「暂无产物登记」。
-    arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
-    handles = tuple(a.id for a in arts)
-    images = tuple(a.id for a in arts if bool(a.payload_path) and (a.mime or "").startswith("image/"))
     mapped = _STATUS_MAP[task.status] if task.status in _STATUS_MAP else "running"
+    handles: tuple[str, ...] = ()
+    images: tuple[str, ...] = ()
+    if mapped in _TERMINAL:
+        from gsuid_core.ai_core.planning.kanban_executor import select_delivery_artifacts
+
+        raw_arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
+        arts, _primary = select_delivery_artifacts(task, raw_arts)
+        handles = tuple(a.id for a in arts)
+        images = tuple(a.id for a in arts if bool(a.payload_path) and (a.mime or "").startswith("image/"))
     return Delegation(
         id=delegation_handle(task.id),
         root_task_id=task.id,
@@ -105,27 +135,34 @@ async def load_delegation(handle: str) -> Delegation | None:
     )
 
 
-async def await_delegation(handle: str, *, wait_sec: float = 0.0) -> Delegation | None:
+async def await_delegation(
+    handle: str,
+    *,
+    wait_sec: float = 0.0,
+    owner_user_id: str = "",
+    session_id: str = "",
+) -> Delegation | None:
     """轮询或等待到终态。
 
     ``wait_sec <= 0`` 即单次读取（用户追问进度用）；``> 0`` 则轮询至终态或超时。
     这样「内联同步等 5s」只是本函数的一个默认参数，不再是独立代码路径。
     """
-    current = await load_delegation(handle)
-    if current is None or wait_sec <= 0 or current.is_terminal:
+    current = await load_delegation(handle, owner_user_id=owner_user_id, session_id=session_id)
+    if current is None or wait_sec <= 0 or current.is_terminal or current.status == "paused":
         return current
     waited = 0.0
     while waited < wait_sec:
         await asyncio.sleep(_POLL_INTERVAL_SEC)
         waited += _POLL_INTERVAL_SEC
-        current = await load_delegation(handle)
-        if current is None or current.is_terminal:
+        current = await load_delegation(handle, owner_user_id=owner_user_id, session_id=session_id)
+        if current is None or current.is_terminal or current.status == "paused":
             return current
     return current
 
 
 _STATUS_LABEL: dict[DelegationStatus, str] = {
     "running": "⏳ 仍在后台执行",
+    "paused": "⏸️ 已暂停",
     "done": "✅ 已完成",
     "failed": "❌ 失败",
     "cancelled": "🚫 已取消",
@@ -154,14 +191,13 @@ def format_delegation(d: Delegation) -> str:
     text_arts = [a for a in d.artifacts if a not in d.image_artifacts]
     if text_arts:
         lines.append("文本产物: " + ", ".join(text_arts[:5]) + "（artifact_get 取原文）")
-    if not d.artifacts:
+    if d.is_terminal and not d.artifacts and not d.failure_reason:
         lines.append("（暂无产物登记）")
-    if not d.is_terminal:
-        lines.append("尚未完成：完成后框架会自动回灌交付包，不要重复委派同一任务。")
+    if d.status == "paused":
+        lines.append("当前已暂停：可用 resume_my_kanban_tree 恢复，或用 respawn_subtask 修改描述重派。")
+    elif not d.is_terminal:
+        lines.append(
+            "[delivery_state=running] 尚未完成：中间草稿未定稿，完成后框架会自动回灌交付包；"
+            "请简短安抚或回应一句，勿重复委派或提前声称已完成。"
+        )
     return "\n".join(lines)
-
-
-def format_delegations(items: Sequence[Delegation]) -> str:
-    if not items:
-        return "ℹ️ 当前没有在途委派。"
-    return "\n\n".join(format_delegation(d) for d in items)

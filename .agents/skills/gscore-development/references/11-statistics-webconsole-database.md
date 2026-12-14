@@ -31,7 +31,7 @@ statistics/
 @on_core_start  async def init_ai_core_statistics():      # 启动：起空闲清理 + 巡检（查总开关）+ 回灌今日
 @on_core_shutdown async def shutdown_ai_core_statistics(): # 关闭：持久化到 DB
 @scheduler.scheduled_job("cron", hour=0, minute=0)  _scheduled_ai_core_reset   # 零点：落盘 + 重置计数器
-@scheduler.scheduled_job("cron", minute="*/30")     _persist_loop              # 每 30 分钟持久化
+@scheduler.scheduled_job("cron", minute="*/5")      _persist_loop              # 每 5 分钟持久化（避开 00:00 日切）
 ```
 
 用法：直接用全局单例 `statistics_manager`，`record_token_usage(model_name, chat_type, ...)` /
@@ -85,7 +85,7 @@ async def example(_user: Dict = Depends(require_auth)): ...
 私聊按人）对 Token 设 **5h/天/周** 三档上限，支持白名单 + 主人豁免。三张表
 （`AIBudgetRule`/`AIBudgetWhitelist`/`AIBudgetUsageRecord`，受总开关控制建表，已登记进
 `AI_DATABASE_MODEL_MODULES`）。判定/记账走 `budget/manager.py::budget_manager`：
-拦截在 `handle_ai.py::handle_ai_chat` 调 LLM **前**（`check`），记账在
+拦截在 `handle_ai.py`（`handle_inbox_turn`/`run_interactive_turn`）调 LLM **前**（`check`），记账在
 `gs_agent.py::_execute_run` 记 Token **后**（`record_usage`，仅带 `ev` 的交互式 run）。
 全局策略在 `budget/config.py`（`budget_config.json`）。前端 API 见
 `webconsole/budget_api.py`（`/api/ai/budget/*`）与 `webconsole/docs/41-ai-budget.md`。
@@ -198,6 +198,24 @@ MySQL / PostgreSQL 不套这道预算。收尾宽限内协程若已正常返回�
 
 **Schema 升级（给已部署用户补列/加索引）**：走 `on_core_start_before` 的 `trans_adapter`（框架）
 或插件的 `exec_list`，**执行 ALTER / CREATE INDEX**。绝不能在运行期临时 ALTER。
+
+**插件独立数据库（`utils/database/bind.py::DatabaseBind`）**：重型业务插件可通过
+`register_plugin_database(name, sqlite_path=...)` 声明物理隔离的独立库（拥有独立 `MetaData`、
+`SqliteWriteGate`、读信号量、嵌套写 `ContextVar` 与 `exec_list`）。核心约束：
+- 禁止与 `GsData.db` 或其他已注册插件绑定共享同一 SQLite 物理文件；同时传入 `sqlite_path` 与
+  SQLite `dsn` 时两者路径必须一致。
+- `bind.make_base_model(base)` 支持 `BaseIDModel` 全系非表基类（含 `BaseModel` / `Bind` / `User` /
+  `Push` / `Cache`），并通过 `_BoundSQLModelMetaclass.__init__` 自动注入 `extend_existing=True`
+  兼容热重载。
+- 生命周期闭环：启动期走 `init_plugin_databases (-95)` → `create_core_tables (-90)` →
+  `trans_adapter (-80)`；运行期热安装/热重载由 `reload_plugin` 按 `plugin_name` 作用域调
+  `prepare_registered_plugin_databases(plugin_name)` 幂等补齐初始化、建表与增量迁移；停机由
+  `dispose_plugin_databases` 在 `@on_core_shutdown(priority=105)` 执行，确保晚于常规插件落盘钩子。
+- 控制台管理表（`admin_api` 两遍收敛键：跨库同名时主库占裸名、所有非主库表统一带 `bind.name:`
+  前缀，与遍历顺序无关；+ `csv_import`）与在线热备/延迟还原（`is_live_sqlite` /
+  `.restore-pending`）均按模型所属 `DatabaseBind` 自动路由。
+- 在线热备 `sqlite_consistent_snapshot` 采用步进式 `Connection.backup(out, pages=500, sleep=0.05)`，
+  大库导出一致快照期间在页批间让出，避免长时间持读快照卡住 WAL checkpoint 与并发写入。
 
 ## 11.5 帮助系统
 

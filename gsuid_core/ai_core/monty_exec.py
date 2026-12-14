@@ -68,7 +68,7 @@ async def _get_pool() -> AsyncMonty:
 
 
 def _exposed_names(ctx: RunContext[ToolContext]) -> set[str]:
-    from gsuid_core.ai_core.output_firewall import EXPOSED_TOOLS_EXTRA_KEY
+    from gsuid_core.ai_core.control.outbound_detectors import EXPOSED_TOOLS_EXTRA_KEY
 
     extra = ctx.deps.extra
     raw = extra[EXPOSED_TOOLS_EXTRA_KEY] if EXPOSED_TOOLS_EXTRA_KEY in extra else None
@@ -77,18 +77,19 @@ def _exposed_names(ctx: RunContext[ToolContext]) -> set[str]:
         for item in raw:
             if isinstance(item, str) and item:
                 names.add(item)
+    for dyn in ctx.deps.dynamic_tool_names:
+        if isinstance(dyn, str) and dyn:
+            names.add(dyn)
     return names
 
 
 def _host_allowed(ctx: RunContext[ToolContext], name: str, tb: ToolBase) -> bool:
     if name == "run_code" or not tb.code_callable:
         return False
-    if name in ctx.deps.blocked_tool_names:
-        return False
-    scope = ctx.deps.tool_scope
-    if scope is not None and not scope.tool_enabled(name):
-        return False
-    return True
+    from gsuid_core.ai_core.buildin_tools.call_tool import is_call_tool_allowed
+
+    allowed, _ = is_call_tool_allowed(tb, ctx.deps, caller_mode="run_code")
+    return allowed
 
 
 def _as_text(value: object) -> str:
@@ -240,6 +241,11 @@ async def execute_script(ctx: RunContext[ToolContext], code: str) -> str:
             if "NameError" in err_msg:
                 avail = ", ".join(sorted(lookup.keys())) if lookup else "无"
                 return f"⚠️ 代码没跑完：{err_msg}。当前可用工具函数：[{avail}]"[:1500]
+            if "gather" in err_msg and ("keyword" in err_msg or "return_exceptions" in err_msg):
+                return (
+                    f"⚠️ 代码没跑完：{err_msg}。"
+                    "提示：沙箱内 asyncio.gather(...) 仅接受位置参数，请去掉 return_exceptions 等关键字参数后重试。"
+                )[:1500]
             return f"⚠️ 代码没跑完：{exc}"[:1500]
         except Exception as exc:
             logger.warning(t("log.monty.script_fail", reason=f"{type(exc).__name__}: {exc}"[:300]))

@@ -422,7 +422,7 @@ class SV:
                     # 触发器集合变了，候选索引下次访问时据此重建
                     bump_registry_version()
 
-            # 声明 to_ai 时注册为 AI 工具；懒加载 + enable 网关，避免 sv 在 AI 关闭时拉入 pydantic_ai
+            # 声明 to_ai 时注册为 AI 工具；timeout/background 仅对 AI 工具生效
             if to_ai.strip():
                 from gsuid_core.ai_core.configs.ai_config import ai_config
 
@@ -439,7 +439,12 @@ class SV:
                         trigger_type=type,
                         covers=covers,
                         aliases=aliases,
+                        timeout=timeout,
+                        background=background,
+                        background_grace=background_grace,
                     )
+            elif background or timeout != 60.0 or background_grace != 5.0:
+                logger.warning(t("log.sv.ai_opts_ignored_without_to_ai", keyword=keyword))
 
             @wraps(func)
             async def wrapper(bot: Bot, msg) -> Optional[Callable]:

@@ -5,66 +5,64 @@ from __future__ import annotations
 import re
 import time
 import random
-from typing import Literal, Protocol, Sequence
+import inspect
+from types import MethodType, FunctionType
+from typing import Literal
 from pathlib import Path
 from collections.abc import Awaitable
 
-from pydantic_ai.tools import Tool
-from pydantic_ai.messages import UserContent
-
-from gsuid_core.sv import SL
 from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
-from gsuid_core.config import core_config
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.trigger import Trigger
-from gsuid_core.ai_core.utils import send_chat_result, is_silence_marker, is_agent_error_text
-from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.startup import is_ai_core_ready
 from gsuid_core.message_history import get_history_manager
 from gsuid_core.ai_core.gs_agent import GsCoreAIAgent
 from gsuid_core.ai_core.ai_router import get_ai_session
 from gsuid_core.ai_core.statistics import statistics_manager
-from gsuid_core.ai_core.persona.config import ASIDE_MODE, normalize_ai_modes, persona_config_manager
-from gsuid_core.ai_core.self_repetition import self_repetition_hint
-from gsuid_core.ai_core.persona.settings import get_master_title
-from gsuid_core.ai_core.agent_run.support import turn_reply_metadata
+from gsuid_core.ai_core.history_format import _speech_channel
+from gsuid_core.ai_core.persona.config import persona_config_manager
 from gsuid_core.ai_core.configs.ai_config import ai_config
-from gsuid_core.ai_core.prompt_group.store import render_prompt
-from gsuid_core.ai_core.memory.group_profile import collect_persona_surfaces
+from gsuid_core.ai_core.persona.config_rules import ASIDE_MODE, normalize_ai_modes
 from gsuid_core.buildin_plugins.core_command.core_ai_control.state import is_scope_banned
 
-from .policy import bind_tool_policy, restore_tool_policy
-from .recall import save_advice, lookup_advice
-from .capture import SentPiece, end_capture, reply_shape, begin_capture, note_outbound
-from .receipt import receipt_parts
-from .plugin_read import plugin_anchor, make_plugin_source_tool
-from .source_lookup import command_stems, find_receipt_excerpts
+from .recall import lookup_advice
+from .capture import (
+    SentPiece,
+    end_capture,
+    reply_shape,
+    begin_capture,
+    note_outbound,
+    bind_command_key,
+    reset_command_key,
+)
+from .plugin_read import plugin_anchor
 
 ReplyShape = Literal["image", "text", "mixed"]
 
 _last_aside_comment_ts: dict[str, float] = {}
 _ASIDE_COOLDOWN_SECONDS = 120.0
 
-_FAILURE_USAGE_MARKERS = (
+_NEGATED_SUCCESS_MARKERS = (
+    "未成功",
+    "未能成功",
+    "不成功",
+    "没成功",
+    "没能成功",
+    "没有成功",
+)
+_HARD_FAILURE_MARKERS = (
     "失败",
     "错误",
-    "暂无",
     "不存在",
     "未找到",
     "找不到",
-    "重试",
-    "请发送",
-    "请使用",
-    "可发送",
-    "用法",
+    "未匹配",
+    "无结果",
     "格式错误",
     "参数错误",
     "未绑定",
-    "绑定后",
-    "登录",
-    "登陆",
     "未开启",
     "缺少",
     "指令错误",
@@ -72,30 +70,60 @@ _FAILURE_USAGE_MARKERS = (
     "异常",
     "超时",
     "拒绝",
-    "请先",
-    "参考命令",
 )
-_FAILURE_USAGE_MARKERS_EN = (
+_ZERO_ERROR_PHRASE_RE = re.compile(r"(?:(?:0|零)\s*(?:个|条|项|次)?|(?:无|没有|暂无|未见|未发现))\s*(?:失败|错误|异常)")
+_ZERO_ERROR_PHRASE_EN_RE = re.compile(r"\b(?:0|zero|no|without)\s+(?:errors?|failures?|exceptions?)\b")
+_HARD_FAILURE_MARKERS_EN = (
     "not found",
     "failed",
     "invalid",
-    "usage",
     "timed out",
     "exception",
 )
+_SUCCESS_MARKERS = ("✅", "成功")
+_USAGE_HINT_MARKERS = (
+    "暂无",
+    "重试",
+    "请发送",
+    "请使用",
+    "用法",
+    "绑定后",
+    "登录",
+    "登陆",
+    "请先",
+    "参考命令",
+    "参考示例",
+)
+_USAGE_HINT_MARKERS_EN = ("usage",)
 
 
-def _is_failure_or_usage_receipt(receipt: str) -> bool:
-    text = receipt.strip()
-    if any(marker in text for marker in _FAILURE_USAGE_MARKERS):
+def _is_failure_or_usage_receipt(receipt: str, *, failed: bool = False) -> bool:
+    if failed:
         return True
-    folded = text.casefold()
-    return any(marker in folded for marker in _FAILURE_USAGE_MARKERS_EN)
+    text = receipt.strip()
+    if not text:
+        return False
+    if any(m in text for m in _NEGATED_SUCCESS_MARKERS):
+        return True
+    cleaned = _ZERO_ERROR_PHRASE_RE.sub("", text)
+    folded = _ZERO_ERROR_PHRASE_EN_RE.sub("", text.casefold())
+    if any(m in cleaned for m in _HARD_FAILURE_MARKERS) or any(m in folded for m in _HARD_FAILURE_MARKERS_EN):
+        return True
+    if any(m in text for m in _SUCCESS_MARKERS):
+        return False
+    return any(m in cleaned for m in _USAGE_HINT_MARKERS) or any(m in folded for m in _USAGE_HINT_MARKERS_EN)
 
 
-def _all_images_omitted(pieces: list[SentPiece]) -> bool:
-    images = [p for p in pieces if p.kind == "image"]
-    return bool(images) and all(p.omitted for p in images)
+def trigger_command_key(trigger: Trigger) -> str:
+    """触发器处理函数对应的稳定命令键，用于跨别名与正则判定重跑。"""
+    fn = inspect.unwrap(trigger.func)
+    plugin = trigger.sv.self_plugin_name if trigger.sv is not None else ""
+    if isinstance(fn, (FunctionType, MethodType)):
+        qual = f"{fn.__module__}.{fn.__qualname__}"
+    else:
+        cls = type(fn)
+        qual = f"{cls.__module__}.{cls.__qualname__}"
+    return f"{plugin}:{qual}#{id(fn)}"
 
 
 class AsideSettings:
@@ -121,26 +149,17 @@ class AsideSettings:
         return self.mixed_probability
 
 
-class AsideSession(Protocol):
-    async def locked_append_then_run(
-        self,
-        user_content: str | Sequence[UserContent],
-        assistant_text: str,
-        followup: str | Sequence[UserContent] | None,
-        bot: Bot | None,
-        ev: Event | None,
-        *,
-        is_framework_injection: bool,
-        budget_gate: bool,
-        stats_chat_type: str,
-    ) -> str | None: ...
-
-
-def comment_this_time(shape: ReplyShape, settings: AsideSettings, roll: float) -> bool:
+def comment_this_time(
+    shape: ReplyShape,
+    settings: AsideSettings,
+    roll: float,
+    *,
+    is_failure: bool = False,
+) -> bool:
     probability = settings.probability(shape)
     if probability <= 0:
         return False
-    if probability >= 1:
+    if is_failure or probability >= 1:
         return True
     return roll < probability
 
@@ -166,139 +185,13 @@ def raw_receipt_text(pieces: list[SentPiece]) -> str:
     return "\n".join(piece.text.strip() for piece in pieces if piece.kind == "text" and piece.text.strip())
 
 
-def _get_plugin_commands(plugin_name: str) -> set[str]:
-    if not plugin_name:
-        return set()
-    prefixes: list[str] = []
-    cfg_prefixes = core_config.get_config("command_start")
-    if isinstance(cfg_prefixes, list):
-        prefixes = [str(p) for p in cfg_prefixes if p]
-    if not prefixes:
-        prefixes = [""]
-
-    commands: set[str] = set()
-    for sv in SL.lst.values():
-        if sv.self_plugin_name != plugin_name:
-            continue
-        for type_dict in sv.TL.values():
-            for trig in type_dict.values():
-                kw = str(trig.keyword)
-                commands.add(kw)
-                for p in prefixes:
-                    commands.add(f"{p}{kw}")
-    return commands
-
-
-def receipt_commands(
-    receipt: str,
-    excerpts: list[tuple[str, str]] | None = None,
-    plugin: str = "",
-) -> str:
-    """回执方括号里的真实命令，排除插件名与占位标签。"""
-    plugin_cmds = _get_plugin_commands(plugin)
-    found: list[str] = []
-    for raw in re.finditer(r"(?:^|[\s\S])\[([^\[\]\n]{2,80})\]", receipt):
-        item = raw.group(1).strip()
-        if plugin and (item == plugin or item in plugin or plugin in item):
-            continue
-        if any(bad in item for bad in ("成功", "失败", "图片", "文件", "会话", "未放入", "过大")):
-            continue
-        if plugin_cmds:
-            if not any(item == cmd or item.endswith(cmd) or cmd in item for cmd in plugin_cmds):
-                continue
-        if item not in found:
-            found.append(item)
-    extras = _excerpt_steps(excerpts or [], found)
-    if not found and not extras:
-        return ""
-    lines: list[str] = []
-    if found:
-        lines.append(
-            f"回执里的相关命令：{'、'.join(found[:3])}。如果要给对方提下一步，可以用这里的原文，前缀不要改、不要漏。"
-        )
-    if extras:
-        lines.append(f"摘录里紧接着还有：{'、'.join(extras)}。也可用作参考。")
-    lines.append("不要另起一段写用法。")
-    return "\n".join(lines)
-
-
-def _excerpt_steps(excerpts: list[tuple[str, str]], known: list[str]) -> list[str]:
-    stems = command_stems("[" + "][".join(known) + "]") if known else []
-    extras: list[str] = []
-    for _, excerpt in excerpts:
-        for raw in re.findall(r"[【\[]([^】\]\n]{2,30})[】\]]", excerpt):
-            command = raw.strip()
-            if any(ch in command for ch in "[]【】"):
-                continue
-            if command in {"或者", "或", "以及"} or len(command) < 2:
-                continue
-            if not any("\u4e00" <= ch <= "\u9fff" for ch in command):
-                continue
-            if any(stem in command or command in stem for stem in stems):
-                continue
-            if any(command in item or item in command for item in known):
-                continue
-            if command not in extras:
-                extras.append(command)
-    return extras[:3]
-
-
-def _comment_line(
-    persona_name: str,
-    *,
-    plugin_label: str,
-    source_section: str,
-    memory: str,
-    allow_tools: bool,
-    mount_reader: bool,
-    command_spell: str,
-    event: Event | None = None,
-) -> str:
-    if memory:
-        tool_clause = "已有对此类回执的参考建议。可参考，不必照抄，句子用你自己的人设写。"
-        memory_section = f"参考建议：{memory}"
-    elif allow_tools and mount_reader:
-        tool_clause = (
-            "还没有这条回执的记忆。上面的源码摘录就是刚读到的。"
-            "需要提醒对方下一步且明确时，用你自己的口吻说下一句，对方要能照做。"
-            "需要再看别的文件时用 read_command_plugin_file。没有确切建议时输出 <SILENCE>。"
-        )
-        memory_section = ""
-    elif allow_tools:
-        tool_clause = "本轮可以使用工具。回执像失败或用法说明时，先查清，再用你自己的口吻说下一句。"
-        memory_section = ""
-    else:
-        tool_clause = "本轮不能使用工具。不要假装查过数据或读过源码。"
-        memory_section = ""
-    where = f"这条命令来自{plugin_label}。" if plugin_label else ""
-    body = render_prompt(
-        persona_name,
-        "aside_comment",
-        plugin_label=where,
-        source_section=source_section,
-        memory_section=memory_section,
-        tool_clause=tool_clause,
-    ).strip()
-    if command_spell:
-        body = f"{body}\n{command_spell}"
-    if event is not None:
-        records = get_history_manager().get_history(event)
-        exempt = (*collect_persona_surfaces(persona_name), get_master_title(persona_name))
-        rep = self_repetition_hint(records, query="", exempt_terms=exempt)
-        if rep:
-            body = f"{body}\n{rep}"
-    if body.startswith("（系统："):
-        return body if body.endswith("）") else f"{body}）"
-    return f"（系统：{body}）"
-
-
-def _note_session(session: AsideSession, content: str, source: str) -> None:
+def _note_session(session: GsCoreAIAgent | None, content: str, source: str) -> None:
     if isinstance(session, GsCoreAIAgent):
         session._session_logger.log_system_injection(content, source=source)
 
 
 async def apply_aside(
-    session: AsideSession,
+    session: GsCoreAIAgent | None,
     bot: Bot | None,
     event: Event,
     pieces: list[SentPiece],
@@ -308,105 +201,130 @@ async def apply_aside(
     roll: float,
     persona_name: str,
     entry_rel: str = "",
+    *,
+    failed: bool = False,
+    command_key: str = "",
 ) -> bool:
-    """写入回执。抽中且未在冷却期时发起点评。返回是否发起了点评。"""
+    """写入回执。抽中且未在冷却期时把回执作为 soft 唤醒项提交收件箱。"""
     shape = reply_shape(pieces)
     if shape == "empty":
         return False
-    user_content, assistant_text = receipt_parts(event.raw_text or event.text, pieces, plugin_label)
     receipt = raw_receipt_text(pieces)
     plugin = plugin_root.name if plugin_root is not None else ""
-    followup: str | None = None
-    extra: tuple[Tool[ToolContext], ...] = ()
-    memory = ""
-    excerpts: list[tuple[str, str]] = []
+    is_failure = _is_failure_or_usage_receipt(receipt, failed=failed)
+    user_command = (event.raw_text or event.text or "").strip()
+    ev_args = (event.text or "").strip().strip("|")
+    command_args = ev_args or user_command
 
     now = time.time()
     last_comment_ts = _last_aside_comment_ts[event.session_id] if event.session_id in _last_aside_comment_ts else 0.0
     in_cooldown = settings.cooldown_seconds > 0 and (now - last_comment_ts) < settings.cooldown_seconds
-    all_omitted = shape == "image" and _all_images_omitted(pieces)
 
-    if not in_cooldown and not all_omitted and comment_this_time(shape, settings, roll):
-        memory = lookup_advice(plugin, receipt, trigger_id=entry_rel, persona_name=persona_name) if plugin else ""
-        mount_reader = settings.allow_tools and plugin_root is not None and not memory
+    commented = False
+    if not in_cooldown and comment_this_time(shape, settings, roll, is_failure=is_failure):
+        memory = (
+            lookup_advice(
+                plugin,
+                receipt,
+                trigger_id=entry_rel,
+                persona_name=persona_name,
+                user_args=command_args,
+                session_id=event.session_id,
+            )
+            if plugin
+            else ""
+        )
+        # 纯图片非失败回执且无文本、无建议记忆、未开工具时不提交收件箱，避免空图刷屏
+        pure_empty_image = (
+            not is_failure
+            and shape == "image"
+            and receipt.strip() in ("", "[图片]", "[图片/文件]")
+            and not memory
+            and not settings.allow_tools
+        )
         if memory:
             _note_session(session, memory, "aside_memory")
             logger.info(t("log.ai.command_aside_memory_hit", session_id=event.session_id, plugin=plugin))
-        elif mount_reader and plugin_root is not None:
-            excerpts = find_receipt_excerpts(plugin_root, receipt, entry_rel)
-            if excerpts:
-                listed = "、".join(rel for rel, _ in excerpts)
-                _note_session(session, listed, "aside_source")
-                logger.info(
-                    t(
-                        "log.ai.command_aside_source_read",
-                        session_id=event.session_id,
-                        plugin=plugin,
-                        files=listed,
-                    )
-                )
-        source_section = ""
-        if excerpts:
-            blocks = [f"文件 {rel}：\n{excerpt}" for rel, excerpt in excerpts]
-            source_section = "刚读到的源码：\n" + "\n\n".join(blocks)
-            if len(source_section) > 6000:
-                source_section = source_section[:6000] + "\n…已截断"
-        followup = _comment_line(
-            persona_name,
-            plugin_label=plugin_label,
-            source_section=source_section,
-            memory=memory,
-            allow_tools=settings.allow_tools,
-            mount_reader=mount_reader,
-            command_spell=receipt_commands(receipt, excerpts, plugin=plugin),
-            event=event,
-        )
-        if mount_reader and plugin_root is not None:
-            extra = (make_plugin_source_tool(plugin_root),)
-    tokens = bind_tool_policy(settings.allow_tools and not memory, extra) if followup is not None else None
-    try:
-        spoken = await session.locked_append_then_run(
-            user_content,
-            assistant_text,
-            followup,
-            bot,
-            event,
-            is_framework_injection=False,
-            budget_gate=True,
-            stats_chat_type=ASIDE_MODE,
-        )
-    finally:
-        if tokens is not None:
-            restore_tool_policy(tokens)
-    ran = spoken is not None
-    advice = ""
-    if ran and spoken and spoken.strip():
-        stripped = spoken.strip()
-        if not is_silence_marker(stripped) and not is_agent_error_text(stripped):
-            advice = stripped
-    # 仅在回执像失败或用法说明时存入建议记忆，成功回执不存
-    if advice and not memory and plugin and _is_failure_or_usage_receipt(receipt):
-        save_advice(plugin, receipt, advice, trigger_id=entry_rel, persona_name=persona_name)
-    if advice and bot is not None:
-        # 走呈现层：bot.send 裸发会把 <meme:> 协议标签原样漏给用户
-        await send_chat_result(bot, advice, ev=event, extra_metadata=turn_reply_metadata(event))
-    if advice:
-        _last_aside_comment_ts[event.session_id] = time.time()
+        # 先定位本次触发命令的 user seq，再仅在其后锚定 command 回执，避免异常未出站时错锚旧回复。
+        receipt_seq = -1
+        command_seq = -1
+        command_rec_content = ""
+        if not pure_empty_image:
+            records = get_history_manager().get_history(event)
+            expected_uid = str(event.user_id or "")
+            expected_mid = str(event.msg_id or "")
+            for rec in reversed(records):
+                if rec.link is None or rec.role != "user":
+                    continue
+                if expected_mid and rec.link.msg_id == expected_mid:
+                    command_seq = rec.link.seq
+                    command_rec_content = rec.content.strip()
+                    break
+                if command_seq < 0 and (not expected_uid or str(rec.user_id or "") == expected_uid):
+                    command_seq = rec.link.seq
+                    command_rec_content = rec.content.strip()
+                    if not expected_mid:
+                        break
+            if command_rec_content and (not user_command or command_rec_content.endswith(user_command)):
+                user_command = command_rec_content
+            for rec in reversed(records):
+                if rec.link is None:
+                    continue
+                if command_seq >= 0 and rec.link.seq <= command_seq:
+                    break
+                if rec.role != "assistant" or _speech_channel(rec) != "command":
+                    continue
+                if event.user_type != "direct" and (
+                    "reply_to_user_id" not in rec.metadata or str(rec.metadata["reply_to_user_id"]) != expected_uid
+                ):
+                    continue
+                receipt_seq = rec.link.seq
+                break
+        if receipt_seq >= 0 and bot is not None:
+            from gsuid_core.ai_core.inbox.state import WakeItem, PendingEntry, ReceiptContext
+            from gsuid_core.ai_core.inbox.scheduler import get_inbox_scheduler
 
-    omitted_count = sum(1 for p in pieces if p.kind == "image" and p.omitted)
+            get_inbox_scheduler().submit(
+                bot.bot,
+                PendingEntry(
+                    item=WakeItem(
+                        seq=receipt_seq,
+                        user_id=str(event.user_id or ""),
+                        kind="receipt",
+                        strength="soft",
+                        created_at=now,
+                    ),
+                    event=event,
+                    receipt=ReceiptContext(
+                        plugin_root=plugin_root,
+                        plugin_label=plugin_label,
+                        entry_rel=entry_rel,
+                        receipt_text=receipt,
+                        allow_tools=settings.allow_tools,
+                        advice_memory=memory,
+                        user_command=user_command,
+                        command_args=command_args,
+                        command_seq=command_seq,
+                        is_failure=is_failure,
+                        command_key=command_key,
+                    ),
+                    persona_name=persona_name,
+                ),
+            )
+            commented = True
+
     logger.info(
         t(
             "log.ai.command_aside_recorded",
             session_id=event.session_id,
             shape=shape,
-            commented="yes" if ran else "no",
+            commented="yes" if commented else "no",
             plugin=plugin or "-",
             entry=entry_rel or "-",
-            silence="yes" if not advice else "no",
-            omitted_images=omitted_count,
+            silence="yes" if not commented else "no",
         )
     )
-    return ran
+    return commented
 
 
 async def command_with_aside(
@@ -415,21 +333,32 @@ async def command_with_aside(
     event: Event,
     trigger: Trigger,
 ) -> None:
+    cmd_key = trigger_command_key(trigger)
     token = begin_capture()
+    key_token = bind_command_key(cmd_key)
     command_error: Exception | None = None
     try:
         await coro
     except Exception as exc:
         command_error = exc
-        note_outbound(f"命令执行失败：{type(exc).__name__}: {exc}")
+        note_outbound(f"命令执行失败：{type(exc).__name__}")
     finally:
+        reset_command_key(key_token)
         pieces = end_capture(token)
-    await _settle(bot, event, trigger, pieces)
+    await _settle(bot, event, trigger, pieces, failed=command_error is not None, command_key=cmd_key)
     if command_error is not None:
         raise command_error
 
 
-async def _settle(bot: Bot, event: Event, trigger: Trigger, pieces: list[SentPiece]) -> None:
+async def _settle(
+    bot: Bot,
+    event: Event,
+    trigger: Trigger,
+    pieces: list[SentPiece],
+    *,
+    failed: bool = False,
+    command_key: str = "",
+) -> None:
     if reply_shape(pieces) == "empty":
         return
     if not trigger.aside:
@@ -477,6 +406,8 @@ async def _settle(bot: Bot, event: Event, trigger: Trigger, pieces: list[SentPie
         random.random(),
         persona_name,
         anchor[1] if anchor is not None else "",
+        failed=failed,
+        command_key=command_key,
     )
     if ran:
         statistics_manager.record_trigger("aside")

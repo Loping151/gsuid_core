@@ -1,4 +1,6 @@
 import atexit
+import os
+import shutil
 import asyncio
 import sqlite3
 import contextlib
@@ -10,11 +12,13 @@ from typing import (
     Type,
     TypeVar,
     Callable,
+    ClassVar,
     Optional,
     Sequence,
     Awaitable,
 )
 from pathlib import Path
+from datetime import datetime
 from functools import wraps
 from collections.abc import Coroutine, AsyncIterator
 from typing_extensions import ParamSpec, Concatenate
@@ -37,7 +41,14 @@ from sqlalchemy.sql.expression import func, null, true
 
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
-from gsuid_core.data_store import get_res_path
+from gsuid_core.data_store import backup_path, get_res_path
+from gsuid_core.utils.database.bind import (
+    DatabaseBind,
+    WriteBinding,
+    core_db,
+    is_registered_live_sqlite,
+    is_registered_live_sqlite_sidecar,
+)
 from gsuid_core.utils.database.write_gate import WriteGateTimeout, sqlite_write_gate
 from gsuid_core.utils.plugins_config.gs_config import database_config
 
@@ -97,33 +108,25 @@ _SQLITE_BUSY_MS = 5000
 # 常驻连接让 -wal 一直存在；checkpoint 后 WAL 超过这个大小才截回来，偶发的大事务不会永久占着空间。
 _SQLITE_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 _SQLITE_TIMEOUT_S = 5.0
+# 分页步进备份：大库在线快照期间在页批间让出，避免长读快照长时间卡住 WAL checkpoint。
+_SQLITE_BACKUP_PAGES = 500
+_SQLITE_BACKUP_SLEEP_S = 0.05
 _UPSERT_CHUNK = 400
 # 见 _open_sqlite_wal_keepalive
 _sqlite_wal_keepalive_conn: sqlite3.Connection | None = None
 
 
-class _WriteBinding:
-    __slots__ = ("session", "owner")
-
-    def __init__(self, session: AsyncSession, owner: object) -> None:
-        self.session = session
-        self.owner = owner
+_WriteBinding = WriteBinding
 
 
-_write_session: contextvars.ContextVar[_WriteBinding | None] = contextvars.ContextVar(
+_write_session: contextvars.ContextVar[WriteBinding | None] = contextvars.ContextVar(
     "gsuid_sqlite_write_session",
     default=None,
 )
 
 
 def _owned_write_session() -> AsyncSession | None:
-    active = _write_session.get()
-    if active is None:
-        return None
-    # create_task 会拷贝 context，子任务不能和父任务共用一条 AsyncSession。
-    if asyncio.current_task() is not active.owner:
-        return None
-    return active.session
+    return core_db.owned_write_session()
 
 
 if _db_type == "sqlite":
@@ -203,14 +206,22 @@ def is_sqlite_backend() -> bool:
 
 
 def is_live_sqlite(path: Path) -> bool:
-    """该路径是否就是当前运行的 SQLite 主库（WAL 模式下备份需要一致性快照）。"""
-    if not is_sqlite_backend():
-        return False
-    return path.resolve() == DB_PATH.resolve()
+    """该路径是否为运行中的活 SQLite 数据库（主库或任意已注册插件独立库）。"""
+    return is_registered_live_sqlite(path)
 
 
-def _sqlite_sidecars(dest: Path) -> tuple[Path, Path]:
-    return Path(str(dest) + "-wal"), Path(str(dest) + "-shm")
+def is_live_sqlite_sidecar(path: Path) -> bool:
+    """该路径是否为任意运行中活 SQLite 的同目录 -wal/-shm/-journal 边车。"""
+    return is_registered_live_sqlite_sidecar(path)
+
+
+def escape_like(text: str) -> str:
+    # LIKE 的 % 和 _ 必须按字面量匹配，不能变成通配符（配合 escape="\\" 使用）。
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _sqlite_sidecars(dest: Path) -> tuple[Path, Path, Path]:
+    return Path(str(dest) + "-wal"), Path(str(dest) + "-shm"), Path(str(dest) + "-journal")
 
 
 def _discard_sqlite_snapshot(dest: Path) -> None:
@@ -220,6 +231,31 @@ def _discard_sqlite_snapshot(dest: Path) -> None:
     for sidecar in _sqlite_sidecars(dest):
         if sidecar.is_file():
             sidecar.unlink()
+
+
+def apply_pending_db_restore(db_path: Path | None = None, *, archive_tag: str | None = None) -> None:
+    """启动时把还原暂存库换入目标库，旧库与边车归档到备份目录。
+
+    默认作用于主库 ``GsData.db``；传入 ``db_path`` 时作用于指定插件独立 SQLite 库，
+    ``archive_tag``（如全局唯一的 ``bind.name``）防止多插件同名库在同一秒归档互覆。
+    """
+    target = DB_PATH if db_path is None else db_path
+    pending = target.with_name(target.name + ".restore-pending")
+    if not pending.is_file():
+        return
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    if db_path is None:
+        archive_name = f"pre-restore-db-{ts}"
+    else:
+        tag = archive_tag if archive_tag else target.stem
+        archive_name = f"pre-restore-db-{tag}-{ts}"
+    archive = backup_path / archive_name
+    archive.mkdir(parents=True, exist_ok=True)
+    for side in (target, *_sqlite_sidecars(target)):
+        if side.exists():
+            shutil.move(str(side), str(archive / side.name))
+    os.replace(pending, target)
+    logger.info(i18n_t("log.backup.pending_db_applied", p0=archive))
 
 
 def sqlite_consistent_snapshot(src: Path, dest: Path) -> None:
@@ -244,7 +280,7 @@ def sqlite_consistent_snapshot(src: Path, dest: Path) -> None:
     try:
         src_conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
         out = sqlite3.connect(str(dest))
-        src_conn.backup(out)
+        src_conn.backup(out, pages=_SQLITE_BACKUP_PAGES, sleep=_SQLITE_BACKUP_SLEEP_S)
     except Exception:
         # 先关句柄再删，Windows 上文件仍被连接占用时 unlink 会失败。
         if out is not None:
@@ -305,8 +341,9 @@ def _close_sqlite_wal_keepalive() -> None:
         conn.close()
 
 
-async def _mark_read_only(session: AsyncSession) -> None:
-    if _db_type != "sqlite":
+async def _mark_read_only(session: AsyncSession, *, db_type: str | None = None) -> None:
+    effective = _db_type if db_type is None else db_type
+    if effective != "sqlite":
         return
     await session.execute(text("PRAGMA query_only=ON"))
 
@@ -327,6 +364,7 @@ async def init_database():
             if _db_type == "sqlite":
                 # 默认 QueuePool 会在等写锁时占满槽（2026-07 雪崩）。NullPool + 单写者闸门。
                 # sqlite3.connect 会堵满 busy_timeout，不能占着事件循环。
+                await asyncio.to_thread(apply_pending_db_restore)
                 await asyncio.to_thread(_enable_sqlite_wal, db_url)
                 if sqlite_wal_keepalive:
                     try:
@@ -557,50 +595,65 @@ async def _retry_db(call: Callable[[], Awaitable[R]]) -> R:
     raise RuntimeError(i18n_t("[数据库] with_session 未知失败"))
 
 
+def _resolve_bind(self_or_cls: object) -> DatabaseBind:
+    if isinstance(self_or_cls, BaseIDModel):
+        return type(self_or_cls).__db_bind__
+    if isinstance(self_or_cls, type) and issubclass(self_or_cls, BaseIDModel):
+        return self_or_cls.__db_bind__
+    return core_db
+
+
 def _session_wrapper(
     func: Callable[Concatenate[Any, AsyncSession, P], Awaitable[R]],
     *,
     read_only: bool,
     budget_s: float | None = None,
+    bind: DatabaseBind | None = None,
 ) -> Callable[Concatenate[Any, P], Awaitable[R]]:
     write_budget = _WRITE_BUDGET_S if budget_s is None else budget_s
 
     @wraps(func)
     async def wrapper(self, *args: P.args, **kwargs: P.kwargs):
         operation = func.__qualname__
-        # 复用本任务的连接，避免嵌套写再开一条连接去抢锁。
-        # savepoint 失败只回滚这一层，外层 commit 带不走半截语句。
-        if not read_only:
-            active = _owned_write_session()
-            if active is not None:
-                bound = active
+        target = bind if bind is not None else _resolve_bind(self)
+        # 复用本任务在同一库上的连接，避免嵌套写再开一条连接去抢锁；跨库互不复用。
+        active = target.owned_write_session()
+        if active is not None:
+            bound = active
+            if read_only:
+                return await func(self, bound, *args, **kwargs)
 
-                async def _nested() -> R:
-                    async with bound.begin_nested():
-                        return await func(self, bound, *args, **kwargs)
+            async def _nested() -> R:
+                async with bound.begin_nested():
+                    return await func(self, bound, *args, **kwargs)
 
-                return await _retry_db(_nested)
+            return await _retry_db(_nested)
+
+        is_sqlite = target.db_type == "sqlite"
 
         async def _run_in_session(lease: _SqliteDriverLease | None) -> R:
-            async with async_maker() as session:
-                token: contextvars.Token[_WriteBinding | None] | None = None
+            maker = target.async_maker
+            if maker is None:
+                raise RuntimeError(f"DatabaseBind({target.name}) 尚未初始化")
+            async with maker() as session:
+                token: contextvars.Token[WriteBinding | None] | None = None
                 marked_read = False
                 try:
                     if not read_only:
                         current = asyncio.current_task()
                         if current is not None:
-                            token = _write_session.set(_WriteBinding(session, current))
+                            token = target.write_session_var.set(WriteBinding(session, current))
                     if lease is not None:
                         await _capture_sqlite_driver(session, lease)
                     if read_only:
-                        await _mark_read_only(session)
-                        marked_read = _db_type == "sqlite"
+                        await _mark_read_only(session, db_type=target.db_type)
+                        marked_read = is_sqlite
                     data = await func(self, session, *args, **kwargs)
                     await session.commit()
                     return data
                 finally:
                     if token is not None:
-                        _write_session.reset(token)
+                        target.write_session_var.reset(token)
                     # StaticPool 会把连接还回去；query_only 留在连接上会让下一笔写失败。
                     if marked_read:
                         await session.execute(text("PRAGMA query_only=OFF"))
@@ -637,13 +690,14 @@ def _session_wrapper(
 
         async def _once() -> R:
             if read_only:
-                sem = sqlite_read_semaphore
-                if _db_type == "sqlite" and sem is not None:
+                sem = target.read_semaphore
+                if is_sqlite and sem is not None:
                     async with sem:
                         return await _run_in_session(None)
                 return await _run_in_session(None)
-            if _db_type == "sqlite":
-                async with sqlite_write_gate.hold(core=_writer_is_core(func), label=operation):
+            if is_sqlite:
+                is_core_writer = target.is_core and _writer_is_core(func)
+                async with target.write_gate.hold(core=is_core_writer, label=operation):
                     return await _budgeted_write()
             return await _run_in_session(None)
 
@@ -735,6 +789,7 @@ async def get_simple_schema_info(engine: AsyncEngine) -> Dict[str, List[Dict[str
 
 # https://github.com/tiangolo/sqlmodel/issues/264
 class BaseIDModel(SQLModel):
+    __db_bind__: ClassVar[DatabaseBind] = core_db
     id: int = Field(default=None, primary_key=True, title="序号")
 
     @classmethod
@@ -797,7 +852,8 @@ class BaseIDModel(SQLModel):
             return
 
         values_to_insert = [data.model_dump() for data in datas]
-        if _db_type == "sqlite":
+        target_db_type = cls.__db_bind__.db_type
+        if target_db_type == "sqlite":
             from sqlalchemy.dialects.sqlite import insert
 
             stmt = insert(cls)
@@ -805,7 +861,7 @@ class BaseIDModel(SQLModel):
                 index_elements=index_elements,
                 set_={k: stmt.excluded[k] for k in update_key},
             )
-        elif _db_type == "postgresql":
+        elif target_db_type == "postgresql":
             from sqlalchemy.dialects.postgresql import insert
 
             stmt = insert(cls)
@@ -813,14 +869,14 @@ class BaseIDModel(SQLModel):
                 index_elements=index_elements,
                 set_={k: stmt.excluded[k] for k in update_key},
             )
-        elif _db_type == "mysql":
+        elif target_db_type == "mysql":
             from sqlalchemy.dialects.mysql import insert
 
             stmt = insert(cls)
             update_dict = {col: getattr(stmt.inserted, col) for col in update_key}
             update_stmt = stmt.on_duplicate_key_update(**update_dict)
         else:
-            raise ValueError(i18n_t("[GsCore] [数据库] 不支持 {_db_type} 数据库!", _db_type=_db_type))
+            raise ValueError(i18n_t("[GsCore] [数据库] 不支持 {_db_type} 数据库!", _db_type=target_db_type))
 
         await session.execute(update_stmt, values_to_insert)
 

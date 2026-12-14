@@ -7,8 +7,6 @@ from datetime import datetime, timedelta
 
 from pydantic_ai import RunContext
 
-from gsuid_core.i18n import t
-from gsuid_core.logger import logger
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import ai_tools
 from gsuid_core.ai_core.control.delegation import (
@@ -21,9 +19,9 @@ from gsuid_core.ai_core.planning.handle_resolver import (
     ResolvedHandle,
     resolve_handle,
     format_resolved,
+    resolve_thread_handle,
 )
-from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
-from gsuid_core.ai_core.planning.tool_output_protocol import rrf_fuse, load_payload_text
+from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord, load_payload_text
 
 
 def _owner_scope(ctx: RunContext[ToolContext], scope: str = "auto") -> tuple[Optional[str], Optional[str]]:
@@ -57,9 +55,7 @@ def _tool_output_access_allowed(
     if ev is None:
         return True
     owner = (resolved.owner_user_id or "").strip()
-    if not owner:
-        return False
-    if str(ev.user_id) == owner:
+    if owner and str(ev.user_id) == owner:
         return True
     if ev.group_id and resolved.scope_key and str(ev.group_id) == resolved.scope_key:
         return True
@@ -73,6 +69,61 @@ async def _handle_access_allowed(
     if resolved.source == "tool_output":
         return _tool_output_access_allowed(resolved, ctx)
     if resolved.source == "knowledge":
+        return True
+    if resolved.source == "note":
+        ev = ctx.deps.ev
+        if ev is None:
+            return True
+        sk = (resolved.scope_key or "").strip()
+        owner = (resolved.owner_user_id or "").strip()
+        cur_gid = str(ev.group_id).strip() if ev.group_id else ""
+        cur_uid = str(ev.user_id).strip() if ev.user_id else ""
+        if not sk:
+            # 历史无归属旧笔记：已开启跨群隔离水位线时按 fail-closed 拒读，防跨群泄露
+            from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+            return await ensure_isolation_watermark_ts() <= 0.0
+        if sk.startswith("self:"):
+            return True
+        if sk.startswith("group:"):
+            target_gid = sk[len("group:") :].strip()
+            if cur_gid:
+                return cur_gid == target_gid
+            return bool(cur_uid and owner and cur_uid == owner)
+        if sk.startswith("user_global:"):
+            target_uid = sk[len("user_global:") :].strip()
+            return not cur_gid and bool(cur_uid) and (cur_uid == target_uid or cur_uid == owner)
+        return False
+    if resolved.source == "journal":
+        if not resolved.scope_key:
+            return True
+        ev = ctx.deps.ev
+        if ev is None:
+            return True
+        if resolved.scope_key.startswith("user:"):
+            target_uid = resolved.scope_key[len("user:") :].strip()
+            return not ev.group_id and bool(ev.user_id) and str(ev.user_id).strip() == target_uid
+        return bool(ev.group_id) and str(ev.group_id) == resolved.scope_key
+    if resolved.source == "thread":
+        ev = ctx.deps.ev
+        if ev is None:
+            return True
+        sk = (resolved.scope_key or "").strip()
+        cur_gid = str(ev.group_id).strip() if ev.group_id else ""
+        cur_uid = str(ev.user_id).strip() if ev.user_id else ""
+        if sk.startswith("self:"):
+            return True
+        if sk.startswith("group:"):
+            target_gid = sk[len("group:") :].strip()
+            if cur_gid:
+                return cur_gid == target_gid
+            participants = {u.strip() for u in resolved.owner_user_id.split(",") if u.strip()}
+            return bool(cur_uid and cur_uid in participants)
+        if sk.startswith("user_global:"):
+            target_uid = sk[len("user_global:") :].strip()
+            return not cur_gid and bool(cur_uid) and cur_uid == target_uid
+        return False
+    if resolved.source == "image" and resolved.id.startswith("img_"):
         return True
     if resolved.source in {"artifact", "image"}:
         from gsuid_core.ai_core.planning.models import AIAgentArtifact
@@ -149,14 +200,23 @@ async def _read_single_handle(
     query: str = "",
 ) -> str:
     if is_delegation_handle(hid):
-        deleg = await load_delegation(hid)
+        ev = ctx.deps.ev
+        owner = str(ev.user_id) if ev is not None and ev.user_id else ""
+        sid = str(ev.session_id) if ev is not None and ev.session_id else ""
+        deleg = await load_delegation(hid, owner_user_id=owner, session_id=sid)
         if deleg is None:
             return f"⚠️ 委派句柄不存在: {hid}"
         formatted = format_delegation(deleg)
         if query:
             return _extract_query_snippets(formatted, query)
         return formatted
-    resolved = await resolve_handle(hid)
+    if hid.startswith("thread:"):
+        ev = ctx.deps.ev
+        viewer_uid = str(ev.user_id).strip() if ev is not None and ev.user_id else ""
+        is_priv = ev is not None and not ev.group_id
+        resolved = await resolve_thread_handle(hid, viewer_user_id=viewer_uid, is_private=is_priv)
+    else:
+        resolved = await resolve_handle(hid)
     if resolved is None:
         return f"⚠️ 句柄不存在: {hid}"
     if not await _handle_access_allowed(resolved, ctx):
@@ -185,16 +245,18 @@ async def read_handle(
     limit: int = 8000,
     handle_ids: list[str] | None = None,
     query: str = "",
+    source_seq: int = 0,
 ) -> str:
-    """统一读句柄：to_/sa_/res_/img_/dlg_/kb_plugin/kb_kbdoc 均可；支持单句柄、多句柄与关键词窗口提取。
+    """读取句柄全文（to_/sa_/res_/img_/dlg_/note:/journal:/thread:/kb_*；支持 handle_ids 批量与 query 关键词窗口）。
 
-    长文按 **字符** offset/limit 分页（见返回文首【读窗口】）。
-    支持多句柄批量读：传入 handle_ids 一次获取多个句柄内容，避免多次往返。
-    支持关键词过滤提取：传入 query 只返回包含关键词的前后上下文段落窗口。
-    ``dlg_`` 是委派句柄，返回该子任务的实时状态与产物（等价 check_delegation）。
-    ``kb_plugin`` / ``kb_kbdoc`` 是公共知识全文，无属主校验。
-    框架保底工具：折叠后的检索/产物必须用本工具取全文，禁止空口说「只有句柄」。
+    折叠产物与故事线须用本工具取全文，禁空口说只有句柄；长文按字符 offset/limit 分页；dlg_ 返子任务状态与产物。
     """
+    from gsuid_core.ai_core.buildin_tools.call_tool import bind_run_context_caller
+
+    bound_ctx, bind_err = bind_run_context_caller(ctx, source_seq, neutral_group_fallback=True)
+    if bound_ctx is None:
+        return bind_err
+    ctx = bound_ctx
     targets: list[str] = []
     if handle_ids:
         targets.extend(h.strip() for h in handle_ids if h and h.strip())
@@ -209,71 +271,6 @@ async def read_handle(
         res = await _read_single_handle(ctx, hid, offset, limit, query)
         results.append(f"=== {hid} ===\n{res}")
     return "\n\n".join(results)
-
-
-async def search_fileos_outputs(
-    ctx: RunContext[ToolContext],
-    query: str,
-    scope: str = "auto",
-    limit: int = 8,
-    *,
-    section_header: bool = True,
-) -> str:
-    """FileOS hybrid+SQL 融合检索（**非工具**，供 ``search_cognition`` 联邦）。
-
-    已下线独立 agent 工具 ``search_persisted_outputs`` / ``search_handles``，
-    避免与 ``search_cognition`` 双入口选型混乱。
-    """
-    owner, scope_key, err = _require_owner(ctx, scope)
-    if err:
-        return err
-    hybrid_ids: list[str] = []
-    hybrid_meta: dict[str, dict] = {}
-    try:
-        from gsuid_core.ai_core.planning.tool_output_index import search_tool_outputs
-
-        hits = await search_tool_outputs(
-            query=query,
-            limit=limit * 2,
-            scope_key=scope_key,
-            owner_user_id=owner,
-        )
-        for h in hits:
-            rid = str(h["id"]) if "id" in h else ""
-            if rid:
-                hybrid_ids.append(rid)
-                hybrid_meta[rid] = h
-    except Exception as e:
-        logger.debug(t("log.ai.tool_output_hybrid_search_skip", e=e))
-
-    sql_rows = await AIToolOutputRecord.search(
-        owner_user_id=owner,
-        scope_key=scope_key,
-        keyword=query,
-        limit=limit * 2,
-    )
-    sql_ids = [r.id for r in sql_rows]
-    sql_map = {r.id: r for r in sql_rows}
-
-    fused = rrf_fuse([hybrid_ids, sql_ids], limit=limit)
-    if not fused:
-        return ""
-    lines: list[str] = []
-    if section_header:
-        lines.append(f"【近期检索落盘】融合命中 {len(fused)} 条（历史工具材料，数字可能过时）：")
-    else:
-        lines.append(f"📚 融合检索 {len(fused)} 条：")
-    for rid in fused:
-        if rid in sql_map:
-            lines.append(_line(sql_map[rid]))
-        elif rid in hybrid_meta:
-            h = hybrid_meta[rid]
-            sm = str(h["summary"])[:80] if "summary" in h else ""
-            lines.append(f"- {rid} | hybrid | {sm}")
-        else:
-            lines.append(f"- {rid}")
-    lines.append("需要全文时用 read_handle(handle_id=…) 分页取。")
-    return "\n".join(lines)
 
 
 @ai_tools(

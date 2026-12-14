@@ -21,11 +21,12 @@ from gsuid_core.message_history import get_history_manager
 
 # AI 会话对象注册表
 from gsuid_core.ai_core.session_registry import get_ai_session_registry
+from gsuid_core.ai_core.configs.task_kinds import TASK_CHAT
 
 from .persona import persona_config_manager
 from .gs_agent import GsCoreAIAgent, create_agent
 from .resource import PERSONA_PATH
-from .context_assembly import build_session_system_prompt
+from .context_assembly import build_session_system_prompt_with_meta
 
 # 主人权限与关系温度正交：权限由 masters 决定，温度由真实分数决定。
 
@@ -61,7 +62,7 @@ async def _maybe_refresh_stable_prompt(session: GsCoreAIAgent, event: Event, per
         return
     session.system_prompt_built_at = time.time()
 
-    session.system_prompt = await build_session_system_prompt(event, persona_name)
+    session.system_prompt, session._anchor_journal_ts = await build_session_system_prompt_with_meta(event, persona_name)
     logger.debug(t("log.ai.ai_router_stable_prefix_ttl_ok", p0=session.session_id))
 
 
@@ -81,45 +82,6 @@ def _check_persona_changed(session: GsCoreAIAgent, persona_name: str) -> bool:
 async def get_ai_session(event: Event) -> GsCoreAIAgent:
     """获取或创建 AI Session"""
     return await _get_or_create_ai_session(event)
-
-
-async def get_ai_session_by_id(
-    session_id: str,
-    user_id: str,
-    group_id: Optional[str] = None,
-    is_group_chat: bool = False,
-) -> Optional[GsCoreAIAgent]:
-    """通过 session_id 获取或创建 AI Session"""
-    # 从 session_id 构造 Event，保留各级 bot_id 避免历史记录 key 不一致。
-    from gsuid_core.models import Event
-
-    parts = session_id.split(":", 4)
-    if len(parts) != 5:
-        return None
-
-    ws_bot_id, bot_id, bot_self_id, target_type, target_id = parts
-    if not ws_bot_id or not bot_id or not bot_self_id or not target_id:
-        return None
-    if target_type == "group":
-        parsed_group_id = target_id
-        parsed_user_id = ""
-        user_type = "group"
-    elif target_type == "private":
-        parsed_group_id = None
-        parsed_user_id = target_id
-        user_type = "direct"
-    else:
-        return None
-
-    ev = Event(
-        bot_id=bot_id,
-        bot_self_id=bot_self_id,
-        user_id=parsed_user_id,
-        group_id=parsed_group_id,
-        user_type=user_type,
-        WS_BOT_ID=ws_bot_id,
-    )
-    return await _get_or_create_ai_session(ev, session_id=session_id)
 
 
 async def _get_or_create_ai_session(
@@ -164,19 +126,21 @@ async def _get_or_create_ai_session(
     if persona_name is None:
         raise ValueError(t("log.ai.session_id_persona", session_id=session_id))
 
-    # O-3：persona + 群简介 + 慢变稳定前缀（self_model/群画像）→ system_prompt，
-    # 装配统一走 context_assembly（评测端点同源）；活跃会话由 _maybe_refresh_stable_prompt 按 TTL 刷新。
-    base_persona = await build_session_system_prompt(event, persona_name)
+    # O-3：persona + 群简介 + 慢变稳定前缀（self_model/群画像/生活手账）→ system_prompt，
+    # 装配统一走 context_assembly（评测端点同源）；手账基线时间戳同步给 session，避免首轮重复增量。
+    base_persona, journal_ts = await build_session_system_prompt_with_meta(event, persona_name)
     source_mtime = _get_persona_mtime(persona_name)
 
     session = create_agent(
         system_prompt=base_persona,
         persona_name=persona_name,
         create_by="Chat",
+        task_kind=TASK_CHAT,
         task_level="high",
         session_id=session_id,
     )
     session.persona_source_mtime = source_mtime
+    session._anchor_journal_ts = journal_ts
 
     registry.set_ai_session(session_id, session)
     # B-3 修复：函数入口（_get_or_create_ai_session 顶部）已调过一次

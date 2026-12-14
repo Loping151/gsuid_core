@@ -7,10 +7,11 @@
 """
 
 import re
+import json
 import inspect
 import contextvars
 from copy import deepcopy
-from typing import Any, Dict, List, Tuple, Union, Optional, TypeGuard
+from typing import Any, Dict, List, Tuple, Union, Literal, Optional, Protocol, TypeGuard, runtime_checkable
 
 from pydantic_ai import RunContext
 from pydantic_ai.tools import Tool
@@ -22,6 +23,20 @@ from gsuid_core.models import Event, Message
 from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.register import _TOOL_REGISTRY, ToolBase, _get_plugin_name_from_module
 from gsuid_core.utils.resource_manager import RM
+
+
+@runtime_checkable
+class _Subscriptable(Protocol):
+    def __getitem__(self, item: object) -> object: ...
+
+
+def _make_command_literal(keywords: tuple[str, ...]) -> object:
+    """动态构造 Literal[(*keywords, "")]，让工具 Schema 原生带 enum 校验。"""
+    lit_form: object = Literal
+    if isinstance(lit_form, _Subscriptable):
+        return lit_form[(*keywords, "")]
+    return str
+
 
 # ─── ContextVar ───────────────────────────────────────────────────────────────
 # AI 调用时为 dict（收集 send 内容），普通用户调用时为 None
@@ -178,13 +193,7 @@ class MockBot:
 def _is_image_string(s: str) -> bool:
     """检查字符串是否为图片数据（base64 编码或 data URI）。"""
     stripped = s.strip()
-    return (
-        stripped.startswith("link://")
-        or stripped.startswith("base64://")
-        or stripped.startswith("data:image/")
-        or stripped.startswith("http://")
-        or stripped.startswith("https://")
-    )
+    return stripped.startswith(("link://", "base64://", "data:image/", "http://", "https://"))
 
 
 def _message_to_text(message: Any) -> str:
@@ -253,42 +262,23 @@ def _assemble_trigger_output(call_ctx: Dict[str, Any], extra: object = None) -> 
         _remember_mcp_image_ids(extra, image_ids)
         _append_mcp_av_notes(parts, audio_ids, video_ids, file_ids)
         return "\n".join(parts)
+    from gsuid_core.ai_core.control.lines import format_rm_resource_hint
+
     if image_ids:
-        id_list = ", ".join(image_ids)
-        parts.append(
-            f"[已生成 {len(image_ids)} 张图片，资源ID: {id_list}。"
-            "如需发送给用户，请调用 send_message_by_ai 传入 image_ids。]"
-        )
+        parts.append(format_rm_resource_hint("image", image_ids))
     if audio_ids:
-        id_list = ", ".join(audio_ids)
-        parts.append(
-            f"[已生成 {len(audio_ids)} 个音频，资源ID: {id_list}。"
-            "如需发送给用户，请调用 send_message_by_ai 传入 audio_id。]"
-        )
+        parts.append(format_rm_resource_hint("audio", audio_ids))
     if video_ids:
-        id_list = ", ".join(video_ids)
-        parts.append(
-            f"[已生成 {len(video_ids)} 个视频，资源ID: {id_list}。"
-            "如需发送给用户，请调用 send_message_by_ai 传入 video_id。]"
-        )
+        parts.append(format_rm_resource_hint("video", video_ids))
     if file_ids:
-        id_list = ", ".join(file_ids)
-        parts.append(
-            f"[已生成 {len(file_ids)} 个文件，资源ID: {id_list}。"
-            "如需发送给用户，请调用 send_message_by_ai 传入 file_ids。]"
-        )
+        parts.append(format_rm_resource_hint("file", file_ids))
     return "\n".join(parts)
 
 
 async def run_trigger_via_mockbot(real_bot: Bot, fake_ev: Event, func: Any, extra: object = None) -> str:
     """用 MockBot 实跑一个触发器处理函数并收集其产出（不真正发给用户）。
 
-    供两处复用：
-    - to_ai 触发器的 AI 工具包装（``_ai_tool_wrapper`` 内联了等价逻辑）；
-    - 插件开发自测工具（``plugin_developer.test_plugin_command``）对**纯命令**触发器
-      （未声明 to_ai）的实跑——纯命令插件本就无需 to_ai 即可工作，自测也应支持，
-      避免开发代理因"找不到 to_ai 触发器"反复改代码陷入死循环。
-
+    供 to_ai 触发器包装与自主行动复跑触发器复用。
     返回收集到的文本 / 资源摘要；触发器无任何产出时返回空串（话术交调用方决定）。
     异常向上抛出，由调用方按需包装。
     """
@@ -308,7 +298,13 @@ async def run_trigger_via_mockbot(real_bot: Bot, fake_ev: Event, func: Any, extr
     return _assemble_trigger_output(call_ctx, extra)
 
 
-# ─── _register_trigger_as_ai_tool ─────────────────────────────────────────────
+def _clean_target_uid(raw: str) -> str:
+    val = (raw or "").strip()
+    if val.startswith("<") and val.endswith(">"):
+        val = val[1:-1].strip()
+    if val.startswith("@"):
+        val = val[1:].strip()
+    return val
 
 
 def _register_trigger_as_ai_tool(
@@ -319,6 +315,9 @@ def _register_trigger_as_ai_tool(
     trigger_type: str,
     covers: list[str] | None = None,
     aliases: list[str] | None = None,
+    timeout: Optional[float] = 60.0,
+    background: bool = False,
+    background_grace: float = 5.0,
 ) -> None:
     """
     将一个触发器函数包装为 AI 工具并注册到 _TOOL_REGISTRY["by_trigger"]。
@@ -352,142 +351,186 @@ def _register_trigger_as_ai_tool(
     except Exception:
         pass
 
-    # 取第一个 keyword 作为命令（用于填充 ev.command）
-    primary_keyword = keyword[0] if isinstance(keyword, tuple) else keyword
+    # 规范化多关键词元组（仅 command/prefix/fullmatch 暴露动作前缀，避免误切 regex/keyword）
+    raw_keywords = keyword if isinstance(keyword, tuple) else (keyword,)
+    keywords: tuple[str, ...] = tuple(dict.fromkeys(k for k in raw_keywords if isinstance(k, str) and k))
+    primary_keyword = keywords[0] if keywords else ""
+    multi_keywords = len(keywords) > 1 and trigger_type in ("command", "prefix", "fullmatch")
+    sorted_keywords = tuple(sorted(keywords, key=len, reverse=True))
+    ascii_kw_map = {kw.lower(): kw for kw in keywords if kw.isascii()}
 
     # 工具函数名：使用原函数名
     tool_func_name = func.__name__
 
-    async def _ai_tool_wrapper(ctx: RunContext[ToolContext], text: str, image_id: str = "", audio_id: str = "") -> str:
-        real_bot = ctx.deps.bot
+    def _matches_prefix(stripped: str, kw: str) -> bool:
+        if kw.isascii():
+            if not stripped[: len(kw)].lower() == kw.lower():
+                return False
+            if kw[-1].isalnum() and len(stripped) > len(kw):
+                nxt = stripped[len(kw)]
+                if nxt.isascii() and nxt.isalnum():
+                    return False
+            return True
+        return stripped.startswith(kw)
+
+    def _resolve_command_and_text(raw_command: str, raw_text: str) -> tuple[str, str, str]:
+        cmd = (raw_command or "").strip()
+        body = raw_text
+        if multi_keywords:
+            if cmd:
+                matched_cmd = (
+                    cmd if cmd in keywords else (ascii_kw_map[cmd.lower()] if cmd.lower() in ascii_kw_map else "")
+                )
+                if not matched_cmd:
+                    return (
+                        "",
+                        body,
+                        f"❌ 参数 command='{cmd}' 无效，可选值：{' / '.join(keywords)}（或留空按 text 前缀推断）",
+                    )
+                stripped = body.lstrip()
+                if _matches_prefix(stripped, matched_cmd):
+                    body = stripped[len(matched_cmd) :].lstrip()
+                return matched_cmd, body, ""
+            stripped = body.lstrip()
+            for kw in sorted_keywords:
+                if _matches_prefix(stripped, kw):
+                    return kw, stripped[len(kw) :].lstrip(), ""
+        return primary_keyword, body, ""
+
+    def _check_sv_access(ctx: RunContext[ToolContext]) -> Tuple[bool, str]:
         ev = ctx.deps.ev
-        assert real_bot is not None, "触发器 AI 工具调用时 bot 不能为 None"
-        assert ev is not None, "触发器 AI 工具调用时 ev 不能为 None"
-
-        # 权限检查：AI 调用时也需要遵守与用户直接触发相同的权限限制
-        # 注意：运行时读取 sv/plugins 的当前状态，而非注册时快照
-        if not sv.plugins.enabled:
-            return "❌ 该插件已禁用。"
+        if ev is None:
+            return False, "❌ 无法获取事件上下文。"
+        if sv.plugins is not None and not sv.plugins.enabled:
+            return False, "❌ 该插件已禁用。"
         if not sv.enabled:
-            return "❌ 该功能已禁用。"
-        if ev.user_pm > sv.plugins.pm:
-            return f"❌ 权限不足：该插件需要权限等级 {sv.plugins.pm}，当前用户权限等级为 {ev.user_pm}。"
+            return False, "❌ 该功能已禁用。"
+        if sv.plugins is not None and ev.user_pm > sv.plugins.pm:
+            return False, f"❌ 权限不足：该插件需要权限等级 {sv.plugins.pm}，当前用户权限等级为 {ev.user_pm}。"
         if ev.user_pm > sv.pm:
-            return f"❌ 权限不足：该功能需要权限等级 {sv.pm}，当前用户权限等级为 {ev.user_pm}。"
+            return False, f"❌ 权限不足：该功能需要权限等级 {sv.pm}，当前用户权限等级为 {ev.user_pm}。"
+        return True, ""
 
-        # 模拟 ev：深拷贝 event 后修改 text 和 command
-        fake_ev = deepcopy(ev)
-        fake_ev.text = text
-        fake_ev.command = primary_keyword
-        # raw_text 也要对齐，保证 trigger 内部逻辑一致
-        fake_ev.raw_text = f"{primary_keyword} {text}".strip()
-        # 允许 AI 传入已有的 RM 资源 ID（如之前生成的图片），供触发器做图生图/图生视频
-        if image_id:
-            fake_ev.image_id = image_id
-        # 允许 AI 传入已有的 RM 音频资源 ID（如之前生成的语音），供触发器做语音克隆等
-        if audio_id:
-            fake_ev.audio_id = audio_id
+    async def _ai_tool_wrapper(
+        ctx: RunContext[ToolContext],
+        text: str = "",
+        image_id: str = "",
+        audio_id: str = "",
+        at_user_id: str = "",
+        command: str = "",
+    ) -> str:
+        from gsuid_core.ai_core.register import execute_guarded_tool
 
-        # 如果触发器类型是 regex，需要模拟 regex 匹配
-        if trigger_type == "regex":
-            match = re.search(primary_keyword, text)
-            if match:
-                fake_ev.regex_dict = match.groupdict()
-                fake_ev.regex_group = match.groups()
-                fake_ev.command = "|".join(g if g is not None else "" for g in match.groups())
-            else:
-                fake_ev.regex_dict = {}
-                fake_ev.regex_group = ()
-                fake_ev.command = text
+        async def _call_with_ctx(run_ctx: RunContext[ToolContext]) -> str:
+            real_bot = run_ctx.deps.bot
+            ev = run_ctx.deps.ev
+            assert real_bot is not None, "触发器 AI 工具调用时 bot 不能为 None"
+            assert ev is not None, "触发器 AI 工具调用时 ev 不能为 None"
 
-        # 准备收集上下文
-        call_ctx: Dict[str, Any] = {
-            "texts": [],  # ai_return() 写入的文字
-            "image_ids": [],  # bot.send 拦截到的图片，通过 RM 注册后的资源 ID
-            "audio_ids": [],  # bot.send 拦截到的音频，通过 RM 注册后的资源 ID
-            "video_ids": [],  # bot.send 拦截到的视频，通过 RM 注册后的资源 ID
-            "file_ids": [],  # bot.send 拦截到的文件，通过 RM.register_file 登记的资源 ID
-            "bot_messages": [],  # bot.send(str/Message(text)) 拦截到的文字
-        }
+            chosen_command, effective_text, cmd_err = _resolve_command_and_text(command, text)
+            if cmd_err:
+                return cmd_err
+            fake_ev = deepcopy(ev)
+            fake_ev.text = effective_text
+            fake_ev.command = chosen_command
+            fake_ev.raw_text = f"{chosen_command} {effective_text}".strip()
+            if image_id:
+                fake_ev.image_id = image_id
+            if audio_id:
+                fake_ev.audio_id = audio_id
+            target_at = _clean_target_uid(at_user_id)
+            if target_at and target_at != str(fake_ev.bot_self_id):
+                fake_ev.at = target_at
+                fake_ev.at_list = [target_at, *[u for u in fake_ev.at_list if u != target_at]]
+            act_as_raw = run_ctx.deps.extra["act_as_user_id"] if "act_as_user_id" in run_ctx.deps.extra else ""
+            act_as = _clean_target_uid(act_as_raw) if isinstance(act_as_raw, str) else ""
+            if act_as and ev.user_pm == 0:
+                fake_ev.user_id = act_as
+                fake_ev.sender = {}
 
-        token = _AI_CALL_CONTEXT.set(call_ctx)
-        mock_bot = MockBot(real_bot, call_ctx)
+            if trigger_type == "regex":
+                match: Optional[re.Match[str]] = None
+                for pat in keywords or (chosen_command,):
+                    if not pat:
+                        continue
+                    match = re.search(pat, effective_text)
+                    if match:
+                        break
+                if match:
+                    fake_ev.regex_dict = match.groupdict()
+                    fake_ev.regex_group = match.groups()
+                    fake_ev.command = "|".join(g if g is not None else "" for g in match.groups())
+                else:
+                    fake_ev.regex_dict = {}
+                    fake_ev.regex_group = ()
+                    fake_ev.command = effective_text
 
-        try:
-            await func(mock_bot, fake_ev)
-        except Exception as e:
-            logger.exception(t("log.ai.trigger_ai_primary_keyword_fail", primary_keyword=primary_keyword, e=e))
-            return f"❌ 执行命令 [{primary_keyword}] 时发生错误: {e}。请尝试其他方式或检查输入参数。"
-        finally:
-            _AI_CALL_CONTEXT.reset(token)
+            try:
+                out = await run_trigger_via_mockbot(real_bot, fake_ev, func, run_ctx.deps.extra)
+            except Exception as e:
+                logger.exception(t("log.ai.trigger_ai_primary_keyword_fail", primary_keyword=chosen_command, e=e))
+                return f"❌ 执行命令 [{chosen_command}] 时发生错误: {e}。请尝试其他方式或检查输入参数。"
+            if out:
+                return out
+            return f"命令 [{chosen_command}] 已执行，但没有产出可发送的文本或图片。不要对用户说已经发出。"
 
-        # 组装返回值（只包含纯文本 + 资源 ID，图片数据绝不进入返回值）
-        parts: List[str] = []
-        parts.extend(call_ctx["texts"])
-        parts.extend(call_ctx["bot_messages"])
+        async def _call() -> str:
+            return await _call_with_ctx(ctx)
 
-        image_ids = _ctx_str_list(call_ctx, "image_ids")
-        audio_ids = _ctx_str_list(call_ctx, "audio_ids")
-        video_ids = _ctx_str_list(call_ctx, "video_ids")
-        file_ids = _ctx_str_list(call_ctx, "file_ids")
-        if _is_mcp_extra(ctx.deps.extra):
-            # 是否真的附上要等字节校验。这里先不说「已附带」，避免外链失败时模型不再去取图。
-            _remember_mcp_image_ids(ctx.deps.extra, image_ids)
-            _append_mcp_av_notes(parts, audio_ids, video_ids, file_ids)
+        resolved_cmd, resolved_text, cmd_err = _resolve_command_and_text(command, text)
+        if cmd_err:
+            return cmd_err
+        norm_text = resolved_text.strip()
+        clean_at = _clean_target_uid(at_user_id)
+        key_cmd = resolved_cmd if multi_keywords else ""
+        args_key = (
+            json.dumps((key_cmd, norm_text, image_id, audio_id, clean_at), ensure_ascii=False)
+            if (key_cmd or norm_text or image_id or audio_id or clean_at)
+            else ""
+        )
+        res = await execute_guarded_tool(
+            tool_func_name,
+            ctx,
+            _call,
+            call_with_ctx=_call_with_ctx,
+            check_func=_check_sv_access,
+            timeout=timeout,
+            track_health=True,
+            raw_passthrough=True,
+            background=background,
+            background_grace=background_grace,
+            background_label=resolved_cmd or primary_keyword,
+            background_args_key=args_key,
+        )
+        return res if isinstance(res, str) else str(res)
+
+    effective_doc = to_ai_doc
+    if multi_keywords and "command:" not in effective_doc:
+        opts = "/".join(keywords)
+        cmd_line = f"    command: 动作前缀（可选：{opts}；留空按 text 前缀推断，默认 {primary_keyword}）"
+        if "\nReturns:" in effective_doc and "Args:" in effective_doc:
+            effective_doc = effective_doc.replace("\nReturns:", f"\n{cmd_line}\n\nReturns:", 1)
+        elif "Args:" in effective_doc:
+            effective_doc = f"{effective_doc.rstrip()}\n{cmd_line}"
         else:
-            if image_ids:
-                image_count = len(image_ids)
-                id_list = ", ".join(image_ids)
-                parts.append(
-                    f"[已生成 {image_count} 张图片，资源ID: {id_list}。"
-                    f"请调用 send_message_by_ai 工具传入 image_ids 将图片发送给用户，"
-                    f"或根据用户意图决定是否发送。]"
-                )
-            if audio_ids:
-                audio_count = len(audio_ids)
-                id_list = ", ".join(audio_ids)
-                parts.append(
-                    f"[已生成 {audio_count} 个音频，资源ID: {id_list}。"
-                    f"请调用 send_message_by_ai 工具传入 audio_id 将音频发送给用户，"
-                    f"或根据用户意图决定是否发送。]"
-                )
-            if video_ids:
-                video_count = len(video_ids)
-                id_list = ", ".join(video_ids)
-                parts.append(
-                    f"[已生成 {video_count} 个视频，资源ID: {id_list}。"
-                    f"请调用 send_message_by_ai 工具传入 video_id 将视频发送给用户，"
-                    f"或根据用户意图决定是否发送。]"
-                )
-            if file_ids:
-                id_list = ", ".join(file_ids)
-                parts.append(
-                    f"[已生成 {len(file_ids)} 个文件，资源ID: {id_list}。"
-                    f"请调用 send_message_by_ai 工具传入 file_ids 将文件发送给用户，"
-                    f"或根据用户意图决定是否发送。]"
-                )
-
-        if parts:
-            return "\n".join(parts)
-
-        # 没有拦截到文本或图片。禁止谎称已经发给用户。
-        return f"命令 [{primary_keyword}] 已执行，但没有产出可发送的文本或图片。不要对用户说已经发出。"
+            effective_doc = f"{effective_doc.rstrip()}\n\nArgs:\n{cmd_line}"
 
     # 手动设置元数据，使 PydanticAI 能正确解析
     _ai_tool_wrapper.__name__ = tool_func_name
     _ai_tool_wrapper.__qualname__ = func.__qualname__
     _ai_tool_wrapper.__module__ = func.__module__
-    _ai_tool_wrapper.__doc__ = to_ai_doc
+    _ai_tool_wrapper.__doc__ = effective_doc
 
-    # 构造 __annotations__ 和 __signature__
-    _ai_tool_wrapper.__annotations__ = {
+    # 构造 __annotations__ 和 __signature__（command 置于末尾且默认 ""，避免单关键词位置移位或 Pydantic 回填首项）
+    annotations: dict[str, object] = {
         "ctx": RunContext[ToolContext],
         "text": str,
         "image_id": str,
         "audio_id": str,
+        "at_user_id": str,
         "return": str,
     }
-
+    text_default = "" if trigger_type == "fullmatch" else inspect.Parameter.empty
     new_params = [
         inspect.Parameter(
             "ctx",
@@ -498,6 +541,7 @@ def _register_trigger_as_ai_tool(
             "text",
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             annotation=str,
+            default=text_default,
         ),
         inspect.Parameter(
             "image_id",
@@ -511,7 +555,26 @@ def _register_trigger_as_ai_tool(
             annotation=str,
             default="",
         ),
+        inspect.Parameter(
+            "at_user_id",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            annotation=str,
+            default="",
+        ),
     ]
+    if multi_keywords:
+        # 动态构造 Literal[(*keywords, "")]，让 JSON Schema 原生带 enum 并在参数校验阶段拦截非法动作词
+        cmd_annotation = _make_command_literal(keywords)
+        annotations["command"] = cmd_annotation
+        new_params.append(
+            inspect.Parameter(
+                "command",
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                annotation=cmd_annotation,
+                default="",
+            )
+        )
+    _ai_tool_wrapper.__annotations__ = annotations
     # FunctionType 静态无 __signature__ 字段; 改 setattr 动态写入, pyright 不再标红
     # （与 register.py 的 @ai_tools 装饰器同款写法保持一致）。
     setattr(
@@ -530,14 +593,22 @@ def _register_trigger_as_ai_tool(
 
     merged_covers = covers_from_trigger_keywords(keyword, covers)
 
+    def _resolve_sv_pm() -> int:
+        return min(int(sv.pm), int(sv.plugins.pm) if sv.plugins is not None else 6)
+
     tool_base = ToolBase(
         name=tool_func_name,
-        description=to_ai_doc,
+        description=effective_doc,
         plugin=plugin_name,
         tool=tool_obj,
         category="by_trigger",
         covers=merged_covers,
         aliases=aliases,
+        check_func=_check_sv_access,
+        code_callable=not background,
+        check_in_wrapper=True,
+        pm=_resolve_sv_pm(),
+        pm_resolver=_resolve_sv_pm,
     )
 
     if "by_trigger" not in _TOOL_REGISTRY:

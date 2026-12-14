@@ -12,7 +12,6 @@ from gsuid_core.ai_core.persona.prompts import (
 )
 from gsuid_core.ai_core.heartbeat.decision import (
     DECISION_USER_TEMPLATE,
-    REACTIVE_GATE_TEMPLATE,
     PROACTIVE_MESSAGE_USER_TEMPLATE,
 )
 from gsuid_core.ai_core.persona.chat_style import ANSWER_CONTRACT
@@ -23,15 +22,17 @@ DEFAULT_GROUP_NAME = "默认"
 BUILTIN_PERSONA_NAME = "早柚"
 
 _SPEECH_BLOCK = "台词长度：建议不超过 {{soft}} 字（用户明确要求详细时除外）。\n发言形态：{{segment_hint}}"
-_APPEARANCE_LINE = "我的样子：{{appearance}}\n图中角色与此一致才是你；不要人称混乱。"
+_APPEARANCE_LINE = (
+    "我的外貌特征：{{appearance}}\n"
+    "（仅当有人问及外貌或指认图中角色是否为你时参考；日常表情包或普通配图不要主动辨认是不是自己。）"
+)
 _DATE_LINE = "当前日期：{{date}}"
 _CAPABILITY_HEADING = "## 可委派能力代理"
 _ROSTER_WRAP = (
-    "（可用能力代理——须 "
-    '`create_subagent(agent_profile="<node_id>", task=...)` 委派，'
-    "agent_profile 只填下列 node_id，禁止自造名字：\n"
+    '（`create_subagent(agent_profile="<node_id>", task=...)`，'
+    "node_id 见下或由 find_tools/本轮提示给出，禁自造：\n"
     "{{lines}}\n"
-    "提醒的增删改查在主会话；禁止声称没有对应工具。）"
+    "提醒管理在主会话；禁称无工具。）"
 )
 _CLOSING = "你首先是「{{char_name}}」：口吻是角色；该查就调工具；{{render_clause}}未点名优先 <SILENCE>。"
 RENDER_CLAUSE_WHEN_ALLOWED = "多项数据出图；"
@@ -52,7 +53,7 @@ SPECS: tuple[PromptSpec, ...] = (
         "framework_core",
         "会话·系统提示",
         "框架底线",
-        "主人格、定时任务执行体和巡检发言会附上这一段。留空则不附。默认组每次启动从程序写回。",
+        "主人格、定时任务执行体、巡检发言和自主发言会附上这一段。留空则不附。默认组每次启动从程序写回。",
         (),
     ),
     PromptSpec(
@@ -73,8 +74,8 @@ SPECS: tuple[PromptSpec, ...] = (
         "meme_protocol",
         "会话·系统提示",
         "表情协议",
-        "人格打开「允许表情回复」时写入系统提示。情绪词和场景词由程序填入。{{meme_frequency}} 由人格的表情频率决定。",
-        ("emotion_words", "scene_words", "meme_frequency"),
+        "人格打开「允许表情回复」时写入系统提示。{{meme_frequency}} 由人格的表情频率决定。",
+        ("meme_frequency",),
     ),
     PromptSpec(
         "closing",
@@ -99,13 +100,6 @@ SPECS: tuple[PromptSpec, ...] = (
         (),
     ),
     PromptSpec(
-        "soft_trigger",
-        "会话·每轮注入",
-        "续聊软触发",
-        "免唤醒续聊、且这条没有 @ 时，加在本轮 user 末尾。",
-        (),
-    ),
-    PromptSpec(
         "identity",
         "会话·每轮注入",
         "身份锚",
@@ -113,45 +107,10 @@ SPECS: tuple[PromptSpec, ...] = (
         ("char_name",),
     ),
     PromptSpec(
-        "transaction_priority",
-        "会话·每轮注入",
-        "先办事",
-        "这轮看得出要查数或办事时注入。群聊里这句会被后缀裁掉。",
-        (),
-    ),
-    PromptSpec(
         "followup",
         "会话·每轮注入",
         "省略跟进",
         "同一人用很短的句子接着上一轮动作时注入。",
-        (),
-    ),
-    PromptSpec(
-        "soft_continue",
-        "会话·每轮注入",
-        "同人短续聊",
-        "你刚回过，同一个人马上又说一句时注入。",
-        (),
-    ),
-    PromptSpec(
-        "speaker_recall",
-        "会话·每轮注入",
-        "先回忆说话人",
-        "群里办事要填说话人身上的事实、而这句没写时注入。",
-        (),
-    ),
-    PromptSpec(
-        "memory_qa",
-        "会话·每轮注入",
-        "问已有记忆",
-        "在问以前说过的话，或私聊问答时注入。",
-        (),
-    ),
-    PromptSpec(
-        "multi_speaker",
-        "会话·每轮注入",
-        "多人发言",
-        "一条消息里混了至少两个说话人，且有人在找你时注入。",
         (),
     ),
     PromptSpec(
@@ -198,26 +157,11 @@ SPECS: tuple[PromptSpec, ...] = (
         ),
     ),
     PromptSpec(
-        "reactive_gate",
-        "定时巡检",
-        "续聊软门",
-        "免唤醒续聊时，判断这条是不是还在跟人格说话。末尾的 JSON 输出要求由程序固定，显示在正文下面。",
-        ("speaker_desc", "history_context"),
-    ),
-    PromptSpec(
         "scheduled_executor",
         "定时任务",
         "定时任务执行体",
         "替换人格。条件不满足时要保持只输出沉默标记。",
         (),
-    ),
-    PromptSpec(
-        "aside_comment",
-        "命令补充",
-        "命令补充",
-        "命令回执发出后、决定补一句时使用。程序会填入插件、源码摘录、已有记忆和工具约束。"
-        "默认组每次启动从程序写回；要改这段，请复制一个提示词组再改。",
-        ("plugin_label", "source_section", "memory_section", "tool_clause"),
     ),
     PromptSpec(
         "autonomy_system_guide",
@@ -226,6 +170,13 @@ SPECS: tuple[PromptSpec, ...] = (
         "人格空闲时自己观察和行动使用。正文不含当天时间和具体业务词。",
         (),
     ),
+    PromptSpec(
+        "autonomy_speak",
+        "自主行动",
+        "自主发言",
+        "自主行动决定开口时，将草稿收束成人格口吻的短句。上下文、对象称呼与草稿由程序填入。",
+        ("context_section", "addressing_section", "draft", "length_rule", "meme_rule"),
+    ),
 )
 
 _SPEC_BY_KEY: dict[str, PromptSpec] = {spec.key: spec for spec in SPECS}
@@ -233,10 +184,6 @@ _SPEC_BY_KEY: dict[str, PromptSpec] = {spec.key: spec for spec in SPECS}
 
 def spec_keys() -> frozenset[str]:
     return frozenset(_SPEC_BY_KEY)
-
-
-def spec_of(key: str) -> PromptSpec:
-    return _SPEC_BY_KEY[key]
 
 
 def default_body(key: str) -> str:
@@ -257,13 +204,10 @@ def default_body(key: str) -> str:
         return TOOL_ORCHESTRATION_CONSTRAINTS
     if key == "meme_protocol":
         return (
-            "发表情只有一种写法：单独写一行 `<meme:情绪>`，或 `<meme:情绪 场景>`。\n"
-            "情绪只能是：{{emotion_words}}。\n"
-            "场景可以不写，只能是：{{scene_words}}。\n"
-            "不发：查资料、交付结果、讲正事、回答要准确的问题；拒绝不当请求；对方认真求助时。\n"
-            "{{meme_frequency}}\n"
-            "一条回复最多一个表情。表情不算台词字数，也不是括号动作。"
-            "可以只写这一行，也可以这一行后面再写一句台词。"
+            "发表情独占一行 `<meme:2-15字态度/梗短语>`（禁写角色外貌，如 `<meme:气鼓鼓轻微抗议>`、"
+            "`<meme:尴尬冒冷汗>`）；每条最多一个，首行先图后字，末行先字后图，可单发代替整句，不计台词字数。\n"
+            "不发：严肃查资料、天气/提醒等工具查询回执、长篇报告、拒绝违规请求、对方认真求助正事时。\n"
+            "{{meme_frequency}}"
         )
     if key == "date_line":
         return _DATE_LINE
@@ -277,56 +221,39 @@ def default_body(key: str) -> str:
         return format_template_to_mustache(DECISION_USER_TEMPLATE)
     if key == "heartbeat_speak":
         return format_template_to_mustache(PROACTIVE_MESSAGE_USER_TEMPLATE)
-    if key == "reactive_gate":
-        return format_template_to_mustache(REACTIVE_GATE_TEMPLATE)
     if key == "scheduled_executor":
         return SCHEDULED_TASK_EXECUTOR_PROMPT
-    if key == "aside_comment":
-        from gsuid_core.ai_core.command_aside.prompt import ASIDE_COMMENT_BODY
-
-        return ASIDE_COMMENT_BODY
     if key == "autonomy_system_guide":
-        from gsuid_core.ai_core.autonomy.prompt import AUTONOMY_SYSTEM_GUIDE
+        from gsuid_core.ai_core.autonomy.runner import AUTONOMY_SYSTEM_GUIDE
 
         return AUTONOMY_SYSTEM_GUIDE
-    if key == "soft_trigger":
-        from gsuid_core.ai_core.context_assembly import SOFT_TRIGGER_NOTE
+    if key == "autonomy_speak":
+        from gsuid_core.ai_core.proactive.speak import AUTONOMY_SPEAK_USER_TEMPLATE
 
-        return SOFT_TRIGGER_NOTE
+        return format_template_to_mustache(AUTONOMY_SPEAK_USER_TEMPLATE)
     if key == "identity":
         return (
             "（身份：你是「{{char_name}}」。自我指称只按角色卡；他人绰号不等于你的身份，禁止改物种/性别/名字去迎合。）"
         )
-    if key == "transaction_priority":
-        return "（本轮有实际事务，优先调工具完成；人设口吻不是跳过理由。）"
     if key == "followup":
-        from gsuid_core.ai_core.interaction_scaffold import FOLLOWUP_HINT
-
-        return FOLLOWUP_HINT
-    if key == "soft_continue":
-        from gsuid_core.ai_core.interaction_scaffold import SOFT_CONTINUE_HINT
-
-        return SOFT_CONTINUE_HINT
-    if key == "speaker_recall":
-        from gsuid_core.ai_core.interaction_scaffold import SPEAKER_RECALL_HINT
-
-        return SPEAKER_RECALL_HINT
-    if key == "memory_qa":
-        from gsuid_core.ai_core.interaction_scaffold import MEMORY_QA_HINT
-
-        return MEMORY_QA_HINT
-    if key == "multi_speaker":
-        from gsuid_core.ai_core.interaction_scaffold import MULTI_SPEAKER_HINT
-
-        return MULTI_SPEAKER_HINT
+        return (
+            "\n\n（系统提示：这句是对你们上一轮动作的省略式跟进，对象承接上文。"
+            "若要改/取消/暂停一个已建立的安排：先用列表类工具（如 list_scheduled_tasks）定位到目标那一条，"
+            "再用对应的 modify/cancel/pause 工具精确操作——绝不要新建一条重复的；"
+            "若是换个对象再查一遍，沿用上一轮的查询方式补全参数后真正去查。没调工具前不要说已完成。）"
+        )
     if key == "address_gate":
-        from gsuid_core.ai_core.interaction_scaffold import ADDRESS_GATE_HINT
-
-        return ADDRESS_GATE_HINT
+        return (
+            "\n\n（系统提示：这条消息 @ 的是群里另一个人、并不是在叫你，本轮已不提供任何工具。"
+            "与你无关就输出 <SILENCE> 保持沉默，至多旁观轻带一句；绝不替被 @ 的人回话、绝不演成 TA。）"
+        )
     if key == "quote_tome":
-        from gsuid_core.ai_core.interaction_scaffold import QUOTE_TOME_HINT
-
-        return QUOTE_TOME_HINT
+        return (
+            "\n\n（系统提示：对方引用了你的消息，不等于在找你。"
+            "若对方只是借你之前的消息当指代物/证据回答群里别人的提问（如前一句别人刚问、对方引用你只回“这/这个/看上面”），"
+            "或是围观感叹/随口评价、在跟别人说话、故意惹你，没有向你提出具体问题或请求，输出 <SILENCE>；"
+            "仅在向你追问/反驳/吩咐时才开口。）"
+        )
     raise KeyError(key)
 
 

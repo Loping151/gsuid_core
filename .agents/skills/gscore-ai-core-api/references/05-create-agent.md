@@ -20,6 +20,8 @@ def create_agent(
     session_id: Optional[str] = None,
     is_subagent: bool = False,
     dynamic_tools: Optional[bool] = None,
+    ...,
+    task_kind: Optional[str] = None,
 ) -> GsCoreAIAgent
 ```
 
@@ -37,6 +39,28 @@ def create_agent(
 | `session_id` | `str` | `None` | 会话 ID（关联 session 日志）；缺省自动派生一次性 subagent id |
 | `is_subagent` | `bool` | `False` | 为 True 时日志落独立子目录 |
 | `dynamic_tools` | `bool` | `None` | 五层自动装配（`dynamic` 工具能力族）开关：`True`=每轮装配并与显式 `tools` 合并；`False`=永不装配；`None`=沿用旧门（`create_by` 属 agentic 白名单且未传 `tools` 才装配） |
+| `task_kind` | `str` | `None` | 任务类型 ID。给了才能被用户在「任务配置 → 按任务指定模型」里改档或指定配置文件；`None` 只按 `task_level` 选模型 |
+
+**按任务覆盖模型**：插件想让自己的 Agent 出现在 WebConsole 的覆盖面板里，先登记任务类型，再在 `create_agent` 传同一个 ID：
+
+```python
+from gsuid_core.ai_core.configs.task_kinds import AITaskKind, register_ai_task_kind
+
+KIND = register_ai_task_kind(
+    AITaskKind(
+        id="myplugin_summary",
+        title="群聊总结",
+        desc="每日群聊总结",
+        group="plugin",
+        default_level="low",
+        # 该任务在 token 统计里的记账键 = lower(create_by)，统计页据此 join 用量
+        stats_keys=("mypluginsummary",),
+    )
+)
+agent = create_agent(system_prompt="...", task_level="low", task_kind=KIND.id, create_by="MyPluginSummary")
+```
+
+用户没覆盖时仍按 `task_level` 取配置；覆盖指向的配置文件被删除后自动回退 `task_level`。
 
 **示例**：
 
@@ -95,23 +119,23 @@ async def get_main_agent_tools(query: str = "") -> ToolList
 返回**框架保底工具池**——即 `category="self"` 和 `category="buildin"` 两个分类下的**全部**工具，
 无条件加载、不受向量搜索影响。`query` 参数已废弃保留（仅作签名兼容），保底工具不再依赖 query 筛选。
 
-主Agent 的完整工具列表 = 保底工具池（本函数）+ 语境工具池（`get_tools_by_context_tags`）
-+ 查询工具池（`search_tools`），后两者合并去重后受附加数量上限约束。
+主Agent 的完整工具列表 = 保底工具池（本函数）+ 状态驱动工具 + 查询工具池（`search_tools`），
+查询池族展开后受附加数量上限约束。语境工具池已于 `27aa5780`（2026-09-24）移除。
 
 > 保底池加载机制与 category 关系详见 [§3.2 分类说明](./03-tool-categories.md)。
 
-## 5.4 `handle_ai_chat` — AI聊天入口
+## 5.4 `handle_inbox_turn` — AI 收件箱轮入口
 
 ```python
-from gsuid_core.ai_core.handle_ai import handle_ai_chat
+from gsuid_core.ai_core.handle_ai import handle_inbox_turn
 
-async def handle_ai_chat(bot: Bot, event: Event)
+async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome
 ```
 
 **工作流程**：
-1. 双层长度防护：硬截断 + 智能摘要
-2. 意图识别：使用分类器判断用户意图（闲聊/工具/问答）
-3. 获取 AI Session（含 system_prompt/Persona）
-4. 准备上下文（历史记录 + 记忆检索）
-5. 调用 Agent 生成回复
-6. 发送回复给用户
+1. `handler` 写 A 轨（EventLink/seq），`classify_wake` 定唤醒类型，`InboxScheduler` settle 合并
+2. 双层长度防护：硬截断 + 智能摘要
+3. 意图识别：使用分类器判断用户意图（闲聊/工具/问答）
+4. 获取 AI Session（含 system_prompt/Persona）
+5. TurnRouter 判软唤醒相关性 → `run_interactive_turn`（线程视图 + inbox/evidence 块）
+6. `parse_reply_plan` 解析 `<reply #seq>` → 分组发送（EventLink 出站绑定）

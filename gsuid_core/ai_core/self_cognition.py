@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.ai_core.memory.scope import ScopeType, make_scope_key, self_scope_key, self_scope_read_keys
-from gsuid_core.ai_core.memory.relative_schedule import (
+from gsuid_core.ai_core.memory.retrieval.event_time import (
     preference_written_on,
     one_off_schedule_expired,
     looks_like_one_off_relative_schedule,
@@ -44,8 +44,9 @@ _MAX_NOTE_CHARS = 200
 # self_model 的合法列表字段
 _FIELDS = ("commitments", "preferences_learned", "recurring_topics", "self_notes")
 _ONTOLOGY_FIELD = "self_ontology"
-# 笔记里点名的用户。短数字（日期、版本）不算。
+# 笔记里点名的用户。短数字（日期、版本）不算；紧跟昵称后的括号 4 位以上数字视作用户 ID。
 _PINNED_SPEAKER_RE = re.compile(r"\d{5,}|[0-9A-Fa-f]{16,}")
+_PAREN_SPEAKER_ID_RE = re.compile(r"[\u4e00-\u9fffA-Za-z_]{1,20}[(（](\d{4,})[)）]")
 _USER_MENTION_RE = re.compile(r"(?:用户ID[:：\s]*|用户[:：\s]*)([a-zA-Z0-9_\-]+)")
 # 主人常驻自述槽（如常住地）。
 _STANDING_PREF_CONTEXTS = frozenset({"location"})
@@ -65,8 +66,10 @@ def default_self_ontology() -> str:
 async def ensure_self_ontology(bot_id: str, persona_name: str) -> str:
     """框架写入本体知识；空则填默认模板。"""
     from gsuid_core.ai_core.state_store import state_mutate, state_get_value
+    from gsuid_core.ai_core.persona_reset.guard import is_scope_frozen, is_persona_frozen
 
-    raw = await state_get_value(_self_scope(bot_id, persona_name), _SELF_MODEL_KEY)
+    scope = _self_scope(bot_id, persona_name)
+    raw = await state_get_value(scope, _SELF_MODEL_KEY)
     if isinstance(raw, dict) and _ONTOLOGY_FIELD in raw:
         val = raw[_ONTOLOGY_FIELD]
         text_val = ""
@@ -78,22 +81,26 @@ async def ensure_self_ontology(bot_id: str, persona_name: str) -> str:
             # 旧版冗长模板自动换成紧凑版
             if "群友讨论这些名字" in text_val or "群里的 bot 统计" in text_val:
                 text_val = default_self_ontology()
+                if is_persona_frozen(persona_name) or is_scope_frozen(scope):
+                    return text_val
 
                 def _mutate_refresh(current: Any) -> Dict[str, object]:
                     model = _self_model_state(current)
                     model[_ONTOLOGY_FIELD] = text_val
                     return model
 
-                await state_mutate(_self_scope(bot_id, persona_name), _SELF_MODEL_KEY, _mutate_refresh)
+                await state_mutate(scope, _SELF_MODEL_KEY, _mutate_refresh)
             return text_val
     text = default_self_ontology()
+    if is_persona_frozen(persona_name) or is_scope_frozen(scope):
+        return text
 
     def _mutate(current: Any) -> Dict[str, object]:
         model = _self_model_state(current)
         model[_ONTOLOGY_FIELD] = text
         return model
 
-    await state_mutate(_self_scope(bot_id, persona_name), _SELF_MODEL_KEY, _mutate)
+    await state_mutate(scope, _SELF_MODEL_KEY, _mutate)
     return text
 
 
@@ -140,20 +147,15 @@ async def add_self_note(
     persona_name: str,
     content: str,
     field: str = "self_notes",
+    *,
+    scope_key: str = "",
+    owner_user_id: str = "",
 ) -> bool:
-    """向自我模型的指定字段追加一条记录（C3-a 实时偏好写入补丁）。
+    """向自我模型的指定字段追加一条记录（会话级 scope 隔离，防止跨群广播）。
 
     走 state_mutate 乐观锁完成读-改-写，并做写入限流：单条截断、列表去重、
     每字段最多保留 ``_MAX_ITEMS_PER_FIELD`` 条（超出丢弃最早条目），
     避免用户玩笑刷爆 self_model。
-
-    Args:
-        bot_id:  机器人 ID
-        content: 笔记内容
-        field:   目标字段，须为 _FIELDS 之一，默认 "self_notes"
-
-    Returns:
-        是否写入成功
     """
     from gsuid_core.ai_core.state_store import state_mutate
 
@@ -172,30 +174,51 @@ async def add_self_note(
         logger.warning(i18n_t("log.ai.selfcog_refused_persist_persistent_inject", p0=content[:60]))
         return False
 
+    resolved_scope = scope_key.strip()
+    owner_uid = owner_user_id.strip()
+    stored_text = content
+    if field == "preferences_learned" and owner_uid and owner_uid not in content:
+        stored_text = f"用户({owner_uid})：{content}"[:_MAX_NOTE_CHARS]
+
     def _mutate(current: Any) -> Dict[str, object]:
         model = _self_model_state(current)
         raw_items = model[field]
         items: list[str] = [x for x in raw_items if isinstance(x, str)] if isinstance(raw_items, list) else []
-        if content in items:
-            items.remove(content)
-        items.append(content)
+        if stored_text in items:
+            items.remove(stored_text)
+        items.append(stored_text)
         if len(items) > _MAX_ITEMS_PER_FIELD:
             items = items[-_MAX_ITEMS_PER_FIELD:]
         model[field] = items
         return model
 
-    await state_mutate(_self_scope(bot_id, persona_name), _SELF_MODEL_KEY, _mutate)
-    # 同步认知节点：让「我记过什么」能被 search_cognition 命中，而不是只能等
-    # 下一轮稳定前缀。称呼/禁忌这类**规则**优先落 AIMemPreference，此处只留非规则反思。
+    # 群/私聊会话内写入的承诺与反思落在本会话 scope，不污染全局 self:{bot}:{persona}
+    target_state_scope = (
+        resolved_scope
+        if (resolved_scope and field in ("commitments", "self_notes"))
+        else _self_scope(bot_id, persona_name)
+    )
+    from gsuid_core.ai_core.persona_reset.guard import is_scope_frozen, is_persona_frozen
+
+    if is_persona_frozen(persona_name) or is_scope_frozen(target_state_scope):
+        return False
+    await state_mutate(target_state_scope, _SELF_MODEL_KEY, _mutate)
     from gsuid_core.ai_core.cognition.distill import distill_self_note
 
-    await distill_self_note(note=content, note_type=field, bot_id=bot_id, persona_name=persona_name)
+    await distill_self_note(
+        note=stored_text,
+        note_type=field,
+        bot_id=bot_id,
+        persona_name=persona_name,
+        scope_key=resolved_scope,
+        owner_user_id=owner_uid,
+    )
     logger.debug(
         i18n_t(
             "log.ai.selfcog_bot_id_self_model_field",
             bot_id=bot_id,
             field=field,
-            content=content,
+            content=stored_text,
         )
     )
     return True
@@ -237,7 +260,12 @@ async def overwrite_self_model_field(
         model[field] = cleaned
         return model
 
-    await state_mutate(_self_scope(bot_id, persona_name), _SELF_MODEL_KEY, _mutate)
+    from gsuid_core.ai_core.persona_reset.guard import is_scope_frozen, is_persona_frozen
+
+    scope = _self_scope(bot_id, persona_name)
+    if is_persona_frozen(persona_name) or is_scope_frozen(scope):
+        return False
+    await state_mutate(scope, _SELF_MODEL_KEY, _mutate)
     logger.info(
         i18n_t(
             "log.ai.selfcog_bot_id_self_field",
@@ -262,20 +290,24 @@ async def retrieve_self_episodes(bot_id: str, persona_name: str, limit: int = 3)
     Returns:
         以 `【我之前说过/做过】` 开头的文本块；无记录时返回空串。
     """
+    from datetime import datetime, timezone
+
     from sqlmodel import col, select
 
     from gsuid_core.utils.database.base_models import async_maker
     from gsuid_core.ai_core.memory.database.models import AIMemEpisode
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
 
     scope_keys = self_scope_read_keys(bot_id or "default", persona_name)
+    watermark_ts = await ensure_isolation_watermark_ts()
     try:
         async with async_maker() as session:
-            result = await session.execute(
-                select(AIMemEpisode)
-                .where(col(AIMemEpisode.scope_key).in_(scope_keys))
-                .order_by(col(AIMemEpisode.valid_at).desc())
-                .limit(limit)
-            )
+            stmt = select(AIMemEpisode).where(col(AIMemEpisode.scope_key).in_(scope_keys))
+            if watermark_ts > 0.0:
+                # AIMemEpisode.valid_at 以 UTC naive 落库，必须转 UTC 避免东八区 8 小时错位
+                wm_utc_naive = datetime.fromtimestamp(watermark_ts, tz=timezone.utc).replace(tzinfo=None)
+                stmt = stmt.where(col(AIMemEpisode.valid_at) >= wm_utc_naive)
+            result = await session.execute(stmt.order_by(col(AIMemEpisode.valid_at).desc()).limit(limit))
             rows = list(result.scalars().all())
     except Exception as e:
         logger.debug(i18n_t("log.ai.selfcog_self_episodic_memory_fail", e=e))
@@ -292,51 +324,8 @@ async def retrieve_self_episodes(bot_id: str, persona_name: str, limit: int = 3)
     return "\n".join(lines)
 
 
-def get_capability_domains() -> Dict[str, List[str]]:
-    """按 capability_domain 聚合已注册工具，未声明的按 category 兜底（C3-d）。
-
-    Returns:
-        {能力域名称: [工具名, ...]}
-    """
-    from gsuid_core.ai_core.register import get_registered_tools
-
-    # category 兜底标签
-    cat_labels = {
-        "self": "核心能力",
-        "buildin": "基础工具",
-        "common": "常用工具",
-        "media": "多媒体处理",
-        "default": "子任务工具",
-        "by_trigger": "插件功能",
-    }
-    domains: Dict[str, List[str]] = {}
-    registry = get_registered_tools()
-    for category, tools in registry.items():
-        for tool_name, tool_base in tools.items():
-            # capability_domain 是 ToolBase 已声明字段，直接访问；缺省按 category 兜底
-            domain = tool_base.capability_domain or (cat_labels[category] if category in cat_labels else category)
-            domains.setdefault(domain, []).append(tool_name)
-    return domains
-
-
-async def _compute_live_recurring_topics(
-    scope_key: str,
-    top_n: int = 5,
-) -> List[str]:
-    """从 group_profile 的累计 tag 频次实时计算本 scope 的"反复出现的话题"。
-
-    group_profile.record_entity_tags 在每次 ingestion 时累加该 scope 的实体标签
-    频次（见 ai_core/memory/group_profile.py），这里直接取 top-N 即可。
-    无法读取（未配置 / 表不存在 / 该 scope 没积累）时返回空列表，
-    让上层退回静态 self_model.recurring_topics。
-
-    Args:
-        scope_key: 已格式化的 scope（如 "group:xxx"）
-        top_n:     返回的话题数量上限
-
-    Returns:
-        话题字符串列表（按频次降序）；任何异常都返回空 list 不抛
-    """
+async def _compute_live_recurring_topics(scope_key: str, top_n: int = 5) -> List[str]:
+    """从 group_profile 的累计 tag 频次读取本 scope 的常见话题；无记录时返回空列表。"""
     if not scope_key:
         return []
     try:
@@ -344,6 +333,32 @@ async def _compute_live_recurring_topics(
     except ImportError:
         return []
     return await get_context_tags(scope_key, top_n=top_n)
+
+
+_SELF_MODEL_BLOCK_MAX_CHARS = 600
+_SELF_MODEL_ITEM_DISPLAY_MAX = 120
+_SELF_MODEL_INJECT_ITEMS_MAX = 3
+
+
+def _dedup_recent_notes(items: Sequence[str], *, limit: int = _SELF_MODEL_INJECT_ITEMS_MAX) -> list[str]:
+    """倒序选取近期非重复笔记（跳过相似刷屏条），保持旧→新顺序返回。"""
+    kept_rev: list[str] = []
+    for raw in reversed(items):
+        cleaned = " ".join((raw or "").split()).strip()
+        if not cleaned:
+            continue
+        clipped = (
+            cleaned
+            if len(cleaned) <= _SELF_MODEL_ITEM_DISPLAY_MAX
+            else (cleaned[: _SELF_MODEL_ITEM_DISPLAY_MAX - 1] + "…")
+        )
+        if _rule_subsumed(clipped, kept_rev):
+            continue
+        kept_rev.append(clipped)
+        if len(kept_rev) >= limit:
+            break
+    kept_rev.reverse()
+    return kept_rev
 
 
 async def build_self_cognition_context(
@@ -374,14 +389,25 @@ async def build_self_cognition_context(
         可直接注入的文本块；无任何可注入内容时返回空串。
     """
     model = await get_self_model(bot_id, persona_name)
+    scoped_commitments: list[str] = list(model["commitments"])
+    scoped_notes: list[str] = list(model["self_notes"])
+    if scope_key and not scope_key.startswith("self:"):
+        from gsuid_core.ai_core.state_store import state_get_value
+
+        scoped_raw = await state_get_value(scope_key, _SELF_MODEL_KEY)
+        if isinstance(scoped_raw, dict):
+            sm = _normalize_self_model(scoped_raw)
+            scoped_commitments.extend(x for x in sm["commitments"] if x not in scoped_commitments)
+            scoped_notes.extend(x for x in sm["self_notes"] if x not in scoped_notes)
     lines: List[str] = ["【关于我自己（仅供参考）】"]
     ontology = await ensure_self_ontology(bot_id, persona_name)
     if ontology:
         lines.append("【我是什么】")
         lines.append(ontology)
 
-    if model["commitments"]:
-        lines.append(f"我的承诺: {'；'.join(model['commitments'][-5:])}")
+    recent_commitments = _dedup_recent_notes(scoped_commitments)
+    if recent_commitments:
+        lines.append(f"我的承诺: {'；'.join(recent_commitments)}")
     # 学到的偏好按当前说话人放在 user 尾，不进共享 system（换人会打掉前缀缓存）。
 
     # recurring_topics：优先使用群画像累计标签，缺失时回退至静态配置。
@@ -391,24 +417,28 @@ async def build_self_cognition_context(
     final_topics = [t for t in (live_topics or model["recurring_topics"][-5:]) if t not in _SCHEMA_TAGS]
     if final_topics:
         lines.append(f"反复出现的话题: {'、'.join(final_topics)}")
-    if model["self_notes"]:
-        lines.append(f"我最近的反思: {'；'.join(model['self_notes'][-3:])}")
-
-    if include_relationship and rel is not None:
-        lines.append(rel.line)
-
-    # 不再注入"我的能力域: planning / mcp / 子任务工具…"等工程语汇——每轮复读会把
-    # 角色重塑成"工具系统"，是出戏主因。能调什么工具由 tools schema 承担，不进自述。
+    recent_notes = _dedup_recent_notes(scoped_notes)
+    if recent_notes:
+        lines.append(f"我最近的反思: {'；'.join(recent_notes)}")
 
     # 只剩标题行（无演化数据、又不含关系）时无可注入内容
-    if len(lines) <= 1:
+    if len(lines) <= 1 and not (include_relationship and rel is not None):
         return ""
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    rel_line = rel.line if (include_relationship and rel is not None) else ""
+    body_budget = _SELF_MODEL_BLOCK_MAX_CHARS - (len(rel_line) + 1 if rel_line else 0)
+    if body_budget <= 1:
+        return rel_line[:_SELF_MODEL_BLOCK_MAX_CHARS]
+    if len(body) > body_budget:
+        body = body[: body_budget - 1] + "…"
+    return f"{body}\n{rel_line}" if rel_line else body
 
 
 def note_applies_to_speaker(note: str, speaker_id: str) -> bool:
     """没点名的笔记人人可见；点了用户 ID 的只给那个人。"""
     pinned = set(_PINNED_SPEAKER_RE.findall(note))
+    for m in _PAREN_SPEAKER_ID_RE.finditer(note):
+        pinned.add(m.group(1))
     for m in _USER_MENTION_RE.finditer(note):
         pinned.add(m.group(1))
     if not pinned:
@@ -500,6 +530,11 @@ def collect_speaker_preference_rules(
         cleaned = re.sub(r'[\s，。；,;：:！!？?"\'「」()（）]', "", cleaned).lower()
         return cleaned
 
+    def _char_bigrams(s: str) -> set[str]:
+        return {s[i : i + 2] for i in range(len(s) - 1)} if len(s) >= 2 else set()
+
+    seen_bigrams: list[set[str]] = []
+
     def push(text: str) -> None:
         body = text.strip()
         if not body or len(out) >= limit:
@@ -509,7 +544,12 @@ def collect_speaker_preference_rules(
             return
         if any(key in prev or prev in key for prev in seen if len(key) >= 4 and len(prev) >= 4):
             return
+        bg = _char_bigrams(key)
+        if len(bg) >= 8 and any(len(bg & prev_bg) / min(len(bg), len(prev_bg)) >= 0.55 for prev_bg in seen_bigrams):
+            return
         seen.add(key)
+        if len(bg) >= 8:
+            seen_bigrams.append(bg)
         out.append(body)
 
     ranked = sorted(
@@ -551,29 +591,34 @@ def collect_speaker_preference_rules(
     return out
 
 
-def render_speaker_preference_tail(rules: list[str]) -> str:
-    """当前说话人的偏好。拼在本轮 user 尾，入史前不留。"""
-    if not rules:
-        return ""
-    behavioral: list[str] = []
-    trivia: list[str] = []
-    for r in rules:
-        core = r.split("] ", 1)[-1] if r.startswith("[") and "] " in r else r
-        if "：" in core and not core.startswith("general："):
-            trivia.append(r)
-        else:
-            behavioral.append(r)
+_QUOTE_ANNOT_RE = re.compile(r"\s*[（(]\s*原话\s*[:：][^）)]*[）)]")
 
-    parts: list[str] = []
-    if behavioral:
-        header = "【当前说话人要求与习惯】只约束这一轮说话人；问句里没写到这些词也要遵守："
-        lines = [f"• {rule}" for rule in behavioral]
-        parts.append(f"{header}\n" + "\n".join(lines))
-    if trivia:
-        header = "【当前说话人背景】未被问及时无需刻意提及："
-        lines = [f"• {rule}" for rule in trivia]
-        parts.append(f"{header}\n" + "\n".join(lines))
-    return "\n\n".join(parts)
+
+def _strip_quote_annotation(rule: str) -> str:
+    return _QUOTE_ANNOT_RE.sub("", (rule or "").strip()).strip()
+
+
+def render_speaker_preference_tail(rules: list[str], *, max_chars: int = 600) -> str:
+    """当前说话人的偏好。拼在本轮 user 尾，入史前不留，整条装入不半句截断。"""
+    cleaned = [_strip_quote_annotation(r) for r in rules]
+    cleaned = [r for r in cleaned if r]
+    if not cleaned:
+        return ""
+    header = "【当前说话人要求与习惯】只约束这一轮说话人；问句里没写到这些词也要遵守："
+    lines: list[str] = []
+    used = len(header)
+    for rule in cleaned:
+        line = f"• {rule}"
+        add = len(line) + 1
+        if lines and used + add > max_chars:
+            break
+        lines.append(line)
+        used += add
+    return f"{header}\n" + "\n".join(lines) if lines else ""
+
+
+_MAX_GENERAL_PREFS = 4
+_MAX_DOMAIN_PREFS = 3
 
 
 async def load_speaker_preference_tail(
@@ -582,8 +627,10 @@ async def load_speaker_preference_tail(
     speaker_id: str,
     *,
     existing_text: str = "",
+    query: str = "",
+    active_domains: Sequence[str] = (),
 ) -> str:
-    """读这个人的 USER_GLOBAL 偏好和他名下的自我笔记。库未建则空。"""
+    """分域偏好唯一注入出口：通用规矩常驻 <=4 条，垂直域命中按需激活 <=3 条。"""
     speaker = speaker_id.strip()
     if not speaker:
         return ""
@@ -591,50 +638,88 @@ async def load_speaker_preference_tail(
 
     if async_maker is None:
         return ""
+    from gsuid_core.ai_core.kits.memory import relevant_preference_contexts
     from gsuid_core.ai_core.memory.config import memory_config
+    from gsuid_core.ai_core.memory.retrieval.lexical_query import query_overlaps_text
 
     model = await get_self_model(bot_id, persona_name)
-    scoped: list[tuple[str, str, bool, Optional[datetime], str]] = []
+    general_scoped: list[tuple[str, str, bool, Optional[datetime], str]] = []
+    domain_scoped: list[tuple[str, str, bool, Optional[datetime], str]] = []
+    applied_ids: list[str] = []
+
     if memory_config.enable_preference_memory:
-        from gsuid_core.ai_core.memory.database.models import AIMemPreference
+        from gsuid_core.ai_core.memory.database.preference import AIMemPreference
 
         scope = make_scope_key(ScopeType.USER_GLOBAL, speaker)
-        cap = int(memory_config.preference_max_inject)
-        standing_rows = await AIMemPreference.get_active(
-            [scope],
-            target_contexts=list(_STANDING_PREF_CONTEXTS),
-            limit=min(cap, 2),
-        )
-        other_rows = await AIMemPreference.get_active([scope], limit=cap * 3)
+        cap = max(int(memory_config.preference_max_inject), _MAX_GENERAL_PREFS + _MAX_DOMAIN_PREFS)
+        rows = await AIMemPreference.get_active([scope], limit=cap * 4)
+
+        q_clean = (query or "").strip()
+        q_low = q_clean.lower()
+        active_ctx: set[str] = {d.strip().lower() for d in active_domains if d and d.strip()}
+        if q_clean:
+            for dom in relevant_preference_contexts(q_clean):
+                if dom.strip():
+                    active_ctx.add(dom.strip().lower())
+        domain_gated = bool(q_clean or active_ctx)
+
         seen_ids: set[str] = set()
-        merged: list[AIMemPreference] = []
-        for row in standing_rows:
+        for row in rows:
             if row.id in seen_ids:
                 continue
-            if existing_text and row.preference_rule.strip() and row.preference_rule.strip() in existing_text:
-                continue
             seen_ids.add(row.id)
-            merged.append(row)
-        for row in other_rows:
-            if row.id in seen_ids or row.target_context == "possession":
+            ctx_val = (row.target_context or "general").strip() or "general"
+            rule_text = _strip_quote_annotation(row.preference_rule or "")
+            if len(rule_text) < 4 or ctx_val in ("possession", "location"):
                 continue
-            if existing_text and row.preference_rule.strip() and row.preference_rule.strip() in existing_text:
+            if existing_text and rule_text in existing_text:
                 continue
-            seen_ids.add(row.id)
-            merged.append(row)
-        scoped = [
-            (row.target_context, row.preference_rule, row.is_correction, row.created_at, row.polarity) for row in merged
-        ]
+            entry = (ctx_val, rule_text, row.is_correction, row.created_at, row.polarity)
+            if ctx_val == "general":
+                general_scoped.append(entry)
+                applied_ids.append(row.id)
+                continue
+            if not domain_gated:
+                domain_scoped.append(entry)
+                applied_ids.append(row.id)
+                continue
+            ctx_low = ctx_val.lower()
+            matched_domain = (
+                ctx_low in active_ctx
+                or (q_low and ctx_low in q_low)
+                or (row.is_correction and q_clean and query_overlaps_text(q_clean, rule_text))
+            )
+            if matched_domain:
+                domain_scoped.append(entry)
+                applied_ids.append(row.id)
+
     notes = [
-        n for n in model["preferences_learned"] if not (existing_text and n.strip() and n.strip() in existing_text)
+        n
+        for n in model["preferences_learned"]
+        if len(n.strip()) >= 4 and not (existing_text and n.strip() and n.strip() in existing_text)
     ]
-    rules = collect_speaker_preference_rules(
+    general_rules = collect_speaker_preference_rules(
         notes,
-        scoped,
+        general_scoped,
         speaker,
-        limit=int(memory_config.preference_max_inject),
+        limit=min(_MAX_GENERAL_PREFS, int(memory_config.preference_max_inject)),
     )
-    return render_speaker_preference_tail(rules)
+    domain_limit = min(_MAX_DOMAIN_PREFS, max(0, int(memory_config.preference_max_inject) - len(general_rules)))
+    domain_rules = (
+        collect_speaker_preference_rules([], domain_scoped, speaker, limit=domain_limit) if domain_limit > 0 else []
+    )
+    if applied_ids:
+        import asyncio
+
+        from gsuid_core.ai_core.memory.database.preference import AIMemPreference
+
+        touch_ids = applied_ids[: _MAX_GENERAL_PREFS + _MAX_DOMAIN_PREFS]
+
+        async def _touch_applied() -> None:
+            await AIMemPreference.touch_applied(touch_ids)
+
+        asyncio.create_task(_touch_applied())
+    return render_speaker_preference_tail(general_rules + domain_rules)
 
 
 def build_relationship_context(rel: "RelationshipView") -> str:
@@ -644,9 +729,9 @@ def build_relationship_context(rel: "RelationshipView") -> str:
     群聊共享 session 下必须每轮按当前对话者单独给出——括号包裹暗示是背景感知。
     文案不再自划档：唯一来源是 ``relationship.zones``（见 ``RelationshipView.line``）。
     """
-    body = f"（{rel.line}）"
+    parts = [f"（{rel.line}）"]
     if rel.vibe:
-        body += f"（你们平时：{rel.vibe}）"
+        parts.append(f"（你们平时：{rel.vibe}）")
     if rel.callbacks:
-        body += f"（你们的老梗：{'；'.join(rel.callbacks)}）"
-    return body
+        parts.append(f"（你们的老梗：{'；'.join(rel.callbacks)}）")
+    return "\n".join(parts)
