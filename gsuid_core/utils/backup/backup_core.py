@@ -250,9 +250,11 @@ def write_backup_zip(paths_to_copy: List[Path], file_id: str, date_str: str) -> 
     except OSError as e:
         logger.info(t("log.backup.create_fail", e=e))
         return -5
-    if part_zip.exists():
-        part_zip.unlink()
     tmp_dir = backup_path / ".tmp"
+    # 调用方都持有 backup_task_lock，此刻还在的半成品只可能是上次中途被杀留下的
+    for leftover in (*backup_path.glob("*.zip.part"), *tmp_dir.iterdir()):
+        if leftover.is_file():
+            leftover.unlink(missing_ok=True)
 
     roots: list[str] = []
     file_count = 0

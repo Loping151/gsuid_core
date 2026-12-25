@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.configs.ai_config import ai_config
 
 # 独立的多模态摄入队列（与文本 observation_queue 物理隔离）
 _MM_QUEUE_MAX = 2000
@@ -141,7 +142,7 @@ def enqueue_read_image_digest(
 ) -> bool:
     """read_image 读图成功后非阻塞入队：回写 HistoryManager 视觉摘要并将群图片落盘。"""
     iid = image_id.strip()
-    if not iid.startswith("img_"):
+    if not iid.startswith("img_") or not ai_config.get_config("enable").data:
         return False
     from gsuid_core.ai_core.memory.config import memory_config
 

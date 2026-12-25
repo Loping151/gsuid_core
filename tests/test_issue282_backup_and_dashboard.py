@@ -82,6 +82,40 @@ def test_snapshot_overwrites_stale_destination(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_snapshot_finishes_while_db_keeps_writing(tmp_path: Path) -> None:
+    """源库一直有人写时快照也要一次拷完；分批拷会被每次写入打回开头。"""
+    live = tmp_path / "live.db"
+    conn = _make_wal_db(live)
+    conn.executemany("INSERT INTO t VALUES (?)", [("x" * 3000,) for _ in range(3000)])
+    conn.commit()
+    conn.close()
+    stop = threading.Event()
+
+    def write() -> None:
+        w = sqlite3.connect(str(live), timeout=5)
+        while not stop.is_set():
+            w.execute("INSERT INTO t VALUES ('w')")
+            w.commit()
+        w.close()
+
+    writer = threading.Thread(target=write)
+    copier = threading.Thread(target=sqlite_consistent_snapshot, args=(live, tmp_path / "snap.db"), daemon=True)
+    writer.start()
+    try:
+        copier.start()
+        copier.join(20)
+        assert not copier.is_alive()
+    finally:
+        stop.set()
+        writer.join()
+    checked = sqlite3.connect(str(tmp_path / "snap.db"))
+    try:
+        assert checked.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert checked.execute("SELECT count(*) FROM t").fetchone()[0] >= 3001
+    finally:
+        checked.close()
+
+
 # ── 2. dashboard 等待必须有上限，写入方缺席时不许永久挂起 ──────────────
 
 

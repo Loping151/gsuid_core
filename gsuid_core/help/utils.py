@@ -39,8 +39,8 @@ def clean_plugin_help(plugin_name: str) -> None:
     from gsuid_core.help.draw_new_plugin_help import cache as new_cache
 
     # 清理内存 cache 标记（含自身与 GsCore 主帮助）
-    new_cache.pop(plugin_name, None)
-    new_cache.pop("GsCore", None)
+    for key in [k for k in new_cache if k.startswith((f"{plugin_name}_", "GsCore_"))]:
+        new_cache.pop(key, None)
     old_cache.pop(plugin_name, None)
     old_cache.pop("GsCore", None)
 

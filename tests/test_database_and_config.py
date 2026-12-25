@@ -3491,3 +3491,45 @@ def test_core_group_update_group_counts(
                 event.remove(engine.sync_engine, "before_cursor_execute", _record_sql)
 
     asyncio.run(scenario())
+
+
+def test_analysis_purge_deletes_per_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """首次清理可能有几百万行：必须按天分事务删，只删过期的。"""
+    import datetime
+
+    from gsuid_core.utils.database.global_val_models import DataType, CoreDataAnalysis
+
+    async def _scenario() -> None:
+        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="analysis-purge.db"):
+            today = datetime.date.today()
+            ages = [0, 89, 90, 91, 92, 200]
+            await CoreDataAnalysis.upsert_command_counts(
+                [
+                    CoreDataAnalysis(
+                        data_type=DataType.USER,
+                        target_id=str(uid),
+                        command_name="cmd",
+                        command_count=1,
+                        date=today - datetime.timedelta(days=age),
+                        bot_id="onebot",
+                        bot_self_id="900000001",
+                    )
+                    for age in ages
+                    for uid in range(3)
+                ]
+            )
+            deleted: list[datetime.date] = []
+            original = CoreDataAnalysis._delete_date
+
+            async def _spy(day: datetime.date) -> None:
+                deleted.append(day)
+                await original(day)
+
+            monkeypatch.setattr(CoreDataAnalysis, "_delete_date", _spy)
+            await CoreDataAnalysis.delete_outdate()
+            assert deleted == [today - datetime.timedelta(days=a) for a in (200, 92, 91)]
+            left = await CoreDataAnalysis.select_rows(distinct=False)
+            assert left is not None
+            assert sorted({(today - r.date).days for r in left}) == [0, 89, 90] and len(left) == 9
+
+    asyncio.run(_scenario())

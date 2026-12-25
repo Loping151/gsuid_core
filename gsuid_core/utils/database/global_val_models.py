@@ -485,19 +485,24 @@ class CoreDataAnalysis(BaseIDModel, table=True):
             )
 
     @classmethod
+    async def delete_outdate(cls, days: int = 90) -> None:
+        """
+        删除过期数据。每天一个事务：首次清理可能有几百万行，一次删完会超出写预算并长时间占住写闸门。
+        """
+        before = datetime.now().date() - timedelta(days=days)
+        while (day := await cls._oldest_date(before)) is not None:
+            await cls._delete_date(day)
+
+    @classmethod
+    @with_read_session
+    async def _oldest_date(cls, session: AsyncSession, before: ymddate) -> Optional[ymddate]:
+        result = await session.execute(select(func.min(cls.date)).where(col(cls.date) < before))
+        return result.scalar()
+
+    @classmethod
     @with_session
-    async def delete_outdate(
-        cls,
-        session: AsyncSession,
-        days: int = 300,
-    ):
-        """
-        删除过期数据。
-        """
-        today = datetime.now().date()
-        days_ago = today - timedelta(days=days)
-        query = delete(cls).where(cls.date < days_ago)  # type: ignore
-        await session.execute(query)
+    async def _delete_date(cls, session: AsyncSession, day: ymddate) -> None:
+        await session.execute(delete(cls).where(col(cls.date) == day))
         await session.commit()
 
     @classmethod

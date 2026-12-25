@@ -108,9 +108,6 @@ _SQLITE_BUSY_MS = 5000
 # 常驻连接让 -wal 一直存在；checkpoint 后 WAL 超过这个大小才截回来，偶发的大事务不会永久占着空间。
 _SQLITE_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 _SQLITE_TIMEOUT_S = 5.0
-# 分页步进备份：大库在线快照期间在页批间让出，避免长读快照长时间卡住 WAL checkpoint。
-_SQLITE_BACKUP_PAGES = 500
-_SQLITE_BACKUP_SLEEP_S = 0.05
 _UPSERT_CHUNK = 400
 # 见 _open_sqlite_wal_keepalive
 _sqlite_wal_keepalive_conn: sqlite3.Connection | None = None
@@ -280,7 +277,8 @@ def sqlite_consistent_snapshot(src: Path, dest: Path) -> None:
     try:
         src_conn.execute(f"PRAGMA busy_timeout={_SQLITE_BUSY_MS}")
         out = sqlite3.connect(str(dest))
-        src_conn.backup(out, pages=_SQLITE_BACKUP_PAGES, sleep=_SQLITE_BACKUP_SLEEP_S)
+        # 一步拷完：分批拷时别的连接每写一次就从头重来，活库大了永远拷不完。WAL 下读快照不挡写。
+        src_conn.backup(out)
     except Exception:
         # 先关句柄再删，Windows 上文件仍被连接占用时 unlink 会失败。
         if out is not None:

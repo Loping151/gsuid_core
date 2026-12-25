@@ -115,6 +115,21 @@ def test_streaming_backup_writes_zip_with_manifest(backup_env: tuple[Path, Path]
         assert len(names) == len(set(names))
 
 
+def test_backup_drops_leftovers_of_killed_run(backup_env: tuple[Path, Path]) -> None:
+    """上次打包中途被杀留下的快照和半截 zip，下次开始时清掉；完整的 zip 不动。"""
+    data, backup = backup_env
+    (backup / ".tmp").mkdir(parents=True)
+    orphan = backup / ".tmp" / "deadbeef.db"
+    part = backup / "2026-01-01-2026-01-01.zip.part"
+    done = backup / "2026-01-01-2026-01-01.zip"
+    for f in (orphan, part, done):
+        f.write_bytes(b"x")
+    (data / "keep.txt").write_text("k", encoding="utf-8")
+    assert backup_core.copy_and_rebase_paths([data / "keep.txt"], file_id="LEFT") == 0
+    assert not orphan.exists() and not part.exists()
+    assert done.exists() and (backup / f"LEFT-{_today()}.zip").exists()
+
+
 def test_resolve_backup_src_foreign_paths(tmp_path: Path) -> None:
     root = tmp_path / "data"
     root.mkdir()
@@ -328,8 +343,7 @@ def test_plugin_sqlite_live_backup_restore_and_hint(
         assert base_models.is_live_sqlite_sidecar(plugin_dir / "sample.db-wal") is True
         assert base_models.is_live_sqlite_sidecar(data / "keep" / "sample.db-wal") is False
 
-        # 3) 打包目录：走步进式 sqlite_consistent_snapshot，跳过 -wal/-shm，且快照可读到 WAL 数据
-        assert base_models._SQLITE_BACKUP_PAGES > 0 and base_models._SQLITE_BACKUP_SLEEP_S > 0
+        # 3) 打包目录：走 sqlite_consistent_snapshot，跳过 -wal/-shm，且快照可读到 WAL 数据
         code = backup_core.copy_and_rebase_paths([plugin_dir], file_id="PLG")
         assert code == 0
         zpath = backup / f"PLG-{_today()}.zip"

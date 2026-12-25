@@ -179,7 +179,9 @@ def _get_new_help(
 ):
     help_path = get_res_path("help") / f"{plugin_name}_{pm}.jpg"
 
-    if help_path.exists() and plugin_name in cache and cache[plugin_name] and enable_cache:
+    # 标记按权限分开：只有本次启动画过的那一张才能直接用，否则会拿到升级前的旧图
+    cache_key = f"{plugin_name}_{pm}"
+    if enable_cache and cache.get(cache_key) and help_path.exists():
         return convert_img_sync(Image.open(help_path))
 
     if banner_bg is None:
@@ -454,12 +456,13 @@ def _get_new_help(
     )
 
     img = img.convert("RGB")
-    img.save(
-        help_path,
-        "JPEG",
-        quality=pic_quality,
-        subsampling=0,
-    )
-    cache[plugin_name] = 1
+    if enable_cache:
+        img.save(
+            help_path,
+            "JPEG",
+            quality=pic_quality,
+            subsampling=0,
+        )
+        cache[cache_key] = 1
 
     return convert_img_sync(img)
