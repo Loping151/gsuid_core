@@ -1,4 +1,4 @@
-"""通用消息历史管理器：按群聊/私聊维护最近 12 小时滚动消息记录（与 AI 开关解耦）。"""
+"""通用消息历史管理器：按群聊/私聊维护最近 12 小时滚动消息记录（未启用 AI 时只留 1 小时）。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from dataclasses import field, replace, dataclass
 
 from gsuid_core.models import NODE_MAX_MEDIA, Event, Message
 from gsuid_core.message_history.link import EventLink, current_outbound
+from gsuid_core.ai_core.configs.ai_config import ai_config
 
 if TYPE_CHECKING:
     from gsuid_core.bot import _Bot
@@ -202,7 +203,7 @@ class HistoryManager:
     """
     通用消息历史管理器
 
-    为每个 session 滚动保留最近 12 小时的消息。
+    为每个 session 滚动保留最近 12 小时的消息；未启用 AI 时只留 1 小时，静默的 session 也会清。
     - 群聊：整个群共享历史记录（不区分用户）
     - 私聊：单独维护用户历史记录
 
@@ -212,6 +213,8 @@ class HistoryManager:
     """
 
     RETAIN_SECONDS = 12 * 60 * 60
+    RETAIN_SECONDS_NO_AI = 60 * 60
+    SWEEP_SECONDS = 10 * 60
 
     def __init__(self) -> None:
         """为每个 session 滚动保留最近 12 小时。不按条数、不按 token 截断。"""
@@ -227,6 +230,7 @@ class HistoryManager:
         self._command_hit_queue: deque[str] = deque(maxlen=5000)
         # 每会话单调事件序号，锁内分配；进程重启从 1 起（内存历史本就为空）
         self._session_seq: Dict["Event", int] = {}
+        self._last_sweep = time.time()
         self._lock = Lock()
 
     def _get_storage_event(self, event: "Event") -> "Event":
@@ -375,6 +379,7 @@ class HistoryManager:
             else:
                 self._session_metadata[storage_event]["last_access"] = now
                 self._session_metadata[storage_event]["history_length"] = len(history)
+            self._sweep_idle(now)
 
         # 控制台会话页靠这条实时推送增量，不用轮询
         try:
@@ -405,18 +410,38 @@ class HistoryManager:
         return record
 
     def _retain_rolling(self, storage_event: "Event") -> None:
-        """只留最近 12 小时。队头早于窗口的丢掉，跨过零点的仍留着。"""
+        """只留最近 12 小时（未启用 AI 时 1 小时）。队头早于窗口的丢掉，跨过零点的仍留着。"""
         if storage_event not in self._histories:
             return
         history = self._histories[storage_event]
         if not history:
             return
-        cutoff = history[-1].timestamp - self.RETAIN_SECONDS
+        ai_on = ai_config.get_config("enable").data
+        self._drop_before(
+            storage_event, history[-1].timestamp - (self.RETAIN_SECONDS if ai_on else self.RETAIN_SECONDS_NO_AI)
+        )
+
+    def _drop_before(self, storage_event: "Event", cutoff: float) -> None:
+        history = self._histories[storage_event]
         current = self._session_tokens[storage_event] if storage_event in self._session_tokens else 0
         while history and history[0].timestamp < cutoff:
             oldest = history.popleft()
             current -= _estimate_tokens(oldest.content)
         self._session_tokens[storage_event] = current if current > 0 else 0
+
+    def _sweep_idle(self, now: float) -> None:
+        """未启用 AI 时，不再有新消息的 session 也按窗口清掉。"""
+        if now - self._last_sweep < self.SWEEP_SECONDS:
+            return
+        self._last_sweep = now
+        if ai_config.get_config("enable").data:
+            return
+        cutoff = now - self.RETAIN_SECONDS_NO_AI
+        for storage_event, history in self._histories.items():
+            if history and history[0].timestamp < cutoff:
+                self._drop_before(storage_event, cutoff)
+                if storage_event in self._session_metadata:
+                    self._session_metadata[storage_event]["history_length"] = len(history)
 
     def get_history(self, event: "Event", limit: Optional[int] = None) -> List[MessageRecord]:
         """获取指定 session 的历史消息列表（时间正序）。"""
