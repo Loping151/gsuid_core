@@ -265,6 +265,7 @@ async def serve():
         log_config=None,
         loop="asyncio",
         ws_max_size=2**25,
+        ws_per_message_deflate=False,
     )
 
     # 设置信号处理，在收到 SIGINT/SIGTERM 时设置 shutdown_event
@@ -332,6 +333,9 @@ async def serve():
             )
     except Exception as e:
         logger.debug(t("log.core.ai_stats_fail", error=e))
+
+    if sys.platform != "win32":
+        sys.setswitchinterval(0.0005)
 
     await server.serve()
 
