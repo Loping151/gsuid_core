@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal, Optional
+from datetime import datetime, timezone
 from dataclasses import dataclass
 
 from gsuid_core.ai_core.planning.tool_output_store import (
@@ -34,15 +35,19 @@ class ResolvedHandle:
     size_bytes: int
     root_task_id: str = ""
     task_id: str = ""
+    valid_at_ts: float = 0.0
 
 
-HandleKind = Literal["tool_output", "artifact", "image", "delegation", "knowledge", "journal", "thread", "unknown"]
+HandleKind = Literal[
+    "tool_output", "artifact", "image", "delegation", "knowledge", "journal", "thread", "episode", "unknown"
+]
 
 _PREFIX_KINDS: tuple[tuple[str, HandleKind], ...] = (
     ("kb_plugin:", "knowledge"),
     ("kb_kbdoc:", "knowledge"),
     ("journal:", "journal"),
     ("thread:", "thread"),
+    ("episode:", "episode"),
     ("to_", "tool_output"),
     ("sa_", "tool_output"),
     ("res_", "artifact"),
@@ -388,6 +393,97 @@ async def resolve_thread_handle(
     )
 
 
+async def resolve_episode_handle(
+    handle_id: str,
+    *,
+    viewer_user_id: str = "",
+    is_private: bool = False,
+    max_valid_at: Optional[datetime] = None,
+) -> Optional[ResolvedHandle]:
+    """将 ``episode:<id>`` 解析为完整对话原文（私聊跨群按说话人行级裁剪，可选 clock_at 截断）。"""
+    hid = (handle_id or "").strip()
+    if not hid.startswith("episode:"):
+        return None
+    eid = hid[len("episode:") :].strip()
+    if not eid:
+        return None
+    from gsuid_core.ai_core.time_display import to_display
+    from gsuid_core.ai_core.memory.privacy import (
+        _speaker_uids,
+        utc_timestamp,
+        is_assistant_episode,
+        excise_group_episode_content_for_user,
+    )
+    from gsuid_core.ai_core.memory.database.models import AIMemEpisode, stitch_episode_chunks
+
+    ep = await AIMemEpisode.get_by_id(eid)
+    if ep is None:
+        return None
+    if max_valid_at is not None and ep.valid_at is not None:
+        ep_naive = ep.valid_at.astimezone(timezone.utc).replace(tzinfo=None) if ep.valid_at.tzinfo else ep.valid_at
+        cap_naive = max_valid_at.astimezone(timezone.utc).replace(tzinfo=None) if max_valid_at.tzinfo else max_valid_at
+        if ep_naive > cap_naive:
+            return None
+    spks = [str(s).strip() for s in ep.speaker_ids if str(s).strip()] if isinstance(ep.speaker_ids, list) else []
+    content = ep.content or ""
+    ep_ts = utc_timestamp(ep.valid_at) or 0.0
+    if is_private and ep.scope_key.startswith("group:"):
+        uid = (viewer_user_id or "").strip()
+        if not uid:
+            return None
+        excised = excise_group_episode_content_for_user(content, uid, spks)
+        if excised is None:
+            return None
+        content = excised
+    elif is_private and ep.scope_key.startswith("self:"):
+        from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+        wm = await ensure_isolation_watermark_ts()
+        if wm > 0.0 and ep_ts < wm:
+            uid = (viewer_user_id or "").strip()
+            if not uid:
+                return None
+            # 水位线前 self: 混装多群记录；出现他人发言时与 group: 对齐做行级裁剪。
+            if _speaker_uids(content, spks) - {uid}:
+                excised = excise_group_episode_content_for_user(content, uid, spks)
+                if excised is None:
+                    return None
+                content = excised
+    elif ep.scope_key.startswith("user_global:"):
+        same_chunks, follow_asst = await AIMemEpisode.list_turn_context_for_episode(
+            ep,
+            assistant_window_sec=5,
+            max_valid_at=max_valid_at,
+        )
+        content = stitch_episode_chunks([c.content or "" for c in same_chunks]) or content
+        if is_assistant_episode(content):
+            content = "【助手旧回复（供回顾当时讨论/讲解内容；非用户本人陈述或已确认决定）】\n" + content
+        elif follow_asst:
+            asst_text = stitch_episode_chunks([c.content or "" for c in follow_asst])
+            if len(asst_text) > 4500:
+                asst_text = asst_text[:4500].rstrip() + "…"
+            if asst_text:
+                asst_banner = (
+                    "\n\n--- 紧邻助手回复（供回顾当时讨论/讲解内容；"
+                    "其中建议或示例代码不等于用户已采纳或执行的决定） ---\n"
+                )
+                content = content + asst_banner + asst_text
+    day = to_display(ep.valid_at).strftime("%Y-%m-%d %H:%M:%S") if ep.valid_at is not None else ""
+    summary = f"历史对话片段 ({day})" if day else "历史对话片段"
+    return ResolvedHandle(
+        id=hid,
+        source="episode",
+        mime="text/plain",
+        summary=summary,
+        owner_user_id=",".join(spks),
+        scope_key=ep.scope_key,
+        payload_inline=content,
+        payload_path="",
+        size_bytes=len(content.encode("utf-8")),
+        valid_at_ts=ep_ts,
+    )
+
+
 async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
     hid = (handle_id or "").strip()
     if not hid:
@@ -427,7 +523,7 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
             or _re.fullmatch(r"\d{4}-\d{2}(?:-\d{2})?", date_key) is None
         ):
             return None
-        from gsuid_core.ai_core.journal.manager import read_archived_journal_handle
+        from gsuid_core.ai_core.journal.manager import JOURNAL_SELF_RECORD_NOTE, read_archived_journal_handle
         from gsuid_core.ai_core.journal.storage import SELF_SHARD_ID
 
         eff_shard = shard_id or SELF_SHARD_ID
@@ -438,7 +534,7 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
                 id=hid,
                 source="journal",
                 mime="text/markdown",
-                summary=f"{pname} 的手账归档 ({date_key})",
+                summary=f"{pname} 的手账归档 ({date_key})；{JOURNAL_SELF_RECORD_NOTE}",
                 owner_user_id=owner_uid,
                 scope_key="" if eff_shard == SELF_SHARD_ID else eff_shard,
                 payload_inline=text,
@@ -448,6 +544,8 @@ async def resolve_handle(handle_id: str) -> Optional[ResolvedHandle]:
         return None
     if hid.startswith("thread:"):
         return await resolve_thread_handle(hid)
+    if hid.startswith("episode:"):
+        return await resolve_episode_handle(hid)
     if hid.startswith("note:"):
         _, _, rest = hid.partition(":")
         pname, _, title = rest.partition(":")

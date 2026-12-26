@@ -1616,8 +1616,8 @@ API 错误字面量 → 角色短句替换
 解析 <meme:微表情或回应意图>（自由短语，句前=先发表情/句后=收尾补表情，并发预压 128px）；
 剥 markdown / *动作*（保留整行/整段（…）心声，跟人设）
 若 ooc_check：台词 + report 体再 inspect_outbound_ooc → 替换/丢弃（无重说）
-长 markdown 整篇出图：配置 render_long_markdown_as_image（**默认 False**，2026-08-08）
-  · 开启时仍只作呈现层兜底，避免主人格浅分析被渲成丑图
+超长文本本地转图兜底：配置 render_long_markdown_as_image（**默认 False**）+ markdown_image_hard_ceiling（默认 800 字）
+  · 呈现层不再暗中拉起 render_agent，只做超硬上限本地确定性 render_md_to_bytes 兜底（800~1599 字代码块为主仍保留纯文本）
   · 失败则降级空行拆条
 空行拆条 + 打字延迟 → bot.send
 尾声：report 图 + meme（发送成功才提交冷却/防重并登记回流指纹）
@@ -1859,7 +1859,7 @@ hook 总线在整个启动窗口内空转：那段时间里所有请求**零工�
 
 默认 ad-hoc：`research_agent` / `memory_curator` / `scheduler_assistant`。
 `render_agent` / `stock_report_agent` / code / plugin_dev 等需要产物与审批的通常走看板。
-常量：生产 Chat `wait_sec=0`；`create_by="TEST"` 时 `_KANBAN_TEST_WAIT_TIMEOUT_SEC = 90`。
+常量：生产 Chat `wait_sec=0`；`create_by="TEST"` 或 `sync_delegation=True`（经 `GsCoreAIAgent.run` → `RunOnceState` → `run_extra["sync_delegation"]` 传到 `_dispatch_via_kanban`）时 `_KANBAN_TEST_WAIT_TIMEOUT_SEC = 90`。
 该入口等不到异步交付回灌，故同步等到 90s；不要把 90s 抄进生产 Chat。
 
 ### 16.2 能力代理工具回填与 web 降权

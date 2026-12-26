@@ -202,6 +202,7 @@ class PreparePhase:
             "has_status_tool": False,
             "parent_create_by": self.create_by,
             "return_mode": st.return_mode,
+            "sync_delegation": st.sync_delegation,
             MODEL_DECLARES_VIDEO_KEY: self._model_declares_video(),
         }
         # 记录原始用户问题，供话术策略与后续总结共用
@@ -216,6 +217,8 @@ class PreparePhase:
             st.run_extra["user_turn_id"] = st.user_turn_id
         if self.turn_clock is not None:
             st.run_extra["turn_clock"] = self.turn_clock.isoformat(sep=" ", timespec="seconds")
+        if self.skip_observe:
+            st.run_extra["skip_observe"] = True
         # 框架身份由**类型**判定（is_framework_injection / <control> 信封），
         # 前缀嗅探只作遗留兼容：靠前缀曾漏掉 `（系统校验·内部轮）` 导致控制面穿数据面。
         st.fw_msg = isinstance(st.user_message, str) and (
@@ -239,21 +242,46 @@ class PreparePhase:
             has_active_task=st.has_active_task,
             user_text=_probe_for_policy,
         )
+        # 漏图纠正轮允许通过 send_message_by_ai 补发图片及可选短配文，避免被 framework_nudge 误拒
+        is_delivery_image_retry = st.fw_msg and "delivery_image_unsent" in st.injection_reason.split(",")
+        if is_delivery_image_retry:
+            st.speech_policy = "framework_deliver"
+            st.run_extra["delivery_wake"] = True
         st.run_extra["speech_policy"] = st.speech_policy
+        from gsuid_core.ai_core.planning.runtime import current_delivery_wake_payload
+
+        wake_payload = current_delivery_wake_payload() if st.fw_msg else None
         # 只锁框架回灌。真人消息里出现这四个字不算交付轮。
-        if st.speech_policy == "framework_deliver" or (st.fw_msg and "交付回灌" in _probe_for_policy):
+        if (
+            wake_payload is not None
+            or st.speech_policy == "framework_deliver"
+            or (st.fw_msg and "交付回灌" in _probe_for_policy)
+        ):
             from gsuid_core.ai_core.outbound import remember_outbound_topic
 
             st.run_extra["delivery_wake"] = True
-            if _probe_for_policy.lstrip().startswith("[框架·任务未完成]"):
-                st.run_extra["delivery_failed"] = True
-            remember_outbound_topic(st.run_extra, _probe_for_policy)
-            if (
-                "主图：`" in _probe_for_policy
-                or "图片，资源ID:" in _probe_for_policy
-                or "[已生成图片，资源ID:" in _probe_for_policy
-            ):
-                st.run_extra["delivery_has_image"] = True
+            carry = st.delivery_guard_carry
+            if carry is not None:
+                if carry.outbound_topic:
+                    st.run_extra["outbound_topic"] = carry.outbound_topic
+                st.run_extra["delivery_image_ids"] = list(carry.image_ids)
+                st.run_extra["delivery_has_image"] = carry.has_image
+            elif wake_payload is not None:
+                if not is_control_envelope(_probe_for_policy):
+                    remember_outbound_topic(st.run_extra, _probe_for_policy)
+                if wake_payload.is_failed:
+                    st.run_extra["delivery_failed"] = True
+                elif wake_payload.image_ids:
+                    st.run_extra["delivery_image_ids"] = list(wake_payload.image_ids)
+                    st.run_extra["delivery_has_image"] = True
+            else:
+                is_failed_delivery = _probe_for_policy.lstrip().startswith("[框架·任务未完成]")
+                if is_failed_delivery:
+                    st.run_extra["delivery_failed"] = True
+                if not is_control_envelope(_probe_for_policy):
+                    remember_outbound_topic(st.run_extra, _probe_for_policy)
+                if not is_failed_delivery and ("主图：`" in _probe_for_policy or "图片，资源ID:" in _probe_for_policy):
+                    st.run_extra["delivery_has_image"] = True
         st.in_flight_short = (not st.fw_msg) and st.has_active_task and spoken_user_body_len(_probe_for_policy) <= 48
         from gsuid_core.ai_core.inbox.turn import current_turn
 

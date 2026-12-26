@@ -19,15 +19,19 @@
 
 检索与注入
   ├─ H05 自动注入（kits/memory.py）：is_pure_chitchat_query() 短路零问号纯寒暄；
-  │    否则仅查结构化事实边（include_episodes=False, include_entities=False, inject_preferences=False），
+  │    主查结构化事实边（include_episodes=False, include_entities=False, inject_preferences=False），
   │    经 format_retrieved_memory() 注入 ≤5 条高置信线索（无 Reranker 时按 0.55 纯稠密阈值门控）；
+  │    当结构化注入边不足 2 条且 Qdrant 就绪时，按高精度精排门槛（≥0.68）补查 ≤2 条人类原话片段（附 episode: 句柄）；
   │    仅对实际进入 Prompt 的边（injected_edge_ids）异步刷新 last_accessed
   └─ 按需深查（cognition/facade.py::search_cognition）：
-       支持 entity_kind 跨任意时间跨度检索（Qdrant target_entity_kind / entity_kind 下推 + SQL 补路），
+       支持 entity_kind 跨任意时间跨度检索（Qdrant target_entity_kind / entity_kind 下推 + SQL 补路）、
+       date_from / date_to 半开日期区间查询与 detail="index" 高密度紧凑目录，
        并纳入 archived 故事线与 CogKind.JOURNAL 手账及月度归档
 ```
 
 **已下线 / 不再保留**：正则意图分类、System-2 LLM 问答、分层图定时重建、`AIMemCategory` 真实表、`anchor_lore`（人物锚点）、`inject_memory_slice`、`evidence_mode` 配置项。
+
+**时间与来源约定**：core 内部的 naive datetime 一律按 UTC 理解；模型看到的当前时间、记忆日期与定时任务时间按 AI 配置 `display_timezone` 转换。修改 `display_timezone` 后，已创建的待执行定时任务会按新时区重新解释其存储时间，建议在没有待执行任务时修改。生活手账在读取视图、归档句柄与稳定上下文块中附带来源标注，说明它是助手过往回答与行动记录，不是用户事实。
 
 ---
 
@@ -81,25 +85,27 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 `_ScopeWindowBuffer` 按 scope 维护（默认值来自 `memory_config`）：
 
-- 容量 `window_max_messages`（默认 50 条）立即 flush
+- 容量 `window_max_messages`（默认 50 条）或累计字符达 `WINDOW_MAX_CHARS`（默认 8000 字且至少 2 条）立即 flush
 - 空闲 `window_idle_seconds`（默认 480s）且至少 6 条 flush
 - 窗口最老消息 `window_max_age_seconds`（默认 3600s）强制 settle
 - `flush_all()` 在关闭 / 评测前强制 settle
 - 并发 LLM 槽上限默认 `llm_semaphore_limit = 3`，可在启动前通过 `GSUID_MEMORY_LLM_SEMAPHORE`（1 到 32）覆盖
-- 历史回放（local-test 评测专用）：`split_observe_windows()` 按上述 3 条规则基于消息时间戳切窗，由 `IngestionWorker.ingest_replay_window()` 复用同一并发槽同步执行 Pass 1 + Pass 2
+- 历史回放（local-test 评测专用）：`split_observe_windows()` 按与生产一致的条数 / 字符预算（`WINDOW_MAX_CHARS = 8000`）/ 静默间隔 / 最长驻留基于消息时间戳切窗，由 `IngestionWorker.ingest_replay_window()` 复用同一并发槽同步执行 Pass 1 + Pass 2；生产助手可见回复经 `MemoryKit.observe_assistant_reply`（H08 `AFTER_RUN`）与入站共享 `memory_session` 范围与凭据/PII 脱敏规则，带 `is_assistant_context=True` 入窗落入 `Episode`（可被回忆，严禁抽为用户事实）
 
 ### 4.2 Pass 1 WindowRouter
 
 `memory/ingestion/window_router.py`
 
-- 输入：本窗对话 + 最近活跃 Thread 卡片（含标题、最多 60 字滚动摘要与按 UTC 计算的距今活跃小时数）。
+- 输入：本窗对话 + 最近活跃 Thread 卡片（含标题、最多 60 字滚动摘要与按 UTC 计算的距今活跃小时数）；按窗口人类发言主语种自动选择中文或英文静态提示词（`prompts.py::detect_dialogue_language`），保持固定系统前缀命中 provider 缓存。
 - 输出：`clusters[]`（行号区间、`action=discard|episode_only|extract`、`thread_ref`、`topic_title`）、`open_lines[]` 与可选 `suspected_bots[]`（兼容「昵称(user_id)」形态提取纯 ID）。
-- 规则：`open_lines` 只能是窗口尾部最多 8 行连续行（允许与 `clusters` 重叠，由 `worker` 按 `defer_count` 顺延）；模型漏行按 `episode_only` 收口，不静默丢消息；独立话题须拆成不同 cluster，禁止仅凭泛词或 `[图片]` 占位强并无关故事线。
+- 规则：`open_lines` 只能是窗口尾部最多 8 行连续行（允许与 `clusters` 重叠，由 `worker` 按 `defer_count` 顺延）；模型漏行按 `episode_only` 收口，含实质问答/建议的对话严禁判 `discard`；独立话题须拆成不同 cluster，单窗小话题禁建微故事线。
 - `max_tokens = 12000`（预留 thinking 模型 reasoning 预算，避免复杂窗口截断）；LLM 不可用 / 超时（45s）/ 非法输出 → 整窗 `episode_only`，**不会**回退到固定 JSON 抽取。
 
 ### 4.3 Pass 2 Algebra
 
-`memory/ingestion/algebra.py`（`max_tokens = 12000`，兼容 thinking 模型 reasoning 开销）
+`memory/ingestion/algebra.py`（`max_tokens = 12000`，兼容 thinking 模型 reasoning 开销；按本聚类主语种自动匹配中/英静态提示词，要求同语种输出并折算相对日期写入 `event_date`、复用预取槽位、禁抽纯咨询行为边与过往事件 `ttl_days`）
+
+0. 预取旧边（`_prefetch`）与群成员名册：合并说话人最近 50 条活跃边与按当前窗口人类发言向 Qdrant `memory_edges` 语义召回的 Top-30 相关旧边（去重封顶 80 条；离线/无向量时退回纯 SQL 最近 80 条），确保跨多周状态变更能命中旧 E 编号执行 `SUPERSEDE / RETRACT`；群聊同时按窗口内容优先注入最多 40 人的 `[群成员名册]`，防止缺席群友被张冠李戴。
 
 1. 解析实体（名称、7 类 `entity_kind`、受控摘要及非说话人 1–4 个开放上位词 `tags`），经 `AIMemEntity.extract_and_upsert` 两阶段去重写入。
 2. 解析边操作：
@@ -113,6 +119,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 5. 偏好写入 `USER_GLOBAL` scope。
 6. `milestone` 边绑定 `thread_id`、`event_at`、`source_episode_id`，并按消息真实 UTC 时间初始化新建故事线 `first_at / last_at` 与单调推进 `last_at / mention_count / n_sessions / milestone_count`。
 7. Pass 2 整体受 `sqlite_write_gate` 保护，单条坏输出只丢该条；全链路 Qdrant `valid_at_ts / invalid_at_ts` 统一按 UTC 转换。
+8. 群成员称呼权威隔离：Pass 2 后台抽取的外号通过统一校验（真实人类 UID、非助手、非消息 ID、纯数字/纯标点/泛称代词过滤、本群昵称去重、跨成员撞名拦截）后，**只写入 `AIMemEntity`**（`record_entity_alias` 默认 `sync_group_profile=False`）作检索弱线索，并统一经跨 2 窗佐证（`corroboration`）后晋升（已移除单窗词法直晋正则，提示词不再要求冗余 `evidence` 字段），绝不自动写入 `group_profile.member_alias_ids`。`group_profile` 权威称呼表仅由显式工具（`remember_user_alias` / `forget_user_alias`）与控制台人工治理维护，变更即时刷新 `mention_resolver` 缓存并支持写失败回滚；受保护称谓仅 `PM=0` 可增删，独占改绑他人/跨成员已有绑定、冒用他人昵称或全群清除/解绑他人均需 `PM ≤ 3`，无 `user_id` 删除不误伤无 UID 的 `person` 实体。
 
 ---
 
@@ -138,8 +145,16 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
   - 群成员档案按 SQL 直查 `masters` 称谓并与普通成员解析合并，多成员场景按人独立配额（近期保鲜 + 高频核心），避免高活跃群友挤空沉默成员；
   - 自身账号 ID 识别基于剥离说话人前的原句与 `member_query`，仅纯身份自查且含 `CogKind.ENTITY` 时短路（问历史/多主体继续常规检索）；
   - `broad_summary` 在由新到旧故事线上等距抽样并隔离至兜底池，`timeline_order` 维持由旧到新；支持 `archived` 故事线与 `CogKind.JOURNAL` 当前分片及月度归档检索；
-  - 故事线命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并附 `thread:<id>` 句柄，可经 `read_handle("thread:<id>")` 按同群/私聊参与人隔离鉴权展开完整里程碑、关联事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
-  - 分页渲染将单页故事线占比限制为 `THREAD_PER_PAGE = 3`（有非故事线命中时），防止旧故事线占满 `OTHER_PAGE = 6` 挤掉近期事实；
+  - 记忆后端返回前按语义类型分桶轮转归并（`_interleave_memory_bag`），防止上百条低分 `FACT` 在 `_fuse_ids` 截断前饿死高相关 `EPISODE`；
+  - 超长非文档 `EPISODE` 写入 Qdrant 时按说话人角色（`human` / `assistant`）分离切块（`EPISODE_VECTOR_CHUNK_CHARS = 700`、人类块 `500` 字、上限 `max_chunks = 48`，首块 `point_id = episode_id`，其余块以确定性 UUID5 携带 `episode_id` 与 `speaker_role` 索引）；主路检索用 `must_not=[speaker_role=="assistant"]` 兼顾角色隔离与未回填存量老库零漏召回，命中非首子块时自动补取配对人类 `chunk 0` 开场锚点（`280` 字），首 8 槽助手片段上限 3 条防淹没用户原话，并挂载 `episode:<id>` 句柄供 `read_handle` 展开全文（遵守群隔离、水位线前 `self:` 与群聊私聊行级裁剪 ACL；合成 `fact-sheet` 保留 1200 字内联且不挂伪句柄）；
+  - 精排校准区分本地与远程提供方（`rag/reranker.py::calibrate_rerank_score`）：仅对校准表内的 `LocalRerankerProvider` 模型做温度对数几率压平（未知本地模型与 `RemoteRerankerProvider` 保持原值），按容器 CPU 亲和核数配置 ONNX 线程（最小 1 核）并仅对本地模型限长 `360` 字；`_rerank_episodes` 以查询实词密度居中截窗（`cap = 32`），`_rerank_edges` 严格遵守 `min_edge_rerank_score` 不回填未重排尾部；
+  - `search_cognition` 支持 `date_from`/`date_to`（半开 UTC 区间 `[start, end_excl)`，支持单侧开区间并同步下推 `OutboundAudit`，校验格式与起止顺序）与 `detail="index"`（高密度单行目录：单页上限 `12500` 字 / 最多 60 条，SQL 聚合实体度数排序，无关键词或宽泛回顾时按会话分层等距抽样、展示秒级 `as_of`，并在 `user_global:` 配对紧邻助手要点 `↳ 助手要点:`；私聊严守共享群实体隔离边界）；加总打包（`pack_sum_episodes`）按多词覆盖与语义信号在查询词间轮转，避免泛词饿死主题词；常规页字符帽仍为 `5200` 字；
+  - `point_latest` / `version_diff` 点查补路按 IDF 特异性与最稀缺查询词的最早/最新时间锚点配对补注至多 5 条隐私裁剪后人类片段（零正则冲突指令）；`read_handle("episode:<id>")` 支持 `user_global:` 同秒分块拼接与 `+5s` 紧邻助手回复展开（受 `clock_at` 截断，排除 `group:` / `self:` / `user_in_group:`）；
+  - `skip_observe` 只读轮隔离跳过记忆观察、手账写入、情绪耗能/疲倦提示与 FileOS 落盘（`search_turns` / `read_session` / `recall_session` 标记 `skip_persist=True`）；`clock_at` 截断统一覆盖 `search_turns`（按 `display_timezone` 切日）、`read_session`、`resolve_episode_handle`、FileOS、Artifacts、CogNodes、History A 与 OutboundAudit；
+  - 各向同性静态嵌入模型按 `KnownStaticModel.dense_score_scale`（`potion-base/multilingual` 与 `blink-64M(-int8)` 经验标定 `0.55`、`potion-retrieval-32M` `0.70`，来源于同批查询相对 BGE-small 的中位余弦比）经分段单调映射（`<=0.85` 线性缩放、`>0.85` 映射到 `[0.85*scale, 1.0]`，与 `calibrate_dense_score()` 在 `[0, 1]` 互为反函数）统一校准门槛与分值，兼顾召回、高分排序区分度与实体去重（`0.92`）精度；Transformer 模型保持 `1.0`；
+  - `search_cognition` 保留校准后过语义地板的片段（`score >= 0.50` 且过相对分地板），将弱锚点与次高分语义片段排入后续翻页（不污染首页）；加总与显式时间窗打包（`lexical_pack.py`）保持时间窗内与相关命中在前、保留周期结束后的高相关回溯总结并统一 UTC naive 比较；`read_handle` 已随 `buildin_tools` 同步登记，避免 `_init_planning` 完成前主会话缺失读句柄工具；
+  - 故事线检索按成熟度加权（优先多片段、跨会话、有里程碑的主干线，压低单片段无里程碑微故事线），命中批量附带最新里程碑（空摘要自动用里程碑或关联事实兜底）并附 `thread:<id>` 句柄，可经 `read_handle("thread:<id>")` 按同群/私聊参与人隔离鉴权展开完整里程碑、关联事实与代表性片段（私聊读群线自动过滤非本人关联边、隐去群级摘要并裁剪他人发言）；
+  - 分页渲染将单页故事线占比限制为 `THREAD_PER_PAGE = 3`（有非故事线命中时），防止旧故事线占满 `OTHER_PAGE = 10` 挤掉近期事实；
   - 跨期宏观统计与阶段回顾走按需工具 `get_period_overview`（`buildin_tools/memory_period.py`），纯 SQL 聚合 `AIGroupUserActivityStats`、`CoreDataAnalysis`、`AIMemThread`（按重要度排序含里程碑）、`AIMemEntity` 连接度与手账归档索引，明确声明各数据源实际覆盖日期区间并严守群/私隐私边界；
   - `DEFAULT_RECALL_KINDS` 包含 `CogKind.OUTBOUND`，由 `OutboundAudit` 审计后端单路径召回（按 `bot_self_id` 隔离，`_search_nodes` 显式排除 `OUTBOUND` 防双命中）并在首页前排预留槽位，`search_cognition` 将 `出站（可信）` 渲染在长路径卡之前；
   - 召回正文统一经 `wrap_untrusted("memory_recall", ...)` 包裹，遵循 `contradicted` / `staging` / `superseded` / `retracted` 标记。
@@ -162,7 +177,7 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 
 | 集合 | 向量 | 额外 Payload 索引 |
 |------|------|-------------------|
-| `memory_episodes` | `dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT） |
+| `memory_episodes` | `dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）、`speaker_ids`（KEYWORD）、`session_id`（KEYWORD）、`episode_id`（KEYWORD）、`speaker_role`（KEYWORD） |
 | `memory_entities` | `name_dense` + `summary_dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）、`entity_kind`（KEYWORD） |
 | `memory_edges` | `dense` + `sparse` | `scope_key`（KEYWORD）、`valid_at_ts`（FLOAT）、`target_entity_kind`（KEYWORD） |
 
@@ -178,7 +193,8 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 - `GET /api/ai/memory/categories/{category_id}`：上述虚拟节点详情。
 - `GET /api/ai/memory/edges?include_history=true`：包含 staging / superseded。
 - `GET /api/ai/memory/threads`：故事线分页。
-- `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，只做 FTS 与 Qdrant 补偿。
+- `POST /api/ai/memory/hiergraph/rebuild`：零 LLM，重建 FTS 并对账 Qdrant；Episode 任一向量分块缺失、`chunk_total` 漂移或多块缺 `speaker_role` 时先写后删旧子块；查询主路以 `must_not=[speaker_role=="assistant"]` 无损兼容存量无 `speaker_role` 单块。传 `vectors_only=true` 可跳过 FTS，只重建向量。
+- `GET /api/ai/memory/episode_rechunk/status` 与 `POST /api/ai/memory/episode_rechunk/start`：探测存量库是否含待按说话人角色重切的历史长混装 Episode，并按需在后台单实例串行全库重切（零 LLM、幂等可重入、不修改 SQLite 原文与事实边），前端 `/ai-memory` 自动探测并点亮引导按钮。
 - `POST /api/ai/memory/replay_observe` 与 `GET /api/ai/memory/replay_observe/ready`：仅在 `GSUID_LOCAL_TEST_MODE=1` 开放，用于生产窗口链路历史回放与 worker 就绪轮询。
 - 前端 `gsuid_hub` 的 `src/pages/AIMemoryPage.tsx` 已适配虚拟分类、五态边标签、故事线页签与历史边开关。
 
@@ -193,7 +209,9 @@ SQLite 另有 FTS5 虚表 `aimemepisode_fts`（`unicode61`），用于 Episode �
 | `cognition/facade.py` | `search_cognition` 联邦检索、`entity_kind` 跨期图谱、`JOURNAL` 手账检索 |
 | `buildin_tools/memory_period.py` | `get_period_overview` 通用周期概览（纯 SQL 活跃/指令/故事线里程碑/热议实体/手账索引） |
 | `buildin_tools/memory_dossier.py` | `lookup_person_memory` 成员长期档案（含活跃统计、里程碑与 `thread:` 句柄） |
-| `planning/handle_resolver.py` | 统一句柄解析（含 `thread:<id>` 故事线深读与私聊发言裁剪） |
+| `buildin_tools/identity_tools.py` | `remember_user_alias`（含 `replace` 独占改绑）、`forget_user_alias` 与 `list_group_members` 群成员名册工具 |
+| `memory/identity.py` & `memory/group_profile.py` | 群成员身份脊柱、名册构造、称呼权威隔离、跨成员撞名守卫与跨存储称呼删除 |
+| `planning/handle_resolver.py` | 统一句柄解析（含 `thread:<id>` 故事线与 `episode:<id>` 原始片段深读及私聊发言裁剪） |
 | `memory/observer.py` | 富元数据观察、噪声/命令门控、环形窗口 |
 | `memory/ingestion/window_router.py` | Pass 1 话题分诊 |
 | `memory/ingestion/algebra.py` | Pass 2 五态代数 + 开放标签 + 偏好 + 线程里程碑 |

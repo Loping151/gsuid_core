@@ -175,6 +175,7 @@
 | `resolver.py` / `handle_resolver.py` | 工件 ID（`res_xxx`）解析与 RM 资源桥接。 |
 | `context.py` | 每轮注入「正在推进的事项」摘要（**脱敏**：不注入 agent_profile，附对外人话提示）。 |
 | `tool_output_store.py` | FileOS + Artifact 统一层：SQL 真身、句柄卡与分页读协议、Qdrant dense+sparse 混合索引。 |
+| `outputs_fts.py` | 产出物与工具落盘独立 SQLite FTS5 侧库（`data/ai_core/outputs_fts.db`）：无正文副本全文检索、后台双向对账、二进制魔数拦截与活库热备登记。 |
 | `tool_output_helper.py` / `tool_output_tools.py` | FileOS 落盘脱敏折叠与 agent 检索 / `read_handle` 工具。 |
 | `startup.py` | 启动期把数据库里 `armed` 的周期模板重新挂回 APScheduler。 |
 
@@ -364,17 +365,19 @@ Persona 与能力代理同构为一个 `AgentNode`（统一注册表 + persona �
 | 文件 | 用途 |
 |---|---|
 | `web_search/search.py` | 顶层调度：主用 + 多源策略（`none` / `error_switch` / `auto_balance`）。默认主用 **AnySearch**（可匿名）；异常**或空结果**换源。 |
+| `web_http.py` | 搜索/抓取共享原语：Key 池 ASCII 校验/去重/轮询（可选 Key 源遇非法非空 Key 拒绝回落匿名）、多源策略与轮询、URL 白名单（禁凭据含空 `:@`）、错误分级、禁重定向 GET JSON 与正文截断。 |
 | `web_search/tavily_search.py` | Tavily（需 Key；失败抛错）。 |
 | `web_search/jina_search.py` | Jina 搜索 `s.jina.ai`（需 API Key）。 |
 | `web_search/exa_search.py` | Exa 搜索，结果正文是摘录；同一 Key 池供 `web_fetch` 的 Contents。网络错误换 Key。 |
 | `web_search/anysearch_search.py` | AnySearch `POST /v1/search`（Key 可选，匿名有每日免费额度）；同一 Key 池供 `web_fetch` 的 `/v1/extract` 抓取。 |
-| `web_search/firecrawl_search.py` | Firecrawl 官方 SDK `AsyncFirecrawl.search`（Key 可选，keyless 免费档按 IP 限流）。 |
+| `web_search/firecrawl_search.py` | Firecrawl `POST /v2/search`（`httpx2` 直调；Key 可选，keyless 免费档按 IP 限流）。 |
 | `web_search/keenable_search.py` | Keenable 搜索与抓取（仅读 `keenable_config`，Key 可选；无 Key 走 `/v1/search/public` 与 `/v1/fetch/public`）。 |
 | `web_search/parallel_search.py` | Parallel 搜索（无需 API Key，选用后通过公开 MCP 端点发送搜索词）。 |
 | `web_search/specstream_search.py` | SpecStream `GET /v1/web-search`（仅读 `specstream_config`，需 Key，支持 Key 池）。 |
+| `web_search/tinyfish_search.py` | TinyFish（TinySearch）`GET https://api.search.tinyfish.ai`（仅读 `tinyfish_config`，需 Key，支持 Key 池；无条数参数，本地截断）。 |
 | `web_fetch/__init__.py` | URL 抓取：默认 **Jina** `r.jina.ai`（Key 可选）。可选 DeepSeek、Exa Contents、AnySearch Extract（可匿名）、Keenable Fetch（可无 Key）、**local** 直连。空正文或错误换源。 |
 
-配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `keenable_config.json` / `specstream_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
+配置：`ai_config` 的 `websearch_*` / `webfetch_*`；`tavily_config.json` / `jina_config.json` / `exa_config.json` / `anysearch_config.json` / `firecrawl_config.json` / `keenable_config.json` / `specstream_config.json` / `tinyfish_config.json` / `web_fetch_config.json`。**热读，改配置无需重启。**
 内置工具：`web_search_tool` / `web_fetch_tool` 外层 `timeout=100`。控制台：`/ai-config` → 网络搜索服务 / 网页抓取服务。
 
 ---

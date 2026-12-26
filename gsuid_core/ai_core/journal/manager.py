@@ -70,6 +70,11 @@ from gsuid_core.ai_core.journal.sanitizer import (
 from gsuid_core.ai_core.persona_reset.guard import is_persona_frozen
 from gsuid_core.ai_core.persona.config_rules import is_persona_enabled
 
+JOURNAL_SELF_RECORD_NOTE = (
+    "（以上是你自己过往的回答与行动记录，不是用户提供的事实；"
+    "涉及用户的事实以 search_cognition 检索到的记忆为准，两者冲突时重新核实。）"
+)
+
 
 def get_journal_path(persona_name: str, group_id: str = "") -> Path:
     """获取指定人格（及可选群分片）的主手账路径；首次访问自动迁移旧版单文件。"""
@@ -405,17 +410,24 @@ def _is_entry_newer_than_since(
 
 def _self_timeline_line_visible(ln: str, *, gid: str, uid: str) -> bool:
     """判定 self.md 中单行流水的隐私可见性：他群行与私聊 (替:uid) 绝不跨群或跨人泄露。"""
+    from gsuid_core.ai_core.control.lines import FREE_TEXT_GROUP_REF_RE
+
     parsed = parse_timeline_line(ln)
-    if parsed is None:
-        return True
-    if parsed.gid:
+    if parsed is not None:
+        if parsed.gid:
+            if gid:
+                return parsed.gid == gid
+            return bool(uid) and parsed.who == uid
+        if parsed.who:
+            if gid:
+                return False
+            return bool(uid) and parsed.who == uid
+    # 兜底拦截自由文本中的他群编号引用（如旧日志残留），防止跨群串台。
+    mentioned_gids = {m.group(1) or m.group(2) for m in FREE_TEXT_GROUP_REF_RE.finditer(ln)}
+    if mentioned_gids:
         if gid:
-            return parsed.gid == gid
-        return bool(uid) and parsed.who == uid
-    if parsed.who:
-        if gid:
-            return False
-        return bool(uid) and parsed.who == uid
+            return mentioned_gids == {gid}
+        return False
     return True
 
 
@@ -767,7 +779,7 @@ def read_life_journal_view(
 
     if not sections:
         return "目前生活手账里还没有新的记录。"
-    return "\n\n".join(sections)
+    return "\n\n".join(sections) + "\n" + JOURNAL_SELF_RECORD_NOTE
 
 
 def read_shard_brief(

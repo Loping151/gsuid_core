@@ -41,6 +41,8 @@ AUTONOMY_SPEAK_USER_TEMPLATE = (
     "- 禁止复读数据与词条：不要把草稿里的多条数值、百分比、参数、词条、专业分析或分点攻略搬出来念；"
     "心里知道就行，嘴上只说一句直觉感受、态度或最有趣的一个细节。\n"
     "- 禁止使用表格、编号列表、加粗标题等结构化格式。\n"
+    "- 本通道仅发纯文本、无法附带图片或文件：严禁输出 res_/img_/fil_ 等句柄，"
+    "若草稿核心是在交图/发图请直接输出 `<SILENCE>`。\n"
     "- 宁可沉默，绝不硬插：只要结合最近聊天觉得话题已转走、接不上茬或哪怕有一点突兀，"
     "必须直接输出 `<SILENCE>`。{meme_rule}\n"
 )
@@ -175,26 +177,35 @@ async def run_proactive_speak_agent(
     timeout_seconds: float = AUTONOMY_SPEAK_TIMEOUT_SECONDS,
 ) -> ComposeOutcome:
     """运行主动发言子 Agent（Heartbeat_Output / Autonomy_Output 共用收口）。"""
+    from gsuid_core.ai_core.gate import AIDisabledError
     from gsuid_core.ai_core.gs_agent import create_agent
 
-    output_agent = create_agent(
-        system_prompt,
-        create_by=create_by,
-        task_kind=TASK_HEARTBEAT_OUTPUT,
-        persona_name=persona_name,
-        session_id=session_id,
-        is_subagent=True,
-    )
+    try:
+        output_agent = create_agent(
+            system_prompt,
+            create_by=create_by,
+            task_kind=TASK_HEARTBEAT_OUTPUT,
+            persona_name=persona_name,
+            session_id=session_id,
+            is_subagent=True,
+        )
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "llm_model"))
+        return ComposeOutcome(status="silence", log_files=[])
     output_agent.bind_budget_scope(event)
     output_logger = output_agent._session_logger
     generator_log_files: list[str] = []
     result: str = ""
     timed_out = False
+    ai_disabled = False
     try:
         result = await asyncio.wait_for(
             output_agent.run(user_message=user_prompt, return_mode="return", budget_gate=True),
             timeout=timeout_seconds,
         )
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+        ai_disabled = True
     except asyncio.TimeoutError:
         timed_out = True
     finally:
@@ -204,6 +215,9 @@ async def run_proactive_speak_agent(
                 output_logger.log_run_end()
             generator_log_files.append(str(output_logger._file_path))
             output_logger.close()
+
+    if ai_disabled:
+        return ComposeOutcome(status="silence", log_files=list(generator_log_files))
 
     if timed_out:
         if create_by == "Heartbeat_Output":

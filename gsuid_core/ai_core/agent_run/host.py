@@ -7,7 +7,7 @@ from asyncio import Event as AsyncEvent
 from datetime import datetime
 
 from pydantic_ai.messages import UserContent, ModelMessage
-from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
@@ -15,7 +15,7 @@ from gsuid_core.ai_core.models import ToolContext
 from gsuid_core.ai_core.rag.tools import ToolList
 from gsuid_core.ai_core.configs.models import AnyModel
 from gsuid_core.ai_core.session_logger import AISessionLogger
-from gsuid_core.ai_core.agent_run.state import RunOnceState
+from gsuid_core.ai_core.agent_run.state import RunOnceState, DeliveryGuardCarry
 from gsuid_core.ai_core.agent_run.support import TraceKind
 from gsuid_core.ai_core.interaction_scaffold import TurnGraph
 from gsuid_core.ai_core.control.outbound_detectors import FirewallHit
@@ -48,6 +48,7 @@ class RunOnceHost(Protocol):
     capability_node_id: str
     thinking: ThinkingLevel | None
     turn_clock: datetime | None
+    skip_observe: bool
     _session_logger: AISessionLogger
     _prefix_snapshot: Optional["PrefixSnapshot"]
     _run_sent_texts: set[str]
@@ -77,6 +78,7 @@ class RunOnceHost(Protocol):
     _last_assembled_domains: set[str]
     _outbound_stream: bool
     _stats_chat_type: str
+    _sync_delegation: bool
     _disable_direct_image_in_run: bool
 
     # ── GsCoreAIAgent 实现 ──
@@ -87,6 +89,13 @@ class RunOnceHost(Protocol):
     def _emit_trace(self, kind: TraceKind, text: str) -> None: ...
 
     def _resolve_budget_scope(self, ev: Event | None) -> tuple[str, str, str] | None: ...
+
+    def _resolve_request_settings(
+        self,
+        *,
+        base_settings: ModelSettings | None = None,
+        scope: tuple[str, str, str] | None = None,
+    ) -> ModelSettings: ...
 
     def _scrub_fake_done_history(self, fabricated_texts: set[str]) -> None: ...
 
@@ -166,4 +175,5 @@ class RunOnceHost(Protocol):
         turn_graph: Optional[TurnGraph] = None,
         is_framework_injection: bool = False,
         injection_reason: str = "",
+        delivery_guard_carry: Optional[DeliveryGuardCarry] = None,
     ) -> object: ...

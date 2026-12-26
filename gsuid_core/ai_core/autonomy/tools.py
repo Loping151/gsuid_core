@@ -35,7 +35,6 @@ AUTONOMY_TOOL_ALLOWLIST = frozenset(
     {
         "find_tools",
         "call_tool",
-        "create_subagent",
         "read_handle",
         "web_search_tool",
         "web_fetch_tool",
@@ -136,11 +135,12 @@ def select_command(text: str, hits: Sequence[CommandHit]) -> CommandChoice:
 
 
 def format_commands(hits: Sequence[CommandHit], keyword: str = "") -> str:
-    needle = keyword.strip()
+    needle = keyword.strip().casefold()
+    terms = [t for t in re.split(r"[\s,|，、]+", needle) if t]
     lines: list[str] = []
     for hit in hits:
-        blob = f"{hit.plugin_name} {hit.sv_name} {hit.keyword}"
-        if needle and needle not in blob:
+        blob = f"{hit.plugin_name} {hit.sv_name} {hit.keyword}".casefold()
+        if terms and not any(term in blob for term in terms):
             continue
         lines.append(f"{hit.plugin_name} / {hit.sv_name} / {hit.trigger_type} / {hit.keyword}")
         if len(lines) >= 40:
@@ -300,19 +300,6 @@ def safe_filename(title: str) -> str:
             kept.append(char)
     stem = "".join(kept) or "note"
     return f"{stem}.txt"
-
-
-async def list_plugin_commands(ctx: RunContext[ToolContext], keyword: str = "") -> str:
-    """按插件列出普通成员能看见的触发器。
-
-    返回插件名、功能名、触发类型和触发词。regex / message 只供查看，不会被代为执行。
-
-    Args:
-        ctx: 工具上下文。自主行动不使用其中的用户权限。
-        keyword: 可选过滤词。留空则列出前 40 条。
-    """
-    del ctx
-    return format_commands(scan_plugin_commands(), keyword)
 
 
 async def run_bot_command(
@@ -651,15 +638,16 @@ async def send_message_by_ai(
     group_id: str = "",
     user_id: str = "",
 ) -> str:
-    """主动向观察底片中的群或关心对象发送一条简短自然的人格发言。
+    """主动向观察底片中的群或关心对象发送一条简短自然的人格发言（仅纯文字，不支持附图/文件）。
 
     单次自主行动只允许成功发送 1 条消息。发送前框架会自动进行防打扰、频次风控，
     并按当前人格的主动发言口吻收束台词（避免「刚才看到…」套话与长篇数据复读）。
     私聊保持私聊。回群只用调用里写出的群号，不用关心对象最近待过的另一个群。
+    本工具不能附带图片或文件，严禁在 text 中夹带 res_/img_/fil_ 句柄或声称已发图。
 
     Args:
         ctx: 工具上下文。
-        text: 想表达的核心念头与关键依据（不要自编「刚才看到…」套话或堆砌数据清单；发声层会按人格口吻润色）。
+        text: 想表达的核心念头与关键依据（纯文字，严禁夹带 res_/img_/fil_ 句柄或堆砌数据清单；发声层会按人格口吻润色）。
         target_id: 目标 ID，可以是群号（如 "123456"）或用户 ID（如 "10001"），必须来自底片。
         target_type: 目标类型，"group"（群聊）或 "user"（私聊），默认为 "group"。
         group_id: 可选，群号。传入后发到这个群。
@@ -677,6 +665,14 @@ async def send_message_by_ai(
     body = text.strip()
     if not body:
         return "拒绝发送：消息内容不能为空"
+
+    from gsuid_core.ai_core.control.lines import MEDIA_OR_FILE_HANDLE_RE
+
+    if MEDIA_OR_FILE_HANDLE_RE.search(body):
+        return (
+            "拒绝发送：自主行动发信仅支持纯文字短句，无法附带图片或文件，请勿把 res_/img_/fil_ 等句柄写入 text "
+            "或空口声称已发图；成果请改用 artifact_put 记为个人笔记。"
+        )
 
     dest_group_id, dest_user_id = _resolve_send_target(
         state,
@@ -876,8 +872,9 @@ async def send_message_by_ai(
 
 
 def build_autonomy_tools() -> list[Tool[ToolContext]]:
-    """已注册的搜索 / 读图工具，加上本文件的四个命令。缺一个就跳过。"""
+    """已注册的搜索 / 读图工具，加上本文件的自主行动工具。缺一个就跳过。"""
     from gsuid_core.ai_core.register import find_tool_base
+    from gsuid_core.ai_core.buildin_tools.control_tools import list_plugin_commands
 
     mounted: list[Tool[ToolContext]] = [
         Tool(list_plugin_commands),

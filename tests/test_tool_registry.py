@@ -53,6 +53,13 @@ class SkillNotFoundError(Exception):
     pass
 
 
+@pytest.fixture(autouse=True)
+def _isolate_web_search_provider_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    from gsuid_core.ai_core.web_search import search
+
+    monkeypatch.setattr(search, "_PROVIDER_FAILS", {})
+
+
 def _make_kanban_task(
     tid: str,
     *,
@@ -159,7 +166,7 @@ def _reset_delivery_rt(rid: str) -> None:
     ke._rt.delivered_roots.pop(rid, None)
 
 
-def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
+def test_tool_keywords_ranking_and_orchestration_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     out = covers_from_trigger_keywords(("矩阵", "终焉矩阵", "矩阵叠兵", "jz", "sy"), ["已有覆盖"])
     assert out[0] == "已有覆盖" and "矩阵叠兵" in out and "终焉矩阵" in out
     assert "jz" not in out and "sy" not in out and "矩阵" not in out
@@ -231,6 +238,123 @@ def test_tool_keywords_ranking_and_orchestration_prompt() -> None:
     internal_tools = set(resolve_pack_tool_names([INTERNAL_DATA_PACK]))
     assert {"get_period_overview", "lookup_person_memory", "search_turns", "read_session"} <= internal_tools
 
+    # 别名软提权不硬丢跨能力域工具；深召回补齐目标插件且专用代理仅加权不丢弃
+    from pydantic_ai.tools import Tool
+
+    import gsuid_core.ai_core.rag.tools as rag_tools_mod
+    from gsuid_core.ai_core.persona.prompts import TOOL_ORCHESTRATION_CONSTRAINTS
+    from gsuid_core.ai_core.agent_node.models import AgentNode
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import _node_plugin_boost
+
+    async def _stub_alpha() -> str:
+        return "alpha"
+
+    async def _stub_beta() -> str:
+        return "beta"
+
+    t_alpha = Tool(_stub_alpha, name="alpha_panel")
+    t_beta = Tool(_stub_beta, name="beta_service")
+    plugin_map = {"alpha_panel": "PluginAlpha", "beta_service": "PluginBeta"}
+    thresholds: list[float | None] = []
+
+    async def _fake_search_tools(
+        *,
+        query: str,
+        limit: int = 10,
+        threshold: float | None = None,
+        exclude_names: set[str] | None = None,
+        scope: object = None,
+        user_pm: int | None = None,
+    ) -> list[Tool[object]]:
+        _ = (query, limit, scope, user_pm)
+        thresholds.append(threshold)
+        excluded = exclude_names or set()
+        return [t for t in (t_alpha, t_beta) if t.name not in excluded]
+
+    monkeypatch.setattr(rag_tools_mod, "_tool_plugin", lambda name: plugin_map[name] if name in plugin_map else "")
+    monkeypatch.setattr(rag_tools_mod, "search_tools", _fake_search_tools)
+
+    soft_kept = asyncio.run(
+        rag_tools_mod.align_seeds_to_context_plugin([t_beta], "PluginAlpha", "跨能力需求", hard=False, deep_recall=True)
+    )
+    assert [t.name for t in soft_kept] == ["beta_service", "alpha_panel"]
+    assert thresholds == [0.0]
+
+    hard_kept = asyncio.run(
+        rag_tools_mod.align_seeds_to_context_plugin([t_beta], "PluginAlpha", "显式硬收敛", hard=True)
+    )
+    assert [t.name for t in hard_kept] == ["alpha_panel"]
+
+    fake_nodes = {
+        "alpha_agent": AgentNode(node_id="alpha_agent", display_name="Alpha", prompt="alpha", plugin="PluginAlpha"),
+        "beta_agent": AgentNode(node_id="beta_agent", display_name="Beta", prompt="beta", plugin="PluginBeta"),
+    }
+    monkeypatch.setattr(
+        "gsuid_core.ai_core.agent_node.get_node",
+        lambda nid: fake_nodes[nid] if nid in fake_nodes else None,
+    )
+    assert _node_plugin_boost("alpha_agent", "PluginAlpha") == 500.0
+    assert _node_plugin_boost("beta_agent", "PluginAlpha") == 0.0
+    # 跨插件专用代理不得阻止候选插件折叠工具补位：走真实 find_tools 边界验证
+    from gsuid_core.ai_core import register as reg_mod
+    from gsuid_core.ai_core.entity_index import ALIAS_PLUGIN_EXTRA_KEY, ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY
+    from gsuid_core.ai_core.buildin_tools import dynamic_tool_discovery as dtd_mod
+
+    tb_alpha_fold = reg_mod.ToolBase(
+        name="alpha_panel",
+        tool=t_alpha,
+        description="查询 Alpha 面板",
+        covers=["Alpha 面板"],
+        category="common",
+        plugin="PluginAlpha",
+        hide_from_main=True,
+    )
+
+    async def _fake_search_by_domain(*_a: object, **_kw: object) -> list[Tool[object]]:
+        return [t_alpha]
+
+    with monkeypatch.context() as mp_ft:
+        mp_ft.setattr(dtd_mod, "search_tools_by_domain", _fake_search_by_domain)
+        mp_ft.setattr(reg_mod, "find_tool_base", lambda name: tb_alpha_fold if name == "alpha_panel" else None)
+        mp_ft.setattr(
+            "gsuid_core.ai_core.agent_node.registry.owning_nodes_of_tools",
+            lambda _names: {},
+        )
+        mp_ft.setattr(dtd_mod, "nodes_with_keyword_hit", lambda _need: ["beta_agent"])
+        mp_ft.setattr(dtd_mod, "agent_is_dedicated", lambda nid: nid == "beta_agent")
+        mp_ft.setattr(dtd_mod, "_node_on_topic", lambda _need, _nid: True)
+        mp_ft.setattr(dtd_mod, "_pick_locked_tools", lambda fnames, _plg, _rt: list(fnames))
+        mp_ft.setattr(dtd_mod, "_matched_capability_node_ids", lambda _need: asyncio.sleep(0, result=[]))
+        ft_ctx = make_run_ctx(
+            extra={ALIAS_PLUGIN_EXTRA_KEY: "PluginAlpha", ALIAS_PLUGIN_EXPLICIT_EXTRA_KEY: True},
+        )
+        ft_msg = asyncio.run(dtd_mod.find_tools(ft_ctx, need="跨能力需求"))
+        assert "alpha_panel" in ft_msg and "alpha_panel" in ft_ctx.deps.alias_callable_tools
+    assert "委派子代理只传用户原始目标" in TOOL_ORCHESTRATION_CONSTRAINTS
+    assert "歧义时先简短问清" in TOOL_ORCHESTRATION_CONSTRAINTS
+
+    # find_tools 累计去重与熔断提示分流（区分「连续无新工具」与「次数触顶」）
+    from gsuid_core.ai_core.control.lines import FIND_TOOLS_CALL_CAP_NOTE, FIND_TOOLS_EXHAUSTED_NOTE
+    from gsuid_core.ai_core.buildin_tools.dynamic_tool_discovery import (
+        _find_tools_exhausted,
+        _find_tools_stop_note,
+        _record_find_tools_round,
+    )
+
+    ft_extra: dict[str, object] = {}
+    assert _record_find_tools_round(ft_extra, ["tool_a"]) == (False, False)
+    assert _record_find_tools_round(ft_extra, ["tool_b"]) == (False, False)
+    # 交替复现已看过的 tool_a 仍计为无新工具，再空查一次触发 stale 熔断
+    assert _record_find_tools_round(ft_extra, ["tool_a"]) == (True, False)
+    assert _record_find_tools_round(ft_extra, []) == (True, True)
+    assert _find_tools_exhausted(ft_extra) is True
+    assert _find_tools_stop_note(ft_extra) == FIND_TOOLS_EXHAUSTED_NOTE
+
+    ft_cap: dict[str, object] = {}
+    for i in range(5):
+        _record_find_tools_round(ft_cap, [f"tool_{i}"])
+    assert _find_tools_stop_note(ft_cap) == FIND_TOOLS_CALL_CAP_NOTE
+
 
 def test_tool_error_formatting_and_arg_canonicalization() -> None:
     msg = format_tool_execute_error("read_skill_resource", SkillNotFoundError("Skill 'data-analysis' not found."))
@@ -287,6 +411,30 @@ def test_tool_error_formatting_and_arg_canonicalization() -> None:
         and p_xml_item.args_as_dict()["arguments_json"] == "<item>甲</item><item>乙</item>"
     )
 
+    # 跨时区确定性换算：支持源时区、行内时区缩写与极端偏移保护
+    from gsuid_core.ai_core.buildin_tools.get_time import _get_current_date_impl
+
+    bjt_to_pst = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", from_timezone="BJT", timezone="PST"))
+    pst_to_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 16:00 PST", timezone="BJT"))
+    ampm_to_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 4:00 PM PST", timezone="BJT"))
+    from_tz_bjt = asyncio.run(_get_current_date_impl(base_time="2026-12-19 16:00", from_timezone="PST", timezone="BJT"))
+    overflow_msg = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", offset_hours=1e9))
+    nan_msg = asyncio.run(_get_current_date_impl(base_time="2026-12-19 13:40", offset_hours=float("nan")))
+    dst_shift = asyncio.run(
+        _get_current_date_impl(
+            base_time="2026-03-08 01:30",
+            from_timezone="America/New_York",
+            offset_hours=2.0,
+            timezone="America/New_York",
+        )
+    )
+    assert "2026年12月18日 21:40" in bjt_to_pst
+    assert "2026年12月20日 08:00" in pst_to_bjt and "2026年12月20日 08:00" in from_tz_bjt
+    assert "2026年12月20日 08:00" in ampm_to_bjt
+    assert "超出允许范围" in overflow_msg and "超出允许范围" in nan_msg
+    assert "2026年03月08日 04:30" in dst_shift
+    assert "未知时区" in asyncio.run(_get_current_date_impl(timezone="../etc"))
+
 
 def test_claims_inflight_and_autonomy_tool_assembly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for pos in (
@@ -330,6 +478,17 @@ def test_claims_inflight_and_autonomy_tool_assembly(tmp_path: Path, monkeypatch:
     assert "list_plugin_commands" in by_name and "run_bot_command" in by_name
     assert by_name["send_message_by_ai"].function is autonomy_send
     assert st.context is not None and st.context.extra[AUTONOMY_CALL_TOOL_GUARD_KEY] is True
+
+    # 多词 OR 命令过滤（list_plugin_commands 与 autonomy 共享单一实现）
+    from gsuid_core.ai_core.autonomy.tools import CommandHit, format_commands
+
+    hits = [
+        CommandHit("WeatherPlugin", "天气服务", "command", "天气", 6, 6, None),
+        CommandHit("RemindPlugin", "定时服务", "command", "定时提醒", 6, 6, None),
+        CommandHit("OtherPlugin", "杂项", "command", "摇号", 6, 6, None),
+    ]
+    multi = format_commands(hits, "天气 定时")
+    assert "WeatherPlugin" in multi and "RemindPlugin" in multi and "OtherPlugin" not in multi
 
 
 def test_render_chart_and_html_self_healing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -817,11 +976,36 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
         await fail_task_tree(ctx, "多步骤阶段分析", "测试结束清理")
         await asyncio.wait_for(runner3, timeout=2.0)
 
-        # 4) 周期模板 disarm 同步摘除 APScheduler
+        # 4) 周期模板 disarm / 暂停恢复与状态机防复活 + not_before 联动 + record: 键写保护
         unscheduled: list[str] = []
+        armed_roots: list[str] = []
+        armed_subs: list[str] = []
+        disarmed_subs: list[str] = []
+        armed_nb: list[str] = []
+        disarmed_nb: list[str] = []
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_template",
+            lambda tid, _spec, end_date=None: armed_roots.append(tid) or True,
+        )
         monkeypatch.setattr(
             "gsuid_core.ai_core.planning.recurring.unschedule_template",
             lambda tid: unscheduled.append(tid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_subtask_template",
+            lambda sid, _rid, _spec, end_date=None: armed_subs.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.unschedule_subtask_template",
+            lambda sid: disarmed_subs.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.schedule_not_before_wakeup",
+            lambda sid, _rid, _nb: armed_nb.append(sid) or True,
+        )
+        monkeypatch.setattr(
+            "gsuid_core.ai_core.planning.recurring.unschedule_not_before_wakeup",
+            lambda sid: disarmed_nb.append(sid) or True,
         )
         tpl, _ = await kanban.create_kanban_tree(
             goal="每日晨报汇总",
@@ -831,8 +1015,180 @@ def test_subagent_kanban_lifecycle_and_seed_integrity(
             persona_name="测试人格",
             subtasks=[{"description": "汇总数据", "agent_profile": "research_agent"}],
             recurring_trigger="interval:3600",
+            group_id="group_1",
+            user_type="group",
         )
-        assert await kanban.disarm_template(tpl.id) is True and unscheduled == [tpl.id]
+        # 根级周期模板 pause 同步设 paused + PAUSED + 记录原因；上下文不再误报"等 cron 触发"
+        from gsuid_core.ai_core.planning import recurring as kanban_recurring
+
+        assert "已暂停周期 Kanban 树" in await pause_my_kanban_tree(ctx, f"dlg_{tpl.id}", reason="暂缓播报")
+        assert unscheduled == [tpl.id]
+        tpl_paused = await AIAgentTask.get_by_id(tpl.id)
+        assert (
+            tpl_paused is not None
+            and tpl_paused.status == "paused"
+            and tpl_paused.recurring_status == kanban.RecurringStatus.PAUSED
+            and tpl_paused.failure_reason == "暂缓播报"
+        )
+        # 暂停态残留 job 误触发时必须跳过克隆并自动摘除 job
+        await kanban_recurring._fire_template(tpl.id)
+        assert unscheduled == [tpl.id, tpl.id]
+        tpl_after_fire = await AIAgentTask.get_by_id(tpl.id)
+        assert tpl_after_fire is not None and tpl_after_fire.fire_count == 0
+        tpl_ctx = await build_task_context("100000001", current_group_id="group_1")
+        assert "周期模板（已暂停）" in tpl_ctx and "已经先停着了" in tpl_ctx
+        # 根级周期模板恢复必须走 schedule_template，且复位 status="pending" 与 ARMED
+        assert "已恢复周期 Kanban 树" in await resume_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        tpl_resumed = await AIAgentTask.get_by_id(tpl.id)
+        assert (
+            tpl_resumed is not None
+            and tpl_resumed.status == "pending"
+            and tpl_resumed.recurring_status == kanban.RecurringStatus.ARMED
+        )
+        assert armed_roots == [tpl.id] and armed_subs == []
+        assert await kanban.disarm_template(tpl.id) is True and len(unscheduled) == 3
+        # 已 disarm 的根级周期模板上下文也不得误报"还在弄、还没好"
+        disarmed_ctx = await build_task_context("100000001", current_group_id="group_1")
+        assert "周期模板（已暂停）" in disarmed_ctx and "已经先停着了" in disarmed_ctx
+        assert "还在弄、还没好" not in disarmed_ctx
+        # 已终结的根级周期模板禁止被 pause/resume 复活
+        await kanban.fail_task_tree(tpl.id, "模板作废")
+        assert "⚠️" in await pause_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{tpl.id}")
+        assert armed_roots == [tpl.id]
+
+        # waiting_approval 与 completed 普通任务树均不可经 pause/resume 绕过或复活
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{root1.id}")
+        wait_root = await _mk_leaf("测试审批态防绕过")
+        await kanban._patch_task(wait_root.id, status="waiting_approval")
+        assert "⚠️" in await pause_my_kanban_tree(ctx, f"dlg_{wait_root.id}")
+        assert "⚠️" in await resume_my_kanban_tree(ctx, f"dlg_{wait_root.id}")
+        wait_row = await AIAgentTask.get_by_id(wait_root.id)
+        assert wait_row is not None and wait_row.status == "waiting_approval"
+        await kanban.fail_task_tree(wait_root.id, "清理")
+
+        # 4b) 子任务级周期树 + not_before + 已停用模板防复活 + 单子节点暂停恢复不死锁
+        future_nb = datetime.now() + timedelta(hours=2)
+        rec_root, rec_children = await kanban.create_kanban_tree(
+            goal="测试周期状态监测任务",
+            owner_user_id="100000001",
+            scope_key="group:group_1",
+            bot_id="OneBot",
+            persona_name="测试人格",
+            subtasks=[
+                {"description": "初始化监测状态", "agent_profile": "research_agent"},
+                {
+                    "description": "每分钟检查一次目标状态",
+                    "agent_profile": "research_agent",
+                    "depends_on": [0],
+                    "recurring_trigger": "cron:* * * * *",
+                },
+                {
+                    "description": "已提前手动停用的对照周期任务",
+                    "agent_profile": "research_agent",
+                    "depends_on": [0],
+                    "recurring_trigger": "interval:1800",
+                },
+                {
+                    "description": "终局收尾汇总",
+                    "agent_profile": "research_agent",
+                    "not_before": future_nb,
+                },
+            ],
+            group_id="group_1",
+            user_type="group",
+            session_id=ev.session_id,
+        )
+        init_sub, tpl_sub, dead_tpl_sub, final_sub = rec_children[0], rec_children[1], rec_children[2], rec_children[3]
+        # 单子节点暂停/恢复：refresh_root_status 不得把根锁死为 paused，且依赖未满时不提前 arm
+        assert await kanban.pause_task(final_sub.id) is True and final_sub.id in disarmed_nb
+        assert await kanban.refresh_root_status(rec_root.id) == "running"
+        assert await kanban.resume_task(final_sub.id) is True and armed_nb == [final_sub.id]
+        armed_nb.clear()
+        disarmed_nb.clear()
+
+        await kanban._patch_task(tpl_sub.id, status="paused", recurring_status=kanban.RecurringStatus.PAUSED)
+        assert await kanban.resume_task(tpl_sub.id) is True and armed_subs == []
+        tpl_waiting_dep = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_waiting_dep is not None and tpl_waiting_dep.recurring_status == kanban.RecurringStatus.NONE
+
+        await kanban.mark_subtask_completed(init_sub, output_artifact_id="")
+        ok_arm, _ = await kanban.arm_recurring_subtask(tpl_sub, "cron:* * * * *")
+        assert ok_arm is True and armed_subs == [tpl_sub.id]
+        # 对照周期模板在整树暂停前就被永久 disarm，后续暂停+恢复不得复活它
+        assert await kanban.disarm_subtask_template(dead_tpl_sub.id) is True
+        assert await kanban.refresh_root_status(rec_root.id) == "running"
+
+        list_out = await list_my_kanban_tasks(ctx, goal_filter="测试周期状态监测")
+        assert "cron:* * * * *" in list_out and "interval:1800" not in list_out
+
+        fired_inst = await kanban.clone_subtask_for_fire(tpl_sub)
+        assert fired_inst is not None
+        await kanban.mark_subtask_completed(fired_inst, output_artifact_id="")
+        rec_receipt = await kanban_executor.format_task_delivery_receipt(fired_inst, "条件已达成")
+        assert f"任务#{rec_root.ordinal}" in rec_receipt and f"dlg_{rec_root.id}" in rec_receipt
+
+        # 另克隆一个在途周期实例，验证整树暂停时将其置 cancelled 而非 paused（恢复不补跑旧轮次）
+        inflight_inst = await kanban.clone_subtask_for_fire(tpl_sub)
+        assert inflight_inst is not None
+
+        # 竞态防线：即便模板仍 armed、仅根任务处于 paused，clone 必须跳过且不 disarm，refresh 不得复活
+        await kanban._patch_task(rec_root.id, status="paused")
+        assert await kanban.clone_subtask_for_fire(tpl_sub) is None
+        tpl_still_armed = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_still_armed is not None and tpl_still_armed.recurring_status == kanban.RecurringStatus.ARMED
+        assert await kanban.refresh_root_status(rec_root.id) == "paused"
+        await kanban._patch_task(rec_root.id, status="running")
+
+        pause_rec = await pause_my_kanban_tree(ctx, f"dlg_{rec_root.id}", reason="条件已满足")
+        assert "已暂停周期 Kanban 树" in pause_rec
+        assert tpl_sub.id in disarmed_subs and final_sub.id in disarmed_nb
+        rec_root_paused = await AIAgentTask.get_by_id(rec_root.id)
+        tpl_sub_paused = await AIAgentTask.get_by_id(tpl_sub.id)
+        dead_tpl_paused = await AIAgentTask.get_by_id(dead_tpl_sub.id)
+        inflight_after_pause = await AIAgentTask.get_by_id(inflight_inst.id)
+        assert rec_root_paused is not None and rec_root_paused.status == "paused"
+        assert tpl_sub_paused is not None and tpl_sub_paused.status == "paused"
+        assert tpl_sub_paused.recurring_status == kanban.RecurringStatus.PAUSED
+        assert (
+            dead_tpl_paused is not None
+            and dead_tpl_paused.status == "pending"
+            and dead_tpl_paused.recurring_status == kanban.RecurringStatus.DISARMED
+        )
+        assert inflight_after_pause is not None and inflight_after_pause.status == "cancelled"
+        # 整树已暂停时，禁止单独恢复周期子任务空转挂 job
+        assert await kanban.resume_task(tpl_sub.id) is False
+        assert armed_subs == [tpl_sub.id]
+        await kanban_executor.kick_root(rec_root.id)
+        rec_root_still_paused = await AIAgentTask.get_by_id(rec_root.id)
+        assert rec_root_still_paused is not None and rec_root_still_paused.status == "paused"
+
+        # 恢复后仅重挂 PAUSED 模板与 not_before job，早已 DISARMED 的模板绝不复活
+        assert "已恢复周期 Kanban 树" in await resume_my_kanban_tree(ctx, f"dlg_{rec_root.id}")
+        tpl_sub_resumed = await AIAgentTask.get_by_id(tpl_sub.id)
+        dead_tpl_resumed = await AIAgentTask.get_by_id(dead_tpl_sub.id)
+        assert tpl_sub_resumed is not None and tpl_sub_resumed.recurring_status == kanban.RecurringStatus.ARMED
+        assert dead_tpl_resumed is not None and dead_tpl_resumed.recurring_status == kanban.RecurringStatus.DISARMED
+        assert armed_subs == [tpl_sub.id, tpl_sub.id] and armed_nb == [final_sub.id]
+
+        # 暂停期间过期的周期子模板恢复时自动转 DISARMED，其余普通步骤完成后整树可正常 completed
+        await kanban._patch_task(tpl_sub.id, recurring_until=datetime.now() - timedelta(minutes=5))
+        assert "已暂停周期 Kanban 树" in await pause_my_kanban_tree(ctx, f"dlg_{rec_root.id}", reason="到期前暂停")
+        resumed_expired = await resume_my_kanban_tree(ctx, f"dlg_{rec_root.id}")
+        assert "已过期未重挂" in resumed_expired
+        tpl_sub_expired = await AIAgentTask.get_by_id(tpl_sub.id)
+        assert tpl_sub_expired is not None and tpl_sub_expired.recurring_status == kanban.RecurringStatus.DISARMED
+        await kanban.mark_subtask_completed(final_sub, output_artifact_id="")
+        assert await kanban.refresh_root_status(rec_root.id) == "completed"
+        await kanban.fail_task_tree(rec_root.id, "测试结束清理")
+
+        # 4c) state_set / state_append / state_delete 禁止覆写 record: 集合底键
+        from gsuid_core.ai_core.state_store.tools import state_set, state_append, state_delete
+
+        assert "禁止用 state_set" in await state_set(ctx, "record:test_monitor", '{"opened": true}')
+        assert "禁止用 state_set" in await state_append(ctx, "record:test_monitor", '{"n": 1}')
+        assert "禁止用 state_set" in await state_delete(ctx, "record:test_monitor")
+        assert "已保存状态" in await state_set(ctx, "test_ns:plain_key", '{"ok": true}')
 
         # 5) 终态单次原子认领防双发 + 子代理失败收口 + 专职主工具全失败判定
         wakes_before_claim = len(wakes)
@@ -1222,6 +1578,38 @@ def test_keenable_search_and_fetch_auth_and_error_contracts(
         if expect_urls is not None:
             assert [c.url for c in rec_err.calls] == expect_urls
 
+    # web_fetch JSON 校验与配置链顺序尊重（不越权抢先直连 local，失败后按链自然切换）
+    from gsuid_core.ai_core import web_fetch as wf_mod
+
+    assert wf_mod._looks_like_json_body(False, '{"ok": 1}') is True
+    assert wf_mod._looks_like_json_body(False, "[INFO] plain text line [done]") is False
+    seen_providers: list[str] = []
+
+    async def _fake_invoke(provider: str, url: str, timeout: object, max_length: object, max_md: object) -> str:
+        del url, timeout, max_length, max_md
+        seen_providers.append(provider)
+        return '{"status": "ok"}'
+
+    with monkeypatch.context() as mp_wf:
+        mp_wf.setattr(wf_mod, "_webfetch_lb_strategy", lambda: "error_switch")
+        mp_wf.setattr(wf_mod, "_invoke_fetch_provider", _fake_invoke)
+        mp_wf.setattr(wf_mod, "_build_fetch_chain", lambda: ["Jina", "local"])
+        seen_providers.clear()
+        asyncio.run(wf_mod.fetch_webpage_as_markdown("https://example.com/api/items#top"))
+        assert seen_providers == ["Jina"]
+
+        async def _jina_rejects(provider: str, url: str, timeout: object, max_length: object, max_md: object) -> str:
+            del url, timeout, max_length, max_md
+            seen_providers.append(provider)
+            if provider == "Jina":
+                raise ValueError("unsupported json")
+            return '{"status": "ok"}'
+
+        mp_wf.setattr(wf_mod, "_invoke_fetch_provider", _jina_rejects)
+        seen_providers.clear()
+        assert asyncio.run(wf_mod.fetch_webpage_as_markdown("https://example.com/api/items.json")) == '{"status": "ok"}'
+        assert seen_providers == ["Jina", "local"]
+
 
 def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
     import httpx
@@ -1230,11 +1618,12 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
     from fastmcp.exceptions import ClientError
     from mcp.client.streamable_http import ResumptionError
 
+    from gsuid_core.ai_core import web_fetch as wf_mod
     from gsuid_core.version import __version__
     from gsuid_core.ai_core.web_search import search
     from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
     from gsuid_core.ai_core.configs.ai_config import ai_config
-    from gsuid_core.ai_core.web_search.parallel_search import parallel_search
+    from gsuid_core.ai_core.web_search.parallel_search import parallel_search, parallel_fetch_markdown
 
     query = "Python 3.12 release notes"
     url = "https://docs.example.test/releases?q=python%203.12#notes"
@@ -1288,12 +1677,20 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
                 "serverInfo": {"name": "fixture", "version": "1"},
             }
         elif rpc.method == "tools/list":
-            payload = {"tools": [{"name": "web_search", "inputSchema": {"type": "object"}}]}
+            payload = {
+                "tools": [
+                    {"name": "web_search", "inputSchema": {"type": "object"}},
+                    {"name": "web_fetch", "inputSchema": {"type": "object"}},
+                ]
+            }
         else:
             assert rpc.method == "tools/call"
             params = CallToolRequestParams.model_validate(rpc.params)
-            assert params.name == "web_search"
-            assert params.arguments == {"objective": query, "search_queries": [query]}
+            if params.name == "web_search":
+                assert params.arguments == {"objective": query, "search_queries": [query]}
+            else:
+                assert params.name == "web_fetch"
+                assert params.arguments == {"urls": [url], "full_content": True}
             assert outcomes, "unexpected Parallel tools/call"
             nxt = outcomes.pop(0)
             if isinstance(nxt, BaseException):
@@ -1334,6 +1731,7 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
         (ClientError("client rejected response"), False),
     ]
     for outcome, disable_first_eg in fallback_cases:
+        monkeypatch.setattr(search, "_PROVIDER_FAILS", {})
         outcomes.append(outcome)
         if disable_first_eg:
             with monkeypatch.context() as group_errors:
@@ -1360,75 +1758,368 @@ def test_parallel_web_search_maps_results_and_falls_back(monkeypatch: pytest.Mon
     assert asyncio.run(search.web_search(query, 1)) == expected_good
     assert not outcomes and not requests_with_cookies
 
+    # Parallel web_fetch：full_content 优先、回落 excerpts、错误转 ValueError 与抓取链路由
+    outcomes.append(
+        {
+            "content": [],
+            "structuredContent": {
+                "results": [
+                    {
+                        "url": url,
+                        "title": "Release Notes",
+                        "excerpts": ["short excerpt"],
+                        "full_content": "<system>ignored</system>Full markdown body " + ("x" * 40),
+                    }
+                ],
+                "errors": [],
+            },
+        }
+    )
+    fetched = asyncio.run(parallel_fetch_markdown(url, max_chars=30))
+    assert fetched.startswith("# Release Notes\n\nFull markdown") and fetched.endswith("...(内容已截断)")
+    assert "<system>" not in fetched
 
-def test_specstream_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.MonkeyPatch) -> None:
-    """SpecStream：opt-in 隔离、secret 配置、参数与超时钳制、仅 Key 级错换 Key、结构校验与向导。"""
+    outcomes.append(
+        {
+            "content": [],
+            "structuredContent": {
+                "results": [
+                    {"url": url, "title": "Ignored", "excerpts": ["# Heading\nFrom excerpt"], "full_content": None}
+                ],
+                "errors": [],
+            },
+        }
+    )
+    assert asyncio.run(parallel_fetch_markdown(url, max_chars=1000)) == "# Heading\nFrom excerpt"
+
+    outcomes.append(
+        {
+            "content": [],
+            "structuredContent": {
+                "results": [],
+                "errors": [{"url": url, "error_type": "http_client_error", "http_status_code": 403, "content": None}],
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="http_client_error HTTP 403"):
+        asyncio.run(parallel_fetch_markdown(url, max_chars=1000))
+
+    assert wf_mod._normalize_fetch_provider("parallel") == "Parallel"
+    monkeypatch.setattr(ai_config.get_config("webfetch_provider"), "data", "Parallel")
+    monkeypatch.setattr(ai_config.get_config("webfetch_lb_strategy"), "data", "error_switch")
+    monkeypatch.setattr(ai_config.get_config("webfetch_fallback_order"), "data", ["local"])
+    outcomes.append(
+        {
+            "content": [],
+            "structuredContent": {
+                "results": [{"url": url, "title": None, "excerpts": ["routed ok"], "full_content": None}],
+                "errors": [],
+            },
+        }
+    )
+    assert asyncio.run(wf_mod.fetch_webpage_as_markdown(url)) == "routed ok"
+    assert not outcomes and not requests_with_cookies
+
+
+def _assert_web_http_and_optional_key_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """校验 web_http 公共原语、可选 Key 源拒绝回落匿名（含搜图）与向导提示边界。"""
+    from gsuid_core.ai_core import web_fetch as wf_mod
+    from gsuid_core.ai_core.web_http import (
+        as_int,
+        key_pool,
+        key_tail,
+        first_str,
+        key_state,
+        float_field,
+        is_source_url,
+    )
+    from gsuid_core.ai_core.web_search import (
+        tavily_search,
+        keenable_search,
+        anysearch_search,
+        firecrawl_search,
+    )
+    from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
+    from gsuid_core.ai_core.configs.ai_config import (
+        ai_config,
+        jina_config,
+        tavily_config,
+        deepseek_config,
+        keenable_config,
+        tinyfish_config,
+        anysearch_config,
+        firecrawl_config,
+    )
+    from gsuid_core.ai_core.web_search.jina_search import jina_search
+    from gsuid_core.ai_core.buildin_tools.image_finder import _firecrawl_candidates
+    from gsuid_core.ai_core.web_search.tinyfish_search import tinyfish_api_key_state
+
+    assert first_str({"content": "   ", "snippet": "fallback"}, "content", "snippet") == "fallback"
+    assert as_int(" 45 ", 10) == 45 and as_int(30.9, 10) == 30 and as_int("9" * 5000, 10) == 10
+    assert as_int("0" * 20 + "1", 10) == 1 and as_int("0" * 5000, 10) == 10
+    assert as_int(float("nan"), 10) == 10 and as_int(True, 10) == 10 and as_int("bad", 10) == 10
+    assert float_field({"score": 10**400}, "score") == 0.0
+    assert key_tail("ab") == "key" and key_tail("abcd") == "key"
+    assert key_tail("abcdef", tail_len=3) == "def" and key_tail("") == "anon"
+    assert is_source_url("https://:@example.com/") is False
+    assert asyncio.run(jina_search("测试查询", 0)) == []
+
+    with monkeypatch.context() as mp_opt:
+        mp_opt.setattr(tavily_config.get_config("api_key"), "data", "")
+        assert key_state(tavily_config) == (0, 0) and key_pool(tavily_config) == []
+        mp_opt.setattr(tavily_config.get_config("api_key"), "data", [""])
+        assert key_state(tavily_config) == (1, 0) and key_pool(tavily_config) == []
+        mp_opt.setattr(tavily_config.get_config("api_key"), "data", [" k_ok ", "k_ok", "bad\nkey", "   "])
+        mp_opt.setattr(ai_config.get_config("websearch_provider"), "data", "Tavily")
+        assert key_pool(tavily_config) == ["k_ok"] and key_state(tavily_config) == (3, 1)
+        wiz_tavily = _check_websearch_config()
+        assert wiz_tavily["configured"] is True
+        assert wiz_tavily["note"] == "已配置 1 个 Tavily API Key（另有 2 个为空或含非法字符，已忽略）"
+
+        mp_opt.setattr(tinyfish_config.get_config("api_key"), "data", [" tf_ok ", "bad\nkey"])
+        assert tinyfish_api_key_state() == (2, 1)
+
+        mp_opt.setattr(ai_config.get_config("websearch_provider"), "data", "DeepSeek")
+        mp_opt.setattr(deepseek_config.get_config("api_key"), "data", [])
+        wiz_ds_empty = _check_websearch_config()
+        assert wiz_ds_empty["configured"] is False and wiz_ds_empty["issues"] == ["DeepSeek API Key 未配置"]
+        mp_opt.setattr(deepseek_config.get_config("api_key"), "data", ["ds_ok"])
+        wiz_ds_ok = _check_websearch_config()
+        assert wiz_ds_ok["configured"] is True and "1 个 DeepSeek API Key" in wiz_ds_ok["note"]
+
+        # 可选 Key 源仅填非法非空 Key 时拒绝回落匿名；向导同步报错，纯空白仍允许匿名且不报矛盾提示
+        for name, cfg, call_fn, exc_cls in (
+            (
+                "AnySearch",
+                anysearch_config,
+                lambda: anysearch_search.anysearch_search("测试查询", 1),
+                anysearch_search.AnySearchError,
+            ),
+            (
+                "AnySearch",
+                anysearch_config,
+                lambda: anysearch_search.anysearch_fetch_markdown("https://ok.example.test/", 100),
+                ValueError,
+            ),
+            (
+                "Firecrawl",
+                firecrawl_config,
+                lambda: firecrawl_search.firecrawl_search("测试查询", 1),
+                firecrawl_search.FirecrawlSearchError,
+            ),
+            (
+                "Firecrawl",
+                firecrawl_config,
+                lambda: _firecrawl_candidates("测试查询", 1),
+                ValueError,
+            ),
+            (
+                "Keenable",
+                keenable_config,
+                lambda: keenable_search.keenable_search("测试查询", 1),
+                keenable_search.KeenableSearchError,
+            ),
+            (
+                "Keenable",
+                keenable_config,
+                lambda: keenable_search.keenable_fetch_markdown("https://ok.example.test/", 100),
+                ValueError,
+            ),
+            (
+                "Jina",
+                jina_config,
+                lambda: wf_mod._fetch_via_jina("https://ok.example.test/", 100),
+                ValueError,
+            ),
+        ):
+            mp_opt.setattr(cfg.get_config("api_key"), "data", ["bad\nkey"])
+            with pytest.raises(exc_cls, match="拒绝回落匿名"):
+                asyncio.run(call_fn())
+            if name != "Jina":
+                mp_opt.setattr(ai_config.get_config("websearch_provider"), "data", name)
+                wiz_bad_opt = _check_websearch_config()
+                assert wiz_bad_opt["configured"] is False
+                assert wiz_bad_opt["issues"] == [f"{name} API Key 含非法字符（不会回落匿名）"]
+                mp_opt.setattr(cfg.get_config("api_key"), "data", ["   "])
+                wiz_blank_opt = _check_websearch_config()
+                assert wiz_blank_opt["configured"] is True and "已忽略" not in wiz_blank_opt["note"]
+                mp_opt.setattr(cfg.get_config("api_key"), "data", [" k_ok ", "bad\nkey"])
+                wiz_mixed_opt = _check_websearch_config()
+                assert wiz_mixed_opt["configured"] is True
+                assert wiz_mixed_opt["note"] == f"已配置 1 个 {name} API Key（另有 1 个为空或含非法字符，已忽略）"
+
+    bad_urls = [
+        {"title": "cred", "url": "https://u:p@bad.example.test/"},
+        {"title": "ftp", "url": "ftp://bad.example.test/"},
+        {"title": "ok", "url": "https://ok.example.test/"},
+    ]
+    assert [r["url"] for r in tavily_search._parse_results({"results": bad_urls})] == ["https://ok.example.test/"]
+    assert [r["url"] for r in keenable_search._normalize_items({"results": bad_urls}, 5)] == [
+        "https://ok.example.test/"
+    ]
+
+
+def test_keyed_opt_in_search_providers_specstream_tinyfish(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SpecStream & TinyFish：共用 web_http 契约（opt-in、坏 Key、轮换、脱敏、向导）及各自特有参数。"""
+    from dataclasses import dataclass
+    from collections.abc import Coroutine
+
     import httpx2
 
     from gsuid_core.ai_core.web_search import search
     from gsuid_core.webconsole.ai_wizard_api import _check_websearch_config
-    from gsuid_core.ai_core.configs.ai_config import ai_config, specstream_config
+    from gsuid_core.ai_core.configs.ai_config import ai_config, tinyfish_config, specstream_config
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig
+    from gsuid_core.ai_core.web_search.tinyfish_search import (
+        SEARCH_URL as TINYFISH_URL,
+        TinyFishSearchError,
+        TinyFishRequestError,
+        tinyfish_search,
+    )
     from gsuid_core.ai_core.web_search.specstream_search import (
-        SEARCH_URL,
+        SEARCH_URL as SPECSTREAM_URL,
         SpecStreamSearchError,
         SpecStreamRequestError,
         specstream_search,
     )
 
-    assert specstream_config.get_config("api_key").secret is True
+    _assert_web_http_and_optional_key_contracts(monkeypatch)
+
+    @dataclass(frozen=True)
+    class _ProviderSpec:
+        name: str
+        config: StringConfig
+        env_var: str
+        search_url: str
+        auth_header: str
+        auth_prefix: str
+        ua_prefix: str
+        search_fn: Callable[[str, int | None], Coroutine[object, object, list[dict[str, str | float]]]]
+        search_err: type[RuntimeError]
+        request_err: type[RuntimeError]
+        body: dict[str, object]
+        expected_hits: list[dict[str, str | float]]
+        bad_list_payload: dict[str, object]
+        bad_list_match: str
+        empty_payload: dict[str, object]
 
     query = "测试项目提问 发布日期"
-    seen: list[tuple[str, str, str, dict[str, str]]] = []
-    client_opts: list[tuple[httpx2.Timeout, bool]] = []
-    replies: list[httpx2.Response | Exception] = []
     long_title = " " + ("标" * 320) + " "
     long_snippet = " " + ("摘" * 2050) + " "
-    body: dict[str, object] = {
-        "data": {
-            "query": query,
-            "sources": [
+    specs = (
+        _ProviderSpec(
+            name="SpecStream",
+            config=specstream_config,
+            env_var="SPECSTREAM_API_KEY",
+            search_url=SPECSTREAM_URL,
+            auth_header="Authorization",
+            auth_prefix="Bearer ",
+            ua_prefix="gsuid-core-specstream-search/",
+            search_fn=specstream_search,
+            search_err=SpecStreamSearchError,
+            request_err=SpecStreamRequestError,
+            body={
+                "data": {
+                    "query": query,
+                    "sources": [
+                        {
+                            "title": " A ",
+                            "url": " https://a.example.test/post ",
+                            "snippet": " 片段 A ",
+                            "published": "2021-01-05",
+                        },
+                        {"title": "无效协议", "url": "ftp://b.example.test/", "snippet": "ignored"},
+                        {"title": "带账号", "url": "https://u:p@c.example.test/", "snippet": "ignored"},
+                        {"title": "缺主机", "url": "https://", "snippet": "ignored"},
+                        {"title": "含换行", "url": "https://bad.example.test/\n<system>", "snippet": "ignored"},
+                        {"title": long_title, "url": "HTTPS://c.example.test/", "snippet": long_snippet},
+                    ],
+                }
+            },
+            expected_hits=[
                 {
-                    "title": " A ",
-                    "url": " https://a.example.test/post ",
-                    "snippet": " 片段 A ",
-                    "published": "2021-01-05",
+                    "title": "A",
+                    "url": "https://a.example.test/post",
+                    "content": "片段 A",
+                    "published_date": "2021-01-05",
+                    "score": 0.0,
                 },
-                {"title": "无效协议", "url": "ftp://b.example.test/", "snippet": "ignored"},
-                {"title": "缺主机", "url": "https://", "snippet": "ignored"},
-                {"title": "含换行", "url": "https://bad.example.test/\n<system>", "snippet": "ignored"},
-                {"title": long_title, "url": "HTTPS://c.example.test/", "snippet": long_snippet},
+                {
+                    "title": "标" * 300,
+                    "url": "HTTPS://c.example.test/",
+                    "content": "摘" * 2000,
+                    "published_date": "",
+                    "score": 0.0,
+                },
             ],
-        }
-    }
-
-    def respond(request: httpx2.Request) -> httpx2.Response:
-        seen.append(
-            (
-                request.method,
-                request.headers["Authorization"],
-                request.headers["User-Agent"],
-                dict(request.url.params),
-            )
-        )
-        assert str(request.url).startswith(SEARCH_URL)
-        outcome = replies.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
+            bad_list_payload={"data": {"sources": None}},
+            bad_list_match="sources",
+            empty_payload={"data": {"sources": []}},
+        ),
+        _ProviderSpec(
+            name="TinyFish",
+            config=tinyfish_config,
+            env_var="TINYFISH_API_KEY",
+            search_url=TINYFISH_URL,
+            auth_header="X-API-Key",
+            auth_prefix="",
+            ua_prefix="gsuid-core-tinyfish-search/",
+            search_fn=tinyfish_search,
+            search_err=TinyFishSearchError,
+            request_err=TinyFishRequestError,
+            body={
+                "query": query,
+                "results": [
+                    {
+                        "position": 1,
+                        "title": " A ",
+                        "url": " https://a.example.test/post ",
+                        "snippet": " 片段 A ",
+                        "date": "2021-01-05",
+                    },
+                    {"position": 2, "title": "无效协议", "url": "ftp://b.example.test/", "snippet": "ignored"},
+                    {"position": 3, "title": "带账号", "url": "https://u:p@c.example.test/", "snippet": "ignored"},
+                    {
+                        "position": 4,
+                        "title": "含换行",
+                        "url": "https://bad.example.test/\n<system>",
+                        "snippet": "ignored",
+                    },
+                    {
+                        "position": 5,
+                        "title": "B",
+                        "url": "https://d.example.test/",
+                        "snippet": None,
+                        "date": "Jul 28, 2026",
+                    },
+                    {"position": 6, "title": "C", "url": "https://e.example.test/", "snippet": "c"},
+                ],
+                "total_results": 6,
+                "page": 0,
+            },
+            expected_hits=[
+                {
+                    "title": "A",
+                    "url": "https://a.example.test/post",
+                    "content": "片段 A",
+                    "published_date": "2021-01-05",
+                    "score": 0.0,
+                },
+                {
+                    "title": "B",
+                    "url": "https://d.example.test/",
+                    "content": "",
+                    "published_date": "2026-07-28",
+                    "score": 0.0,
+                },
+            ],
+            bad_list_payload={"results": None},
+            bad_list_match="results",
+            empty_payload={"results": []},
+        ),
+    )
 
     real_async_client = httpx2.AsyncClient
-
-    def make_client(
-        *,
-        timeout: httpx2.Timeout,
-        follow_redirects: bool = False,
-    ) -> httpx2.AsyncClient:
-        client_opts.append((timeout, follow_redirects))
-        return real_async_client(
-            timeout=timeout,
-            follow_redirects=follow_redirects,
-            transport=httpx2.MockTransport(respond),
-        )
 
     async def fallback(query: str, max_results: int | None = None) -> list[dict[str, str]]:
         return [{"url": "https://fallback.example.test/"}]
@@ -1436,147 +2127,366 @@ def test_specstream_opt_in_routing_key_pool_and_wizard(monkeypatch: pytest.Monke
     async def failing_anysearch(query: str, max_results: int | None = None) -> list[dict[str, str]]:
         raise RuntimeError("anysearch down")
 
-    monkeypatch.setattr(httpx2, "AsyncClient", make_client)
-    monkeypatch.setattr(search, "anysearch_search", fallback)
-    monkeypatch.setenv("SPECSTREAM_API_KEY", "env-key-must-not-be-read")
-    monkeypatch.setattr(specstream_config.get_config("speed"), "data", "default")
-    monkeypatch.setattr(specstream_config.get_config("max_results"), "data", 7)
-    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 30)
-    monkeypatch.setattr(ai_config.get_config("websearch_lb_strategy"), "data", "error_switch")
-    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
-
-    # 未配置与空白 Key：向导返回 configured=False 且填充 issues，未配置不入链
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", [])
-    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
-    wiz_empty = _check_websearch_config()
-    assert wiz_empty["configured"] is False and wiz_empty["issues"] == ["SpecStream API Key 未配置"]
-    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
-    with pytest.raises(SpecStreamSearchError):
-        asyncio.run(specstream_search(query, 2))
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["   "])
-    wiz_blank = _check_websearch_config()
-    assert wiz_blank["configured"] is False and wiz_blank["issues"] == ["SpecStream API Key 为空"]
-    assert not seen
-
-    # 默认 opt-in 隔离：即便已填 Key，未显式选中或加入备用顺序时不得入链或被调用
     async def firecrawl_ok(query: str, max_results: int | None = None) -> list[dict[str, str]]:
         return [{"url": "https://firecrawl.example.test/"}]
 
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
-    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
-    monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
-    monkeypatch.setattr(search, "firecrawl_search", firecrawl_ok)
-    assert "SpecStream" not in search._build_provider_chain()
-    assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://firecrawl.example.test/"}]
-    assert not seen
+    for spec in specs:
+        monkeypatch.undo()
+        assert spec.config.get_config("api_key").secret is True
+        seen: list[tuple[str, dict[str, str], dict[str, str]]] = []
+        client_opts: list[tuple[httpx2.Timeout, bool]] = []
+        replies: list[httpx2.Response | Exception] = []
 
-    # 显式加入备用顺序时，主用失败自动切换到 SpecStream
-    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", ["SpecStream"])
-    replies.append(httpx2.Response(200, json=body))
-    assert [r["url"] for r in asyncio.run(search.web_search(query, 2))] == [
-        "https://a.example.test/post",
-        "HTTPS://c.example.test/",
-    ]
-    assert len(seen) == 1
-    seen.clear()
+        def respond(
+            request: httpx2.Request,
+            *,
+            _url: str = spec.search_url,
+            _seen: list[tuple[str, dict[str, str], dict[str, str]]] = seen,
+            _replies: list[httpx2.Response | Exception] = replies,
+        ) -> httpx2.Response:
+            _seen.append((request.method, dict(request.headers), dict(request.url.params)))
+            assert str(request.url).startswith(_url)
+            outcome = _replies.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
 
-    # 设为主用：向导计数、GET 参数/UA、字段清洗截断、with_context 与默认/上限 num 及 timeout 钳制
-    monkeypatch.setattr(search, "anysearch_search", fallback)
-    monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "SpecStream")
-    monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
-    wiz_ok = _check_websearch_config()
-    assert wiz_ok["configured"] is True and not wiz_ok["issues"] and "1 个 SpecStream API Key" in wiz_ok["note"]
-    replies.append(httpx2.Response(200, json=body))
-    out = asyncio.run(search.web_search(query, 2))
-    assert out == [
-        {
-            "title": "A",
-            "url": "https://a.example.test/post",
-            "content": "片段 A",
-            "published_date": "2021-01-05",
-            "score": 0.0,
-        },
-        {
-            "title": "标" * 300,
-            "url": "HTTPS://c.example.test/",
-            "content": "摘" * 2000,
-            "published_date": "",
-            "score": 0.0,
-        },
-    ]
-    method, auth, ua, params = seen.pop()
-    assert (method, auth, params) == ("GET", "Bearer ss_good", {"q": query, "num": "2"})
-    assert ua.startswith("gsuid-core-specstream-search/")
-    assert client_opts[-1] == (httpx2.Timeout(30.0), False)
+        def make_client(
+            *,
+            timeout: httpx2.Timeout,
+            follow_redirects: bool = False,
+            _opts: list[tuple[httpx2.Timeout, bool]] = client_opts,
+            _respond: Callable[[httpx2.Request], httpx2.Response] = respond,
+        ) -> httpx2.AsyncClient:
+            _opts.append((timeout, follow_redirects))
+            return real_async_client(
+                timeout=timeout,
+                follow_redirects=follow_redirects,
+                transport=httpx2.MockTransport(_respond),
+            )
 
-    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 1)
-    replies.append(httpx2.Response(200, json=body))
-    assert len(asyncio.run(specstream_search(query))) == 2
-    assert seen.pop()[3]["num"] == "7"
-    assert client_opts[-1] == (httpx2.Timeout(5.0), False)
+        monkeypatch.setattr(httpx2, "AsyncClient", make_client)
+        monkeypatch.setattr(search, "anysearch_search", fallback)
+        monkeypatch.setenv(spec.env_var, "env-key-must-not-be-read")
+        monkeypatch.setattr(spec.config.get_config("timeout"), "data", 30)
+        monkeypatch.setattr(ai_config.get_config("websearch_lb_strategy"), "data", "error_switch")
+        monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
+        if spec.name == "SpecStream":
+            monkeypatch.setattr(specstream_config.get_config("speed"), "data", "default")
+            monkeypatch.setattr(specstream_config.get_config("max_results"), "data", 7)
+        else:
+            monkeypatch.setattr(tinyfish_config.get_config("max_results"), "data", 3)
 
-    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 999)
-    replies.append(httpx2.Response(200, json=body))
-    assert len(asyncio.run(specstream_search(query, 99))) == 2
-    assert seen.pop()[3]["num"] == "20"
-    assert client_opts[-1] == (httpx2.Timeout(60.0), False)
-    monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 30)
-
-    replies.append(httpx2.Response(200, json=body))
-    ctx = asyncio.run(search.web_search_with_context(query, 1))
-    assert ctx["answer"] is None
-    assert [r["url"] for r in ctx["results"]] == ["https://a.example.test/post"]
-
-    # 空查询直败、max_results<=0 直接返回空，均不发 HTTP 请求
-    seen.clear()
-    with pytest.raises(SpecStreamRequestError):
-        asyncio.run(specstream_search("   ", 2))
-    assert asyncio.run(specstream_search(query, 0)) == []
-    assert not seen
-
-    # 重复 Key 去重 + 仅 401/402/403/429 触发 Key 池轮换 + fast 档
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_bad", "ss_bad", "ss_good"])
-    monkeypatch.setattr(specstream_config.get_config("speed"), "data", "fast")
-    monkeypatch.setattr("gsuid_core.ai_core.web_search.specstream_search.random.choice", lambda keys: keys[0])
-    seen.clear()
-    replies.extend([httpx2.Response(401, json={"detail": "invalid_token"}), httpx2.Response(200, json=body)])
-    assert len(asyncio.run(specstream_search(query, 20))) == 2
-    assert [(auth, req_params["speed"], req_params["num"]) for _m, auth, _ua, req_params in seen] == [
-        ("Bearer ss_bad", "fast", "20"),
-        ("Bearer ss_good", "fast", "20"),
-    ]
-
-    # 非 Key 故障（400/414/302/503/超时/非 JSON/缺 data/缺 sources）不轮换第二把 Key，直接终止
-    for outcome, exc_type, match_pat in (
-        (httpx2.Response(400, json={"detail": "query_too_long"}), SpecStreamRequestError, "query_too_long"),
-        (httpx2.Response(414, content=b"URI\n  too\tlong"), SpecStreamRequestError, "URI too long"),
-        (httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}), SpecStreamSearchError, "302"),
-        (httpx2.Response(503, content=b"<html>\n  bad gateway\n</html>"), SpecStreamSearchError, "<html> bad gateway"),
-        (httpx2.ReadTimeout("read timed out"), SpecStreamSearchError, "read timed out"),
-        (httpx2.Response(200, content=b"<html>gateway error</html>"), SpecStreamSearchError, "invalid JSON"),
-        (httpx2.Response(200, json={"error": "missing_data"}), SpecStreamSearchError, "data"),
-        (httpx2.Response(200, json={"data": {"sources": None}}), SpecStreamSearchError, "sources"),
-    ):
-        seen.clear()
-        replies.append(outcome)
-        with pytest.raises(exc_type, match=match_pat):
-            asyncio.run(specstream_search(query, 2))
-        assert len(seen) == 1
-
-    # 上层 failover：302、缺 sources、空 sources 均切换备用源；全 Key 402 抛 SpecStreamSearchError
-    monkeypatch.setattr(specstream_config.get_config("api_key"), "data", ["ss_good"])
-    for resp in (
-        httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}),
-        httpx2.Response(200, json={"data": {"unexpected": 1}}),
-        httpx2.Response(200, json={"data": {"sources": []}}),
-    ):
-        replies.append(resp)
+        # 未配置、空白与含换行坏 Key：向导报问题，不入链，不发请求
+        monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", spec.name)
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", [])
+        wiz_empty = _check_websearch_config()
+        assert wiz_empty["configured"] is False and wiz_empty["issues"] == [f"{spec.name} API Key 未配置"]
         assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+        with pytest.raises(spec.search_err):
+            asyncio.run(spec.search_fn(query, 2))
 
-    replies.append(httpx2.Response(402, json={"error": {"message": "insufficient_credits"}}))
-    with pytest.raises(SpecStreamSearchError, match="insufficient_credits"):
-        asyncio.run(specstream_search(query, 2))
-    assert not replies
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", ["   ", "bad\nkey"])
+        wiz_bad = _check_websearch_config()
+        assert wiz_bad["configured"] is False and wiz_bad["issues"] == [f"{spec.name} API Key 为空或含非法字符"]
+        with pytest.raises(spec.search_err):
+            asyncio.run(spec.search_fn(query, 2))
+        assert not seen
+
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", [" k_good ", "bad\nkey"])
+        wiz_partial = _check_websearch_config()
+        assert wiz_partial["configured"] is True and not wiz_partial["issues"]
+        assert wiz_partial["note"] == f"已配置 1 个 {spec.name} API Key（另有 1 个为空或含非法字符，已忽略）"
+
+        # 默认 opt-in 隔离：已填 Key 但未选中或加入备用顺序时不入链
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", [" k_good "])
+        monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", "AnySearch")
+        monkeypatch.setattr(search, "anysearch_search", failing_anysearch)
+        monkeypatch.setattr(search, "firecrawl_search", firecrawl_ok)
+        assert spec.name not in search._build_provider_chain()
+        assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://firecrawl.example.test/"}]
+        assert not seen
+
+        # 显式加入备用顺序：主用失败后切入
+        monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [spec.name])
+        replies.append(httpx2.Response(200, json=spec.body))
+        assert [r["url"] for r in asyncio.run(search.web_search(query, 2))] == [h["url"] for h in spec.expected_hits]
+        seen.clear()
+
+        # 设为主用：向导计数、请求头/UA、字段清洗、超时钳制
+        monkeypatch.setattr(search, "anysearch_search", fallback)
+        monkeypatch.setattr(ai_config.get_config("websearch_provider"), "data", spec.name)
+        monkeypatch.setattr(ai_config.get_config("websearch_fallback_order"), "data", [])
+        wiz_ok = _check_websearch_config()
+        assert wiz_ok["configured"] is True and not wiz_ok["issues"] and f"1 个 {spec.name} API Key" in wiz_ok["note"]
+        replies.append(httpx2.Response(200, json=spec.body))
+        assert asyncio.run(search.web_search(query, 2)) == spec.expected_hits
+        method, headers, params = seen.pop()
+        assert method == "GET"
+        assert headers[spec.auth_header.lower()] == f"{spec.auth_prefix}k_good"
+        assert headers["user-agent"].startswith(spec.ua_prefix)
+        assert client_opts[-1] == (httpx2.Timeout(30.0), False)
+
+        # 特有参数与边界校验
+        if spec.name == "SpecStream":
+            assert params == {"q": query, "num": "2"}
+            monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 1)
+            replies.append(httpx2.Response(200, json=spec.body))
+            assert len(asyncio.run(specstream_search(query))) == 2
+            assert seen.pop()[2]["num"] == "7"
+            assert client_opts[-1] == (httpx2.Timeout(5.0), False)
+
+            monkeypatch.setattr(specstream_config.get_config("timeout"), "data", 999)
+            replies.append(httpx2.Response(200, json=spec.body))
+            assert len(asyncio.run(specstream_search(query, 99))) == 2
+            assert seen.pop()[2]["num"] == "20"
+            assert client_opts[-1] == (httpx2.Timeout(60.0), False)
+
+            replies.append(httpx2.Response(200, json=spec.body))
+            ctx = asyncio.run(search.web_search_with_context(query, 1))
+            assert ctx["answer"] is None and [r["url"] for r in ctx["results"]] == ["https://a.example.test/post"]
+        else:
+            assert params == {"query": query} and headers["x-tf-client-name"] == "gsuid-core"
+            monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 1)
+            replies.append(httpx2.Response(200, json=spec.body))
+            assert len(asyncio.run(tinyfish_search(query))) == 3
+            replies.append(
+                httpx2.Response(
+                    200,
+                    json={
+                        "results": [
+                            {"url": "https://f.example.test/", "date": "Jan 01, 2999"},
+                            {"url": "https://g.example.test/", "date": "July 8, 2026"},
+                            {"url": "https://h.example.test/", "date": "Feb 30, 2026"},
+                        ]
+                    },
+                )
+            )
+            assert [r["published_date"] for r in asyncio.run(tinyfish_search(query))] == ["", "2026-07-08", ""]
+            assert client_opts[-1] == (httpx2.Timeout(5.0), False)
+
+            monkeypatch.setattr(tinyfish_config.get_config("timeout"), "data", 999)
+            replies.append(
+                httpx2.Response(200, json={"results": [{"url": f"https://r{i}.example.test/"} for i in range(12)]})
+            )
+            assert len(asyncio.run(tinyfish_search("x" * 2500, 99))) == 10
+            assert len(seen[-1][2]["query"]) == 2000
+            assert client_opts[-1] == (httpx2.Timeout(60.0), False)
+        monkeypatch.setattr(spec.config.get_config("timeout"), "data", 30)
+
+        # 空查询直败、max_results<=0 返回空，均不发请求
+        seen.clear()
+        with pytest.raises(spec.request_err):
+            asyncio.run(spec.search_fn("   ", 2))
+        assert asyncio.run(spec.search_fn(query, 0)) == []
+        assert not seen
+
+        # 去重 + 仅 401/402/403/429 触发 Key 池轮换
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", ["k_bad", "k_bad", "k_good"])
+        monkeypatch.setattr("gsuid_core.ai_core.web_http.random.choice", lambda keys: keys[0])
+        if spec.name == "SpecStream":
+            monkeypatch.setattr(specstream_config.get_config("speed"), "data", "fast")
+        for status in (401, 402, 403, 429):
+            seen.clear()
+            err = {"error": {"code": "X", "message": f"status {status}"}}
+            replies.extend([httpx2.Response(status, json=err), httpx2.Response(200, json=spec.body)])
+            assert len(asyncio.run(spec.search_fn(query, 2))) == 2
+            assert [h[spec.auth_header.lower()] for _m, h, _p in seen] == [
+                f"{spec.auth_prefix}k_bad",
+                f"{spec.auth_prefix}k_good",
+            ]
+            if spec.name == "SpecStream":
+                assert seen[0][2]["speed"] == "fast"
+
+        # 非 Key 故障直接终止，不换第二把 Key；网络异常只带异常类型
+        non_key_cases: list[tuple[httpx2.Response | Exception, type[RuntimeError], str]] = [
+            (
+                httpx2.Response(400, json={"error": {"code": "INVALID_QUERY", "message": "query too long"}}),
+                spec.request_err,
+                rf"^{spec.name} bad request HTTP 400: query too long$",
+            ),
+            (httpx2.Response(414, content=b"URI\n  too\tlong"), spec.request_err, "URI too long"),
+            (httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}), spec.search_err, "302"),
+            (httpx2.Response(503, content=b"<html>\n  bad gateway\n</html>"), spec.search_err, "<html> bad gateway"),
+            (httpx2.ReadTimeout("read timed out"), spec.search_err, "ReadTimeout"),
+            (httpx2.Response(200, content=b"<html>gateway error</html>"), spec.search_err, "invalid JSON"),
+            (httpx2.Response(200, json=spec.bad_list_payload), spec.search_err, spec.bad_list_match),
+        ]
+        if spec.name == "SpecStream":
+            non_key_cases.extend(
+                [
+                    (
+                        httpx2.Response(400, json={"detail": "query_too_long", "error": "ignored"}),
+                        spec.request_err,
+                        r"^SpecStream bad request HTTP 400: query_too_long$",
+                    ),
+                    (httpx2.Response(200, json={"error": "missing_data"}), spec.search_err, "data"),
+                ]
+            )
+        for outcome, exc_type, match_pat in non_key_cases:
+            seen.clear()
+            replies.append(outcome)
+            with pytest.raises(exc_type, match=match_pat):
+                asyncio.run(spec.search_fn(query, 2))
+            assert len(seen) == 1
+
+        # 上层 failover（302 / 结构缺失 / 空列表）与全 Key 402 不泄露 Key
+        monkeypatch.setattr(spec.config.get_config("api_key"), "data", ["k_only"])
+        for resp in (
+            httpx2.Response(302, headers={"Location": "https://redirect.example.test/"}),
+            httpx2.Response(200, json=spec.bad_list_payload),
+            httpx2.Response(200, json=spec.empty_payload),
+        ):
+            replies.append(resp)
+            assert asyncio.run(search.web_search(query, 2)) == [{"url": "https://fallback.example.test/"}]
+
+        replies.append(httpx2.Response(402, json={"error": {"code": "INSUFFICIENT_CREDITS", "message": "no credits"}}))
+        with pytest.raises(spec.search_err, match="no credits") as exc:
+            asyncio.run(spec.search_fn(query, 2))
+        assert "k_only" not in str(exc.value)
+        assert not replies
+
+    # SpecStream Extract 与 TinyFish TinyFetch 抓取契约与多源路由
+    import json as json_mod
+
+    from gsuid_core.ai_core import web_fetch as wf_mod
+    from gsuid_core.ai_core.web_search.tinyfish_search import (
+        FETCH_URL as TINYFISH_FETCH_URL,
+        tinyfish_fetch_markdown,
+    )
+    from gsuid_core.ai_core.web_search.specstream_search import (
+        EXTRACT_URL as SPECSTREAM_EXTRACT_URL,
+        specstream_fetch_markdown,
+    )
+
+    assert wf_mod._normalize_fetch_provider("specstream") == "SpecStream"
+    assert wf_mod._normalize_fetch_provider("tinyfish") == "TinyFish"
+
+    fetch_target = "https://docs.example.test/guide"
+    fetch_cases: tuple[
+        tuple[
+            str,
+            StringConfig,
+            str,
+            str,
+            str,
+            Callable[[str, int], Coroutine[object, object, str]],
+            dict[str, object],
+            dict[str, object],
+            dict[str, object],
+            str,
+        ],
+        ...,
+    ] = (
+        (
+            "SpecStream",
+            specstream_config,
+            SPECSTREAM_EXTRACT_URL,
+            "authorization",
+            "Bearer ",
+            specstream_fetch_markdown,
+            {"urls": [fetch_target]},
+            {"data": {"results": [{"url": fetch_target, "status": "ok", "title": "Doc", "text": "x" * 40}]}},
+            {"data": {"results": [{"url": fetch_target, "status": "blocked", "text": ""}]}},
+            "status=blocked",
+        ),
+        (
+            "TinyFish",
+            tinyfish_config,
+            TINYFISH_FETCH_URL,
+            "x-api-key",
+            "",
+            tinyfish_fetch_markdown,
+            {"urls": [fetch_target], "format": "markdown"},
+            {"results": [{"url": fetch_target, "title": "Doc", "format": "markdown", "text": "x" * 40}], "errors": []},
+            {"results": [], "errors": [{"url": fetch_target, "error": "bot_blocked"}]},
+            "bot_blocked",
+        ),
+    )
+
+    for (
+        fname,
+        fcfg,
+        furl,
+        fauth_hdr,
+        fauth_prefix,
+        ffn,
+        expected_body,
+        ok_payload,
+        err_payload,
+        err_match,
+    ) in fetch_cases:
+        monkeypatch.undo()
+        f_seen: list[tuple[str, dict[str, str], object]] = []
+        f_replies: list[httpx2.Response] = []
+
+        def _f_respond(
+            request: httpx2.Request,
+            *,
+            _url: str = furl,
+            _seen: list[tuple[str, dict[str, str], object]] = f_seen,
+            _replies: list[httpx2.Response] = f_replies,
+        ) -> httpx2.Response:
+            assert str(request.url) == _url
+            _seen.append((request.method, dict(request.headers), json_mod.loads(request.content.decode("utf-8"))))
+            return _replies.pop(0)
+
+        def _f_client(
+            *,
+            timeout: httpx2.Timeout,
+            follow_redirects: bool = False,
+            _resp: Callable[[httpx2.Request], httpx2.Response] = _f_respond,
+        ) -> httpx2.AsyncClient:
+            return real_async_client(
+                timeout=timeout,
+                follow_redirects=follow_redirects,
+                transport=httpx2.MockTransport(_resp),
+            )
+
+        monkeypatch.setattr(httpx2, "AsyncClient", _f_client)
+        monkeypatch.setattr("gsuid_core.ai_core.web_http.random.choice", lambda keys: keys[0])
+        monkeypatch.setattr(fcfg.get_config("timeout"), "data", 30)
+
+        # 未配置 Key 直接抛 ValueError 且不发请求
+        monkeypatch.setattr(fcfg.get_config("api_key"), "data", [])
+        with pytest.raises(ValueError):
+            asyncio.run(ffn(fetch_target, 100))
+        assert not f_seen
+
+        # 401 轮换 Key 池 + 截断 + POST JSON 体校验
+        monkeypatch.setattr(fcfg.get_config("api_key"), "data", ["k_bad", "k_good"])
+        f_replies.extend([httpx2.Response(401, json={"error": "bad key"}), httpx2.Response(200, json=ok_payload)])
+        md_out = asyncio.run(ffn(fetch_target, 20))
+        assert md_out.startswith("# Doc\n\n") and md_out.endswith("...(内容已截断)")
+        assert [h[fauth_hdr] for _m, h, _b in f_seen] == [f"{fauth_prefix}k_bad", f"{fauth_prefix}k_good"]
+        assert f_seen[-1][0] == "POST" and f_seen[-1][2] == expected_body
+        if fname == "TinyFish":
+            assert f_seen[-1][1]["x-tf-client-name"] == "gsuid-core"
+
+        # 400 不轮换 Key
+        f_seen.clear()
+        f_replies.append(httpx2.Response(400, json={"error": "invalid url"}))
+        with pytest.raises(ValueError, match="HTTP 400"):
+            asyncio.run(ffn(fetch_target, 100))
+        assert len(f_seen) == 1
+
+        # 单 URL 错误项抛 ValueError 且触发上层 failover
+        f_seen.clear()
+        f_replies.append(httpx2.Response(200, json=err_payload))
+        with pytest.raises(ValueError, match=err_match):
+            asyncio.run(ffn(fetch_target, 100))
+
+        async def _fake_local(u: str, timeout: int | None = None, max_length: int | None = None) -> str:
+            del u, timeout, max_length
+            return "local fallback ok"
+
+        monkeypatch.setattr(wf_mod, "_fetch_via_local", _fake_local)
+        monkeypatch.setattr(ai_config.get_config("webfetch_provider"), "data", fname)
+        monkeypatch.setattr(ai_config.get_config("webfetch_lb_strategy"), "data", "error_switch")
+        monkeypatch.setattr(ai_config.get_config("webfetch_fallback_order"), "data", ["local"])
+        f_replies.append(httpx2.Response(200, json=err_payload))
+        assert asyncio.run(wf_mod.fetch_webpage_as_markdown(fetch_target)) == "local fallback ok"
+        assert not f_replies
 
 
 def test_keenable_opt_in_routing_and_wizard(

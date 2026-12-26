@@ -35,6 +35,7 @@ from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.agent_run.state import (
     ReturnMode,
     RunOnceState,
+    DeliveryGuardCarry,
     _require_limits,
     _require_context,
 )
@@ -263,6 +264,18 @@ async def _try_correction_pass_for(
     """纠正重跑；失败返回 None，原答案按 INV-3 生效。成功时并回父级工具事实。"""
     suppress = st.suppress_intermediate_text if suppress_intermediate_text is None else suppress_intermediate_text
     mode = st.return_mode if return_mode is None else return_mode
+    reason = ",".join(d.reason_code for d in directives if d.reason_code)
+    carry: DeliveryGuardCarry | None = None
+    if any(d.reason_code == "delivery_image_unsent" for d in directives):
+        raw_topic = st.run_extra["outbound_topic"] if "outbound_topic" in st.run_extra else ""
+        raw_ids = st.run_extra["delivery_image_ids"] if "delivery_image_ids" in st.run_extra else None
+        carry = DeliveryGuardCarry(
+            outbound_topic=raw_topic if isinstance(raw_topic, str) else "",
+            image_ids=[item.strip() for item in raw_ids if isinstance(item, str) and item.strip()]
+            if isinstance(raw_ids, list)
+            else [],
+            has_image="delivery_has_image" in st.run_extra and st.run_extra["delivery_has_image"] is True,
+        )
     try:
         corrected = await host._execute_run_once(
             user_message=render_control_envelope(directives),
@@ -275,12 +288,19 @@ async def _try_correction_pass_for(
             suppress_intermediate_text=suppress,
             fake_done_retry=True,
             is_framework_injection=True,
-            injection_reason=",".join(d.reason_code for d in directives if d.reason_code),
+            injection_reason=reason,
+            delivery_guard_carry=carry,
         )
     except Exception as fe:
         logger.warning(i18n_t("log.agent.fakedone_correction_run_keeping_fail", _fe=fe))
         host._last_attempt_tool_calls = st.tool_call_list
         return None
+    finally:
+        if carry is not None:
+            st.run_extra["delivery_image_ids"] = list(carry.image_ids)
+            st.run_extra["delivery_has_image"] = carry.has_image
+            if carry.outbound_topic and "outbound_topic" not in st.run_extra:
+                st.run_extra["outbound_topic"] = carry.outbound_topic
     _absorb_attempt_facts(
         st,
         tool_calls=host._last_attempt_tool_calls,
@@ -646,7 +666,7 @@ def _record_settle_journal_for(host: RunOnceHost, st: RunOnceState, final_msg: s
         "AutoPlanner",
         "EvalJudge",
     )
-    if skip_role:
+    if skip_role or ("skip_observe" in st.run_extra and bool(st.run_extra["skip_observe"])):
         return
 
     from gsuid_core.message_history import get_history_manager
@@ -1165,12 +1185,19 @@ async def _capability_salvage_material_for(host: RunOnceHost, st: RunOnceState) 
     return "\n\n".join(sections)
 
 
-def _build_toolless_fallback_agent(host: RunOnceHost) -> Agent[None, str]:
+def _build_toolless_fallback_agent(
+    host: RunOnceHost,
+    scope: tuple[str, str, str] | None = None,
+) -> Agent[None, str]:
     """构建无工具收口 Agent，统一超轮数兜底与无材料致歉路径。"""
+    model_settings = host._resolve_request_settings(
+        base_settings=ModelSettings(max_tokens=int(host.max_tokens)),
+        scope=scope,
+    )
     return Agent(
         model=host.model,
         system_prompt=host.system_prompt or "你是一个智能助手。",
-        model_settings=ModelSettings(max_tokens=int(host.max_tokens)),
+        model_settings=model_settings,
         tools=[],
         toolsets=[],
         retries=0,
@@ -1178,12 +1205,46 @@ def _build_toolless_fallback_agent(host: RunOnceHost) -> Agent[None, str]:
     )
 
 
-async def _run_toolless_fallback_agent(host: RunOnceHost, prompt: str) -> object:
-    return await _build_toolless_fallback_agent(host).run(
+async def _run_toolless_fallback_agent(
+    host: RunOnceHost,
+    prompt: str,
+    *,
+    scope: tuple[str, str, str] | None = None,
+) -> object:
+    return await _build_toolless_fallback_agent(host, scope=scope).run(
         prompt,
         message_history=list(host.history),
         usage_limits=UsageLimits(request_limit=1),
     )
+
+
+def _sanitize_return_fallback_text(
+    text: str,
+    *,
+    user_raw: str = "",
+    is_group: bool = False,
+    extra: dict[str, object] | None = None,
+) -> str:
+    """对 return_mode='return' 的兜底文本执行去脏标签/句柄与出站闸核验，防透出内部标记。"""
+    from gsuid_core.ai_core.protocol_text import _strip_resource_handles, _strip_special_control_tokens
+    from gsuid_core.ai_core.control.directive import GateDecision
+    from gsuid_core.ai_core.control.policy_ring import sanitize_outbound_locally
+
+    cleaned = _strip_resource_handles(sanitize_outbound_locally(_strip_special_control_tokens(text)))
+    if not cleaned or is_silence_marker(cleaned):
+        return ""
+    gr = output_gate.pre_send_gate(
+        cleaned,
+        extra,
+        user_text=user_raw,
+        channel="main",
+        is_group=is_group,
+    )
+    if gr.decision in (GateDecision.FUSE, GateDecision.REWRITE):
+        return ""
+    if gr.decision is GateDecision.FALLBACK:
+        return gr.send_text.strip()
+    return (gr.send_text or cleaned).strip()
 
 
 async def _emit_fallback_text_or_silence(
@@ -1250,7 +1311,7 @@ async def _salvage_capability_delivery_for(host: RunOnceHost, st: RunOnceState) 
     )
     from pydantic_ai.run import AgentRunResult
 
-    result = await _run_toolless_fallback_agent(host, prompt)
+    result = await _run_toolless_fallback_agent(host, prompt, scope=st.budget_scope)
     if isinstance(result, AgentRunResult):
         usage = result.usage
         st.usage_requests += max(1, int(usage.requests))
@@ -1292,7 +1353,7 @@ async def _deliver_no_material_reply_for(host: RunOnceHost, st: RunOnceState, us
         "一句话、20 字以内。禁止编造内容，禁止解释为什么没查到，"
         "禁止提到检索、工具、数据库一类的东西。"
     )
-    result = await _run_toolless_fallback_agent(host, msg)
+    result = await _run_toolless_fallback_agent(host, msg, scope=st.budget_scope)
     text = str(result.output) if isinstance(result, AgentRunResult) else ""
     return await _emit_fallback_text_or_silence(host, st, text, silence_reason="no_material_reply_silence")
 
@@ -1366,12 +1427,76 @@ class SettlePhase:
             close_chat=True,
         )
 
+        def _build_usage_limit_fallback_prompt() -> tuple[str, str]:
+            q = st.last_user_question or "用户之前提出的问题"
+            tool_outputs = "\n".join(st.run_tool_outputs)
+            thinking = collect_run_thinking(st.thinking_segments)
+            mat = ""
+            if tool_outputs:
+                mat += f"【本轮已查到的内容】\n{tool_outputs}"
+            if thinking:
+                mat += f"\n\n【本轮的推理线索】\n{thinking}"
+            if not mat:
+                return q, ""
+            prompt = (
+                f"【用户的问题】\n{q}\n\n{mat}\n\n"
+                "请只根据以上材料回答用户的问题，人设风格不变。材料里没有的就说没有，"
+                "禁止补充任何未在材料中出现的信息。禁止调用任何工具，只输出自然语言文本。"
+            )
+            return q, prompt
+
         if st.return_mode == "return":
             if salvaged:
                 self._session_logger.log_text_output(salvaged)
                 self._session_logger.log_result(salvaged, st.tool_call_list)
                 self._session_logger.log_run_end()
                 return salvaged
+            can_return_salvage = (
+                not self.is_subagent
+                and self.create_by not in ("CapabilityAgent", "AutoPlanner", "EvalJudge")
+                and not (st.delegated_render and not st.image_sent_this_run)
+                and not st.wall_timed_out
+                and not st.token_budget_exceeded
+            )
+            if can_return_salvage:
+                _, final_message = _build_usage_limit_fallback_prompt()
+                if final_message:
+                    from pydantic_ai.run import AgentRunResult
+
+                    fallback_result = await _run_toolless_fallback_agent(self, final_message, scope=st.budget_scope)
+                    if isinstance(fallback_result, AgentRunResult):
+                        fb_usage = fallback_result.usage()
+                        if fb_usage.input_tokens or fb_usage.output_tokens:
+                            await _note_truncated_usage_for(
+                                self,
+                                st,
+                                statistics_manager,
+                                input_tokens=int(fb_usage.input_tokens or 0),
+                                output_tokens=int(fb_usage.output_tokens or 0),
+                                cache_read_tokens=int(fb_usage.cache_read_tokens or 0),
+                                cache_write_tokens=int(fb_usage.cache_write_tokens or 0),
+                                request_count=max(1, int(fb_usage.requests or 1)),
+                                count_run=False,
+                                close_chat=False,
+                            )
+                    raw_fallback = (
+                        str(fallback_result.output).strip() if isinstance(fallback_result, AgentRunResult) else ""
+                    )
+                    fallback_text = (
+                        _sanitize_return_fallback_text(
+                            raw_fallback,
+                            user_raw=st.ev.raw_text if st.ev is not None and st.ev.raw_text else "",
+                            is_group=bool(st.ev is not None and st.ev.group_id),
+                            extra=st.run_extra,
+                        )
+                        if raw_fallback
+                        else ""
+                    )
+                    if fallback_text and not is_silence_marker(fallback_text):
+                        self._session_logger.log_text_output(fallback_text)
+                        self._session_logger.log_result(fallback_text, st.tool_call_list)
+                        self._session_logger.log_run_end()
+                        return fallback_text
             self._session_logger.log_run_end()
             return usage_limit_return_payload(
                 create_by=self.create_by,
@@ -1389,16 +1514,8 @@ class SettlePhase:
             return "<SILENCE>"
 
         logger.debug(i18n_t("log.agent.chain_too_long_forced_summary", p0=_require_limits(st).request_limit))
-        user_question = st.last_user_question or "用户之前提出的问题"
-        tool_outputs = "\n".join(st.run_tool_outputs)
-        thinking = collect_run_thinking(st.thinking_segments)
-        material = ""
-        if tool_outputs:
-            material += f"【本轮已查到的内容】\n{tool_outputs}"
-        if thinking:
-            material += f"\n\n【本轮的推理线索】\n{thinking}"
-
-        if not material:
+        user_question, final_message = _build_usage_limit_fallback_prompt()
+        if not final_message:
             if _no_material_reply_expected(st):
                 return await _deliver_no_material_reply_for(self, st, user_question)
             logger.debug(i18n_t("log.agent.chain_too_long_no_context_silence"))
@@ -1409,12 +1526,7 @@ class SettlePhase:
 
         from pydantic_ai.run import AgentRunResult
 
-        final_message = (
-            f"【用户的问题】\n{user_question}\n\n{material}\n\n"
-            "请只根据以上材料回答用户的问题，人设风格不变。材料里没有的就说没有，"
-            "禁止补充任何未在材料中出现的信息。禁止调用任何工具，只输出自然语言文本。"
-        )
-        fallback_result = await _run_toolless_fallback_agent(self, final_message)
+        fallback_result = await _run_toolless_fallback_agent(self, final_message, scope=st.budget_scope)
         fallback_text = str(fallback_result.output) if isinstance(fallback_result, AgentRunResult) else ""
         return await _emit_fallback_text_or_silence(
             self,
@@ -1424,7 +1536,18 @@ class SettlePhase:
         )
 
     def _run_once_cleanup(self: RunOnceHost, st: RunOnceState) -> None:
-        """finally：还原 budget scope / 墙钟 / 单轮节流。"""
+        """finally：还原 budget scope / 墙钟 / 单轮节流并回写交付销账状态。"""
+        if st.delivery_guard_carry is not None:
+            raw_ids = st.run_extra["delivery_image_ids"] if "delivery_image_ids" in st.run_extra else None
+            if isinstance(raw_ids, list):
+                st.delivery_guard_carry.image_ids = [
+                    item.strip() for item in raw_ids if isinstance(item, str) and item.strip()
+                ]
+            if "delivery_has_image" in st.run_extra:
+                st.delivery_guard_carry.has_image = st.run_extra["delivery_has_image"] is True
+            raw_topic = st.run_extra["outbound_topic"] if "outbound_topic" in st.run_extra else ""
+            if isinstance(raw_topic, str) and raw_topic.strip():
+                st.delivery_guard_carry.outbound_topic = raw_topic.strip()
         self._last_attempt_delegated_render = st.delegated_render
         self._last_attempt_image_sent = st.image_sent_this_run
         self._last_attempt_pending_async = st.pending_async_delivery

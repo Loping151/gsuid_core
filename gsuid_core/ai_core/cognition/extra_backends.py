@@ -8,15 +8,23 @@ from __future__ import annotations
 import re
 import json
 from typing import Dict, List, Tuple
-from datetime import datetime
+from datetime import timezone
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.cognition.types import CogKind, CogScope, CognitiveHit
 
 _BackendResult = Tuple[List[str], Dict[str, CognitiveHit]]
 _EMPTY: _BackendResult = ([], {})
 _TOKEN_RE = re.compile(r"[^\s，。！？、；：,.!?;:]{2,}")
+
+
+def _clock_unix_ts(scope: CogScope) -> float | None:
+    if scope.clock_at is None:
+        return None
+    clk = scope.clock_at if scope.clock_at.tzinfo is not None else scope.clock_at.replace(tzinfo=timezone.utc)
+    return clk.astimezone(timezone.utc).timestamp()
 
 
 def _score_text(query: str, text: str) -> float:
@@ -49,11 +57,14 @@ async def search_history(query: str, *, scope: CogScope, limit: int) -> _Backend
         return _EMPTY
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
+    clk_ts = _clock_unix_ts(scope)
     for rec, score in scored:
+        if clk_ts is not None and rec.timestamp > clk_ts:
+            continue
         hid = f"hist_{rec.user_id}_{int(rec.timestamp)}"
         if hid in hits:
             continue
-        as_of = datetime.fromtimestamp(rec.timestamp).strftime("%Y-%m-%d %H:%M")
+        as_of = to_display(rec.timestamp).strftime("%Y-%m-%d %H:%M")
         who = rec.user_name or rec.user_id or rec.role
         hits[hid] = CognitiveHit(
             kind=CogKind.EPISODE,
@@ -219,9 +230,14 @@ async def search_meme_knowledge_backend(query: str, *, scope: CogScope, limit: i
     return ids, hits
 
 
-async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
-    from datetime import datetime
-
+async def search_outbound(
+    query: str,
+    *,
+    scope: CogScope,
+    limit: int,
+    since_ts: int | None = None,
+    until_ts: int | None = None,
+) -> _BackendResult:
     from gsuid_core.ai_core.outbound import ledger_group_key
     from gsuid_core.ai_core.database.outbound import OutboundAudit
 
@@ -230,25 +246,52 @@ async def search_outbound(query: str, *, scope: CogScope, limit: int) -> _Backen
         return _EMPTY
     from sqlalchemy.exc import OperationalError, ProgrammingError
 
+    has_date_range = since_ts is not None or until_ts is not None
+    eff_until_ts = until_ts
+    clk_ts = _clock_unix_ts(scope)
+    if clk_ts is not None:
+        clk_excl = int(clk_ts) + 1
+        eff_until_ts = min(eff_until_ts, clk_excl) if eff_until_ts is not None else clk_excl
     try:
         rows = await OutboundAudit.search_recent_scored(
             group_id=gid,
             query=query,
             limit=limit,
+            since_ts=since_ts,
+            until_ts=eff_until_ts,
             bot_self_id=(scope.bot_self_id or "").strip(),
         )
     except (OperationalError, ProgrammingError) as e:
         logger.debug(t("log.ai.cognition_backend_fail", backend="outbound", e=e))
         return _EMPTY
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import is_safe_near_duplicate
+
     ids: List[str] = []
     hits: Dict[str, CognitiveHit] = {}
+    seen_bodies: List[Tuple[str, str]] = []
     for row, score in rows:
+        if clk_ts is not None and row.ts and row.ts > int(clk_ts):
+            continue
         hid = f"ob_{row.id}"
-        as_of = datetime.fromtimestamp(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
+        as_of = to_display(row.ts).strftime("%Y-%m-%d %H:%M") if row.ts else ""
+        day_key = as_of[:10]
         title = row.topic or "出站"
-        summary = " ".join((row.text or title).split())[:160]
+        full_norm = " ".join((row.text or title).split())
+        summary = full_norm[:160]
         if row.image_handles:
             summary = f"{summary} {row.image_handles}".strip()[:180]
+        # 去重基于更长正文，避免相同模板头的长报告在 160 字后差异被误折叠。
+        dedup_body = f"{title} {full_norm[:1000]} {row.image_handles or ''}".strip()
+        # 日期区间查询保留跨日日报仅去同日重复；常规回想用安全近重复去重（数值/极性不同不合并）。
+        if has_date_range:
+            if any(
+                prev_day == day_key and is_safe_near_duplicate(dedup_body, prev_body, jaccard_floor=0.80)
+                for prev_day, prev_body in seen_bodies
+            ):
+                continue
+        elif any(is_safe_near_duplicate(dedup_body, prev_body, jaccard_floor=0.80) for _, prev_body in seen_bodies):
+            continue
+        seen_bodies.append((day_key, dedup_body))
         hits[hid] = CognitiveHit(
             kind=CogKind.OUTBOUND,
             id=hid,

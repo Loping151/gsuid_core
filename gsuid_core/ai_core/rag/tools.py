@@ -116,6 +116,7 @@ async def _rerank_tool_candidates(
 async def init_tools_collection():
     """初始化工具向量集合，并在嵌入维度变化时自动重建。"""
     from gsuid_core.ai_core.rag.base import client
+    from gsuid_core.ai_core.rag.embedding_migration import is_collection_embedding_stale
 
     if client is None:
         return
@@ -124,11 +125,20 @@ async def init_tools_collection():
     dimension = get_strict_dimension()
 
     if TOOLS_COLLECTION_NAME in existing:
-        if await collection_vector_mismatched(TOOLS_COLLECTION_NAME, dimension):
+        dim_mismatch = await collection_vector_mismatched(TOOLS_COLLECTION_NAME, dimension)
+        model_changed = is_collection_embedding_stale(TOOLS_COLLECTION_NAME)
+        if dim_mismatch:
             logger.warning(
                 i18n_t(
                     "log.rag.tools_collection_name_dimension",
                     TOOLS_COLLECTION_NAME=TOOLS_COLLECTION_NAME,
+                )
+            )
+        elif model_changed:
+            logger.warning(
+                i18n_t(
+                    "log.rag.collection_embedding_model_changed",
+                    collection_name=TOOLS_COLLECTION_NAME,
                 )
             )
         else:
@@ -252,6 +262,7 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
         parent_indexes[tool_name].append(i)
 
     announced: set[str] = set()
+    has_embed_failure = False
     for tool_name, indexes in parent_indexes.items():
         parent_vectors: list[Sequence[float] | None] = [vectors[i] if i < len(vectors) else None for i in indexes]
         old_ids = [point_id for point_id, _stored in existing_tools[tool_name]] if tool_name in existing_tools else []
@@ -262,10 +273,12 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
             new_ids=new_ids,
             vectors=parent_vectors,
         ):
+            has_embed_failure = True
             continue
         for i, vector in zip(indexes, parent_vectors):
             point_id, payload, _, _, is_new = pending_items[i]
             if vector is None:
+                has_embed_failure = True
                 continue
             if tool_name not in announced:
                 announced.add(tool_name)
@@ -298,6 +311,10 @@ async def sync_tools(tools_map: Dict[str, ToolBase]) -> None:
     else:
         logger.info(i18n_t("log.rag.tools_local_empty_skipping"))
 
+    if tools_map and not has_embed_failure:
+        from gsuid_core.ai_core.rag.embedding_migration import mark_collection_embedding_synced
+
+        mark_collection_embedding_synced(TOOLS_COLLECTION_NAME)
     logger.info(i18n_t("log.rag.tools_sync_done_tool_complete"))
 
 
@@ -424,12 +441,13 @@ async def align_seeds_to_context_plugin(
     scope: Optional["ToolScope"] = None,
     *,
     hard: bool = True,
+    deep_recall: Optional[bool] = None,
     user_pm: Optional[int] = None,
 ) -> ToolList:
-    """锁定插件时按 hard 收敛种子，并补到至多 4 个该插件工具。
+    """按候选插件补齐至多 4 个该插件工具；调用方传 hard=False 可保留跨能力域工具。
 
-    hard=True（当前句点名）：丢掉其它插件的工具，撤阈值深召回补齐。
-    hard=False（背景猜测）：保留全部种子，深召回仍按正常阈值只补对口工具。
+    hard=True（默认，兼容历史调用方）：仅保留中性与目标插件工具并撤阈值深召回。
+    hard=False：保留全部已有种子，由 deep_recall 决定是否撤阈值补齐候选插件工具。
     人格作用域关掉该插件时不补。无插件工具保留。
     """
     if not plugin:
@@ -446,7 +464,8 @@ async def align_seeds_to_context_plugin(
     plugin_count = sum(1 for tool in kept if _tool_plugin(tool.name) == plugin)
     if plugin_count >= _LOCKED_PLUGIN_FILL:
         return kept
-    if hard:
+    use_deep = hard if deep_recall is None else deep_recall
+    if use_deep:
         deep = await search_tools(
             query=query,
             limit=_ENTITY_ROUTE_DEEP_RECALL,
@@ -961,6 +980,10 @@ async def search_tools(
     except Exception as e:
         logger.warning(i18n_t("log.rag.tools_vector_retrieval_skipping", e=e))
 
+    from gsuid_core.ai_core.rag.base import scale_dense_threshold
+
+    eff_threshold = scale_dense_threshold(threshold) if threshold > 0 else None
+
     async def _query_tools():
         # 如果启用 debug，使用大 limit 获取所有工具以便查看分数
         if debug:
@@ -973,7 +996,7 @@ async def search_tools(
             collection_name=TOOLS_COLLECTION_NAME,
             query=list(query_vec),
             limit=recall_limit,
-            score_threshold=threshold if threshold > 0 else None,
+            score_threshold=eff_threshold,
         )
 
     response_points = []
@@ -1013,7 +1036,7 @@ async def search_tools(
         if not isinstance(name, str) or not name:
             continue
         score = float(point.score)
-        if debug and threshold > 0 and score < threshold:
+        if debug and eff_threshold is not None and score < eff_threshold:
             all_scores_info.append(f"{name}={score:.4f}(未达阈值)")
             continue
         # 同一工具的多片只留最高分，避免名字在候选里重复。

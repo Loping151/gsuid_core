@@ -2,11 +2,13 @@
 
 import base64
 from typing import Final, Union
+from urllib.parse import urlsplit
 
 import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
 from gsuid_core.ai_core.rag.embedding.modality import EmbeddingModality
 
@@ -96,6 +98,25 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         return self._max_input_tokens
 
     @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def model_identifier(self) -> str:
+        parts = urlsplit(self._base_url.strip())
+        if parts.scheme and parts.hostname:
+            port = f":{parts.port}" if parts.port is not None else ""
+            path = parts.path.rstrip("/").lower()
+            normalized_base = f"{parts.scheme.lower()}://{parts.hostname.lower()}{port}{path}"
+        else:
+            normalized_base = self._base_url.split("?", 1)[0].split("#", 1)[0].rstrip("/").lower()
+        return f"openai:{normalized_base}:{self._model_name.strip().lower()}"
+
+    @property
     def supported_modalities(self) -> set["EmbeddingModality"]:
         return set(self._modalities)
 
@@ -133,13 +154,20 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
                 )
             )
 
-    def _call_api(self, texts: list[str]) -> list[list[float]]:
-        """同步调用 OpenAI Embeddings API"""
-        url = f"{self._base_url}/embeddings"
-        headers = {
+    def _auth_headers(self) -> dict[str, str]:
+        from gsuid_core.ai_core.configs.request_headers import CLIENT_USER_AGENT
+
+        return {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
+            "User-Agent": CLIENT_USER_AGENT,
         }
+
+    def _call_api(self, texts: list[str]) -> list[list[float]]:
+        """同步调用 OpenAI Embeddings API"""
+        require_ai_enabled("embedding")
+        url = f"{self._base_url}/embeddings"
+        headers = self._auth_headers()
         payload = {
             "model": self._model_name,
             "input": texts,
@@ -165,11 +193,9 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
     async def embed(self, texts: list[str]) -> list[list[float]]:
         """异步批量嵌入（直接使用 httpx 异步客户端，无需线程池）"""
+        require_ai_enabled("embedding")
         url = f"{self._base_url}/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._auth_headers()
         payload = {
             "model": self._model_name,
             "input": texts,
@@ -197,11 +223,9 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         input 采用 ``[{"image": "<base64>"}]`` 形式——这是目前最通用的 OpenAI 兼容
         多模态嵌入入参格式（如 Jina CLIP v2）。图文共享同一向量空间，故可文搜图。
         """
+        require_ai_enabled("embedding")
         url = f"{self._base_url}/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._auth_headers()
         payload = {
             "model": self._model_name,
             "input": [{"image": base64.b64encode(img).decode("utf-8")} for img in images],
@@ -222,11 +246,9 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
 
     async def embed_image(self, images: list[bytes]) -> list[list[float]]:
         """异步批量图片嵌入（直接使用 httpx 异步客户端，无需线程池）"""
+        require_ai_enabled("embedding")
         url = f"{self._base_url}/embeddings"
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = self._auth_headers()
         payload = {
             "model": self._model_name,
             "input": [{"image": base64.b64encode(img).decode("utf-8")} for img in images],

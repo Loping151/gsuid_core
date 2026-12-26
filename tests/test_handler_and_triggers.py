@@ -351,6 +351,27 @@ def test_trigger_index_rebuild_and_owner(sample_sv: SV) -> None:
         owner = second.owner_of(trigger)
         assert owner is not None and owner.name == sample_sv.name
 
+    # 无真实 Bot 的子代理上下文调用 to_ai 触发器不得抛 AssertionError
+    from gsuid_core.bot import Bot
+    from tests._support import make_run_ctx
+    from gsuid_core.ai_core.register import find_tool_base, unregister_tool
+    from gsuid_core.ai_core.trigger_bridge import _register_trigger_as_ai_tool
+
+    async def _probe_headless_trigger(bot: Bot, ev_inner: Event) -> None:
+        await bot.send(f"ok:{ev_inner.text}")
+
+    _probe_headless_trigger.__name__ = "_probe_headless_trigger_r2"
+    _sv = SV("_test_headless_r2", pm=6)
+    _register_trigger_as_ai_tool(_probe_headless_trigger, "无头测试", "无头触发器测试", _sv, "command")
+    try:
+        tb = find_tool_base("_probe_headless_trigger_r2")
+        assert tb is not None
+        rctx = make_run_ctx(ev=ev, bot=None, allow_user_outbound=False)
+        res_headless = asyncio.run(tb.tool.function(rctx, text="ping"))
+        assert "ok:ping" in res_headless
+    finally:
+        unregister_tool("_probe_headless_trigger_r2")
+
 
 def test_inbox_scheduler_settle_and_one_time_settlement(monkeypatch: pytest.MonkeyPatch) -> None:
     """收件箱调度：并批、不复活、read_seq 推进、TTL、错误重试与静默窗。"""
@@ -1863,6 +1884,146 @@ def test_reload_plugin_lifecycle_and_cleanup(tmp_path: Path, monkeypatch: pytest
                 "meta_shutdown:2:api=2:req=2",
                 "meta_import:3",
             ]
+
+            # 验证子帮助挂载到父插件、同名不覆写、前缀覆写、缓存失效与清理还原
+            from io import BytesIO
+
+            from PIL import Image
+
+            from gsuid_core import data_store
+            from gsuid_core.help import utils as help_utils, draw_new_plugin_help as new_help
+            from gsuid_core.help.model import PluginHelp
+
+            parent_name = "TestHelpParent"
+            child_name = "TestHelpChild"
+            help_dir = tmp_path / "help_cache"
+            help_dir.mkdir(exist_ok=True)
+            saved_overview = list(help_utils.plugins_help["插件帮助一览"]["data"])
+            saved_subs = dict(help_utils.sub_helps)
+            saved_new_cache = dict(new_help.cache)
+            icon_img = Image.new("RGBA", (64, 64), (100, 140, 220, 255))
+            parent_help: dict[str, PluginHelp] = {
+                "主功能": {
+                    "desc": "父插件主分类",
+                    "data": [
+                        {
+                            "name": "查询",
+                            "desc": "查询说明",
+                            "eg": "查询",
+                            "highlight": 6,
+                            "need_ck": False,
+                            "need_sk": False,
+                            "need_admin": False,
+                        }
+                    ],
+                }
+            }
+            child_help: dict[str, PluginHelp] = {
+                "主功能": {
+                    "desc": "不应覆盖父分类",
+                    "data": [],
+                },
+                "子插件扩展": {
+                    "desc": "子分类说明",
+                    "data": [
+                        {
+                            "name": "子命令",
+                            "desc": "子命令说明",
+                            "eg": "子命令",
+                            "highlight": 6,
+                            "need_ck": False,
+                            "need_sk": False,
+                            "need_admin": False,
+                        }
+                    ],
+                },
+            }
+            orig_get_res_path = data_store.get_res_path
+
+            def _fake_res_path(_path: str | list[str] | Path | None = None) -> Path:
+                return help_dir if _path == "help" else orig_get_res_path(_path)
+
+            monkeypatch.setattr(data_store, "get_res_path", _fake_res_path)
+            monkeypatch.setattr(new_help, "get_res_path", _fake_res_path)
+            try:
+                base_bytes = await new_help.get_new_help(
+                    plugin_name=parent_name,
+                    plugin_info={"v1.0": ""},
+                    plugin_icon=icon_img,
+                    plugin_help=parent_help,
+                    plugin_prefix="tp",
+                    enable_cache=True,
+                )
+                assert isinstance(base_bytes, bytes)
+                with Image.open(BytesIO(base_bytes)) as base_im:
+                    base_h = base_im.height
+                assert new_help.cache[f"{parent_name}_6"] == 1
+                assert (help_dir / f"{parent_name}_6.jpg").is_file()
+
+                with pytest.raises(ValueError):
+                    help_utils.register_help(child_name, "ch帮助", icon_img, parent=child_name, sub_help=child_help)
+
+                help_utils.register_help(
+                    child_name,
+                    "ch帮助",
+                    icon_img,
+                    parent=parent_name,
+                    sub_help=child_help,
+                    prefix="ch",
+                )
+                assert f"{parent_name}_6" not in new_help.cache
+                assert not (help_dir / f"{parent_name}_6.jpg").exists()
+
+                merged, prefix_map = help_utils.merge_sub_help(parent_name, parent_help)
+                assert "子插件扩展" not in parent_help
+                assert merged["主功能"]["desc"] == "父插件主分类"
+                assert "子插件扩展" in merged and prefix_map == {"子插件扩展": "ch"}
+
+                merged_bytes = await new_help.get_new_help(
+                    plugin_name=parent_name,
+                    plugin_info={"v1.0": ""},
+                    plugin_icon=icon_img,
+                    plugin_help=parent_help,
+                    plugin_prefix="tp",
+                    enable_cache=True,
+                )
+                assert isinstance(merged_bytes, bytes)
+                with Image.open(BytesIO(merged_bytes)) as merged_im:
+                    assert merged_im.height > base_h
+
+                assert help_utils.unregister_sub_help(child_name, parent=parent_name) == [parent_name]
+                assert parent_name not in help_utils.sub_helps
+                assert f"{parent_name}_6" not in new_help.cache
+
+                help_utils.register_help(
+                    child_name,
+                    "ch帮助",
+                    icon_img,
+                    parent=parent_name,
+                    sub_help=child_help,
+                    prefix="ch",
+                )
+                help_utils.clean_plugin_help(child_name)
+                assert parent_name not in help_utils.sub_helps
+                assert f"{parent_name}_6" not in new_help.cache
+                assert all(item["name"] != child_name for item in help_utils.plugins_help["插件帮助一览"]["data"])
+                restored_bytes = await new_help.get_new_help(
+                    plugin_name=parent_name,
+                    plugin_info={"v1.0": ""},
+                    plugin_icon=icon_img,
+                    plugin_help=parent_help,
+                    plugin_prefix="tp",
+                    enable_cache=True,
+                )
+                assert isinstance(restored_bytes, bytes)
+                with Image.open(BytesIO(restored_bytes)) as restored_im:
+                    assert restored_im.height == base_h
+            finally:
+                help_utils.plugins_help["插件帮助一览"]["data"][:] = saved_overview
+                help_utils.sub_helps.clear()
+                help_utils.sub_helps.update(saved_subs)
+                new_help.cache.clear()
+                new_help.cache.update(saved_new_cache)
         finally:
             await harness.cleanup()
 

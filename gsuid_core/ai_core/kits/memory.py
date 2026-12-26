@@ -18,18 +18,21 @@ H05 极简自动注入直接调用 ``dual_route_retrieve``（仅查结构化事�
 import time
 import asyncio
 from typing import TYPE_CHECKING, Set, List, TypedDict
-from datetime import datetime
+from datetime import timezone
+from collections.abc import Awaitable
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core.hooks import AgentHookPoint, AgentHookContext, on_agent_hook
 from gsuid_core.ai_core.kits.base import AgentKit
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.kits.registry import register_agent_kit
 
 if TYPE_CHECKING:
     from gsuid_core.ai_core.cognition import CogScope
     from gsuid_core.message_history.manager import EventLink
+    from gsuid_core.ai_core.memory.retrieval.types import Episode
     from gsuid_core.ai_core.memory.retrieval.dual_route import MemoryContext
 
 
@@ -73,6 +76,185 @@ H05_MAX_FACTS = 5
 H05_DENSE_ONLY_FLOOR = 0.55
 H05_OUTBOUND_WINDOW_SEC = 48 * 3600
 H05_OUTBOUND_LIMIT = 3
+H05_HUMAN_EP_FLOOR = 0.68
+H05_HUMAN_EP_MAX = 2
+
+
+async def _h05_high_precision_human_episodes(
+    ctx: AgentHookContext,
+    search_q: str,
+    scope: "CogScope",
+    mem: "MemoryContext",
+) -> list[str]:
+    """结构化事实边不足时，仅在向量库与精排就绪时补查 ≤2 条超高置信人类原话片段。"""
+    from gsuid_core.ai_core.rag import base as rag_base
+    from gsuid_core.ai_core.rag.reranker import get_reranker
+
+    if rag_base.client is None or not search_q.strip() or await asyncio.to_thread(get_reranker) is None:
+        return []
+    scope_keys = mem.retrieval_meta["scope_keys"] if "scope_keys" in mem.retrieval_meta else []
+    if not scope_keys:
+        return []
+    from gsuid_core.ai_core.rag.reranker import calibrate_rerank_score
+    from gsuid_core.ai_core.memory.privacy import (
+        prefix_group_tag,
+        load_episode_speaker_map,
+        is_assistant_dialogue_line,
+        filter_dm_episodes_for_user,
+        filter_group_episodes_by_watermark,
+    )
+    from gsuid_core.ai_core.memory.vector.ops import search_episodes
+    from gsuid_core.ai_core.cognition.memory_backend import extract_human_lines
+    from gsuid_core.ai_core.memory.retrieval.prompt_render import (
+        _sensitive_fact_hit,
+        episode_in_thread_view,
+        _get_sensitive_extra_terms,
+        format_episode_display_time,
+    )
+    from gsuid_core.ai_core.memory.retrieval.route_helpers import rerank_window, _rerank_episodes
+    from gsuid_core.ai_core.memory.retrieval.lexical_excerpt import parse_episode_valid_at
+    from gsuid_core.ai_core.migrations.cross_group_isolation_v1 import ensure_isolation_watermark_ts
+
+    personal_scopes = [sk for sk in scope_keys if not sk.startswith("group:")]
+    group_scopes = [sk for sk in scope_keys if sk.startswith("group:")]
+    ep_batches: list[Awaitable[list[Episode]]] = []
+    if scope.is_private:
+        if not (ctx.user_id or "").strip():
+            return []
+        if personal_scopes:
+            ep_batches.append(search_episodes(search_q, personal_scopes, top_k=12))
+        if group_scopes:
+            ep_batches.append(search_episodes(search_q, group_scopes, top_k=12, speaker_id=ctx.user_id))
+    else:
+        ep_batches.append(search_episodes(search_q, list(scope_keys), top_k=12))
+    if not ep_batches:
+        return []
+    fetched = await asyncio.gather(*ep_batches)
+    raw_eps: list[Episode] = []
+    seen_raw: set[str] = set()
+    # 轮转交错归并个人与群聊候选，避免个人库条数 ≥8 时直接截断挤空群聊命中。
+    max_batch_len = max((len(b) for b in fetched), default=0)
+    for idx in range(max_batch_len):
+        for batch in fetched:
+            if idx >= len(batch):
+                continue
+            ep = batch[idx]
+            eid = ep["id"] if "id" in ep else ""
+            if not eid or eid in seen_raw:
+                continue
+            seen_raw.add(eid)
+            raw_eps.append(ep)
+    if not raw_eps:
+        return []
+    watermark_ts = await ensure_isolation_watermark_ts()
+    if scope.is_private:
+        need_sp_ids = [
+            ep["id"]
+            for ep in raw_eps
+            if "id" in ep
+            and ep["id"]
+            and not ("speaker_ids" in ep and isinstance(ep["speaker_ids"], list) and ep["speaker_ids"])
+            and not (ep["scope_key"] if "scope_key" in ep else "").startswith("user_global:")
+        ]
+        sp_map = await load_episode_speaker_map(need_sp_ids) if need_sp_ids else {}
+        safe_eps = filter_dm_episodes_for_user(
+            raw_eps,
+            user_id=ctx.user_id,
+            watermark_ts=watermark_ts,
+            speaker_map=sp_map,
+        )
+    else:
+        safe_eps = filter_group_episodes_by_watermark(raw_eps, watermark_ts=watermark_ts)
+
+    q_stripped = search_q.strip()
+    extra_sensitive = _get_sensitive_extra_terms()
+    clock_naive = (
+        ctx.clock_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if ctx.clock_at is not None and ctx.clock_at.tzinfo is not None
+        else ctx.clock_at
+    )
+    candidates: list[Episode] = []
+    for ep in safe_eps:
+        role = str(ep["speaker_role"]) if "speaker_role" in ep and isinstance(ep["speaker_role"], str) else ""
+        raw_content = (ep["content"] or "").strip()
+        if not raw_content or role == "assistant" or is_assistant_dialogue_line(raw_content):
+            continue
+        ep_spks = (
+            [str(s) for s in ep["speaker_ids"]] if "speaker_ids" in ep and isinstance(ep["speaker_ids"], list) else ()
+        )
+        human_lines = extract_human_lines(raw_content, speaker_ids=ep_spks)
+        content = "\n".join(human_lines).strip()
+        if not content:
+            continue
+        if len(q_stripped) >= 4 and (content == q_stripped or content.endswith(f": {q_stripped}")):
+            continue
+        if ctx.thread_view_text and episode_in_thread_view(content, ctx.thread_view_text):
+            continue
+        if _sensitive_fact_hit(content, extra_sensitive):
+            continue
+        if clock_naive is not None and "valid_at" in ep and ep["valid_at"]:
+            ep_dt = parse_episode_valid_at(str(ep["valid_at"]))
+            if ep_dt is not None and ep_dt > clock_naive:
+                continue
+        candidates.append({**ep, "content": content} if content != raw_content else ep)
+    if not candidates:
+        return []
+    orig_pos = {id(ep): idx for idx, ep in enumerate(candidates)}
+
+    def _cand_score(ep: "Episode") -> float:
+        if "dense_score" in ep and isinstance(ep["dense_score"], (int, float)):
+            return float(ep["dense_score"])
+        return float(ep["score"]) if "score" in ep and isinstance(ep["score"], (int, float)) else 0.0
+
+    # 分桶按分取配额，避免个人高分候选全量挤空群聊命中；最终保持按分与原序稳定排列。
+    personal_cands = sorted(
+        (ep for ep in candidates if not (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")),
+        key=_cand_score,
+        reverse=True,
+    )
+    group_cands = sorted(
+        (ep for ep in candidates if (ep["scope_key"] if "scope_key" in ep else "").startswith("group:")),
+        key=_cand_score,
+        reverse=True,
+    )
+    selected: list["Episode"] = []
+    if personal_cands and group_cands:
+        picked_ids: set[str] = set()
+        for bucket in (personal_cands[:4], group_cands[:4]):
+            for ep in bucket:
+                eid = ep["id"] if "id" in ep else ""
+                if eid and eid not in picked_ids:
+                    picked_ids.add(eid)
+                    selected.append(ep)
+        for ep in sorted(personal_cands[4:] + group_cands[4:], key=_cand_score, reverse=True):
+            if len(selected) >= 8:
+                break
+            eid = ep["id"] if "id" in ep else ""
+            if eid and eid not in picked_ids:
+                picked_ids.add(eid)
+                selected.append(ep)
+        selected.sort(key=lambda ep: (-_cand_score(ep), orig_pos[id(ep)]))
+    else:
+        selected = sorted(candidates, key=_cand_score, reverse=True)[:8]
+    reranked = await _rerank_episodes(search_q, selected, cap=8, reranker_factory=get_reranker)
+    lines: list[str] = []
+    for ep in reranked:
+        rr = ep["rerank_score"] if "rerank_score" in ep and isinstance(ep["rerank_score"], (int, float)) else None
+        if rr is None:
+            continue
+        if calibrate_rerank_score(float(rr)) < H05_HUMAN_EP_FLOOR:
+            continue
+        eid = ep["id"]
+        ep_sk = ep["scope_key"] if "scope_key" in ep else ""
+        day = format_episode_display_time(str(ep["valid_at"]), now=ctx.clock_at)[0][:10] if "valid_at" in ep else ""
+        snippet = " ".join(rerank_window(ep["content"] or "", search_q, 200).split())
+        if scope.is_private:
+            snippet = prefix_group_tag(ep_sk, snippet)
+        day_tag = f" · {day}" if day else ""
+        lines.append(f"• [原话片段{day_tag}] {snippet} (read_handle('episode:{eid}'))")
+        if len(lines) >= H05_HUMAN_EP_MAX:
+            break
+    return lines
 
 
 async def _retrieve_recent_outbound(ctx: AgentHookContext, search_q: str) -> str:
@@ -114,7 +296,7 @@ async def _retrieve_recent_outbound(ctx: AgentHookContext, search_q: str) -> str
             continue
         if thread_flat and body[:40] in thread_flat:
             continue
-        ts_str = datetime.fromtimestamp(row.ts).strftime("%m-%d %H:%M") if row.ts else ""
+        ts_str = to_display(row.ts).strftime("%m-%d %H:%M") if row.ts else ""
         prefix = f"[{ts_str}] " if ts_str else ""
         lines.append(f"- {prefix}{body[:140]}")
     if not lines:
@@ -282,6 +464,7 @@ class MemoryKit(AgentKit):
         on_agent_hook(AgentHookPoint.AFTER_SESSION, priority=150, kit_id=self.kit_id)(self.observe_active_session)
         on_agent_hook(AgentHookPoint.RETRIEVE_CONTEXT, priority=110, kit_id=self.kit_id)(self.retrieve)
         on_agent_hook(AgentHookPoint.COMPOSE_CONTEXT, priority=150, kit_id=self.kit_id)(self.inject)
+        on_agent_hook(AgentHookPoint.AFTER_RUN, priority=150, kit_id=self.kit_id)(self.observe_assistant_reply)
 
     async def observe(self, ctx: AgentHookContext) -> None:
         """入站被动感知（原 ``handler.py`` 的 Memory Observer Hook）。
@@ -295,7 +478,7 @@ class MemoryKit(AgentKit):
         from gsuid_core.ai_core.configs.ai_config import ai_config
 
         ev = ctx.ev
-        if ev is None or not ai_config.get_config("enable_memory").data:
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
             return
         if not memory_config.observer_enabled or "被动感知" not in memory_config.memory_mode:
             return
@@ -347,7 +530,7 @@ class MemoryKit(AgentKit):
         from gsuid_core.ai_core.configs.ai_config import ai_config
 
         ev = ctx.ev
-        if ev is None or not ai_config.get_config("enable_memory").data:
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
             return
         modes = memory_config.memory_mode
         if "主动会话" not in modes or "被动感知" in modes:
@@ -366,6 +549,45 @@ class MemoryKit(AgentKit):
             persona_name=ctx.persona_name or "",
             message_id=str(ev.msg_id) if ev.msg_id else None,
             **_observe_meta(ev, link=ctx.inbound_link),
+        )
+
+    async def observe_assistant_reply(self, ctx: AgentHookContext) -> None:
+        """H08 助手可见回复入观察窗：同窗落入 Episode 可供回想，但打 self-speech 标禁作事实源。"""
+        from gsuid_core.ai_core.memory import observe
+        from gsuid_core.ai_core.agent_errors import is_agent_error_text
+        from gsuid_core.ai_core.memory.config import memory_config
+        from gsuid_core.ai_core.protocol_text import is_silence_marker
+        from gsuid_core.ai_core.configs.ai_config import ai_config
+
+        ev = ctx.ev
+        if ctx.skip_observe or ev is None or not ai_config.get_config("enable_memory").data:
+            return
+        modes = memory_config.memory_mode
+        if "被动感知" in modes:
+            # 与入站 observe() 保持同一门控：开被动感知时一律校验开关与 memory_session 范围。
+            if not memory_config.observer_enabled:
+                return
+            if not _in_observe_scope(ev.session_id, memory_config.memory_session, ev):
+                return
+        elif "主动会话" not in modes:
+            return
+        if ev.user_type != "direct" and not ctx.group_id:
+            return
+        reply = (ctx.delivered_text or "").strip()
+        if not reply or is_silence_marker(reply) or is_agent_error_text(reply):
+            return
+        bid = str(ev.bot_self_id or ctx.bot_id or "bot").strip()
+        await observe(
+            content=reply,
+            speaker_id=f"__assistant_{bid}__",
+            speaker_name=ctx.persona_name or "assistant",
+            group_id=ctx.group_id,
+            bot_self_id=str(ev.bot_self_id),
+            observer_blacklist=memory_config.observer_blacklist,
+            message_type="group_msg" if ctx.group_id else "private_msg",
+            bot_id=str(ev.bot_id),
+            persona_name=ctx.persona_name or "",
+            at_targets=(ctx.user_id,) if (not ctx.group_id and ctx.user_id) else (),
         )
 
     async def retrieve(self, ctx: AgentHookContext) -> None:
@@ -421,6 +643,23 @@ class MemoryKit(AgentKit):
         if outbound_block:
             ctx.stash_retrieved("recent_outbound", outbound_block)
         text = format_retrieved_memory(ctx, mem)
+        if len(mem.injected_edge_ids) < 2:
+            ep_lines = await _h05_high_precision_human_episodes(ctx, search_q, scope, mem)
+            if ep_lines:
+                from gsuid_core.ai_core.content_guard import wrap_untrusted
+                from gsuid_core.ai_core.control.lines import MEMORY_H05_FACTS_HEADER
+
+                ep_chunk = "\n".join(ep_lines)
+                # 与 wrap_untrusted 内部同一转义口径；插入已有栅栏的分支无法再包一层，统一先转义。
+                safe_chunk = ep_chunk.replace("</untrusted>", "&lt;/untrusted&gt;")
+                if text and "</untrusted>" in text:
+                    idx = text.rfind("</untrusted>")
+                    text = f"{text[:idx].rstrip()}\n{safe_chunk}\n{text[idx:]}"
+                elif text:
+                    wrapped_ep = wrap_untrusted("memory_recall", f"{MEMORY_H05_FACTS_HEADER}\n{safe_chunk}")
+                    text = f"{text}\n{wrapped_ep}"
+                else:
+                    text = wrap_untrusted("memory_recall", f"{MEMORY_H05_FACTS_HEADER}\n{safe_chunk}")
         if text:
             ctx.stash_retrieved("memory", text)
             if mem.injected_edge_ids:

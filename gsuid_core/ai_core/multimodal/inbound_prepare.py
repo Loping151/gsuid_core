@@ -19,6 +19,9 @@ from gsuid_core.ai_core.configs.models import AnyModel
 from gsuid_core.ai_core.configs.task_kinds import TASK_TURN_ROUTER
 from gsuid_core.ai_core.multimodal.payload import fetch_video_bytes, materialize_image_url
 
+# Base64 膨胀约 4/3，14MB 原始视频约 18.7MB，给 20MB 请求上限留足余量。
+_VERTEX_VIDEO_INLINE_MAX_BYTES = 14 * 1024 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class InboundMediaContext:
@@ -33,6 +36,8 @@ class InboundMediaContext:
     session_id: str = ""
     persona_name: str | None = None
     disable_direct_image: bool = False
+    active_config_name: str = ""
+    create_by: str = ""
 
 
 def is_video_item(item: UserContent) -> bool:
@@ -109,6 +114,7 @@ async def _convert_one_video(
     supports_image: bool,
     video_inline_max_mb: int,
     video_url_passthrough: str,
+    vertex_inline_budget: int = _VERTEX_VIDEO_INLINE_MAX_BYTES,
 ) -> list[UserContent]:
     from pydantic_ai.models.openai import OpenAIChatModel, OpenAIResponsesModel
 
@@ -131,8 +137,34 @@ async def _convert_one_video(
         if isinstance(item, VideoUrl) and is_gemini_file_uri(item.url):
             return [UploadedFile(file_id=item.url, provider_name="google-gla", media_type="video/mp4")]
         data, mime = await _video_item_to_bytes(item)
-        file_uri = await upload_media_for_task(data, mime, ctx.task_level, ctx.task_kind)
+        file_uri = await upload_media_for_task(
+            data,
+            mime,
+            ctx.task_level,
+            ctx.task_kind,
+            config_full_name=ctx.active_config_name,
+            session_id=ctx.session_id,
+            create_by=ctx.create_by,
+        )
         return [UploadedFile(file_id=file_uri, provider_name="google-gla", media_type=mime)]
+
+    if mode == "vertex_inline":
+        data, mime = await _video_item_to_bytes(item)
+        size_mb = len(data) / 1024 / 1024
+        if len(data) <= vertex_inline_budget:
+            logger.info(i18n_t("log.agent.video_vertex_inline", p0=video_idx, size=size_mb))
+            return [BinaryContent(data=data, media_type=mime)]
+        logger.warning(
+            i18n_t(
+                "log.agent.video_vertex_oversize",
+                p0=video_idx,
+                size=size_mb,
+                limit=_VERTEX_VIDEO_INLINE_MAX_BYTES // (1024 * 1024),
+            )
+        )
+        return await _video_frames_or_unavailable(
+            data, mime, video_idx, supports_image=supports_image, provider=ctx.provider
+        )
 
     if mode == "openai_file":
         data, mime = await _video_item_to_bytes(item)
@@ -216,24 +248,31 @@ async def prepare_video_content(
 
     result: list[UserContent] = []
     video_idx = 0
+    vertex_inline_budget = _VERTEX_VIDEO_INLINE_MAX_BYTES
     for item in content_list:
         if not is_video_item(item):
             result.append(item)
             continue
         video_idx += 1
         try:
-            result.extend(
-                await _convert_one_video(
-                    item,
-                    video_idx,
-                    ctx,
-                    mode=mode,
-                    supports_video=supports_video,
-                    supports_image=supports_image,
-                    video_inline_max_mb=video_inline_max_mb,
-                    video_url_passthrough=video_url_passthrough,
-                )
+            parts = await _convert_one_video(
+                item,
+                video_idx,
+                ctx,
+                mode=mode,
+                supports_video=supports_video,
+                supports_image=supports_image,
+                video_inline_max_mb=video_inline_max_mb,
+                video_url_passthrough=video_url_passthrough,
+                vertex_inline_budget=vertex_inline_budget,
             )
+            if mode == "vertex_inline":
+                vertex_inline_budget -= sum(
+                    len(part.data)
+                    for part in parts
+                    if isinstance(part, BinaryContent) and part.media_type.startswith("video/")
+                )
+            result.extend(parts)
         except Exception as e:
             logger.error(i18n_t("log.agent.process_video", p0=video_idx, e=e))
             result.append(f"--- 视频{video_idx}: [视频处理失败: {e}] ---")

@@ -93,7 +93,7 @@ def _coverage_note(query: str, shown_lines: List[str]) -> str:
     listed = "、".join(missed[:6])
     return (
         f"（你问的 {len(toks)} 个词里有 {len(missed)} 个没出现在上面这些内容里：{listed}；"
-        f"换个说法、或直接拿这些词再搜一次，更可能捞到你真正要找的。）"
+        f"换个说法、或直接拿这些词再搜一次，更可能捞到你真正要找的；若复查后仍无对应记录，请直接说明缺记录，切勿用相近项替代作答。）"
     )
 
 
@@ -104,6 +104,7 @@ def render_cognition_block(
     header: str = "认知检索",
     hint_query: str = "",
     coverage_note: bool = False,
+    episode_expand_cap: int = _EPISODE_EXPAND_CAP,
 ) -> str:
     """把命中渲染成注入块。**空结果只回一行**。
 
@@ -117,24 +118,27 @@ def render_cognition_block(
         # 空结果只给简洁停搜提示，避免诱导模型反复换词刷 search_cognition。
         return (
             f"【{header}】{query[:30]!r}：库里没有相关记录。"
-            "不要反复换词重搜；实时事实改查外网，专域信息改用对应能力，无记录就直接说明。"
+            "不要反复换词重搜；仅外部实时事实改查外网，专域信息改用对应能力，过往对话无此记录请直接说明未提及。"
         )
     lines = [f"【{header}】query={(hint_query or query)[:30]!r} 命中 {len(hits)}"]
     weak_n = 0
     shown = 0
     ep_shown = 0
+    has_episode_handle = False
     shown_lines: List[str] = []
     has_strong_ep = any(h.kind is CogKind.EPISODE and h.high_confidence for h in hits)
     has_any_strong = any(h.high_confidence for h in hits)
     for hit in hits:
         show = hit.high_confidence or (hit.kind is CogKind.EPISODE and not has_strong_ep) or (not has_any_strong)
-        if hit.kind is CogKind.EPISODE and show and ep_shown >= _EPISODE_EXPAND_CAP:
+        if hit.kind is CogKind.EPISODE and show and ep_shown >= episode_expand_cap:
             weak_n += 1
             continue
         if show:
             shown += 1
             if hit.kind is CogKind.EPISODE:
                 ep_shown += 1
+                if hit.handle.startswith("episode:"):
+                    has_episode_handle = True
             rendered = hit.render_line(shown)
             lines.append(rendered)
             shown_lines.append(rendered)
@@ -142,6 +146,12 @@ def render_cognition_block(
             weak_n += 1
     if weak_n:
         lines.append(f"（另有 {weak_n} 条弱相关，未展开。）")
+    if not has_any_strong and shown > 0:
+        lines.append("（注意：以上仅为低相关度弱匹配，不一定包含目标信息；若未找到确切记录请如实说明，切勿张冠李戴。）")
+    if has_episode_handle:
+        lines.append(
+            "（长片段预览含 … 且带 episode: 句柄时，若需完整列表、数值或原话细节，请调 read_handle 展开全文。）"
+        )
     if coverage_note:
         # 覆盖度打已剥触发词的问句。原句里的唤醒词结果里本来就没有。
         scored = hint_query if hint_query else query

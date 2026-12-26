@@ -21,6 +21,7 @@ from dataclasses import replace
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.time_display import to_display
 from gsuid_core.ai_core.cognition.types import (
     WORK_KINDS,
     MEDIA_KINDS,
@@ -112,14 +113,25 @@ async def search_cognition(
     speaker_names: Sequence[str] = (),
     member_query: str = "",
     entity_kind: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    compact_index: bool = False,
 ) -> List[CognitiveHit]:
     """联邦检索认知层。``kinds`` 与 ``scope`` **必填、无内部兜底**（见 types 模块 docstring）。
 
     返回按 RRF 融合排序的统一命中列表；每条带 ``kind`` / 句柄 / ``as_of``。
     单路失败只丢那一路（fail-open），不影响其余。
     """
+    from gsuid_core.ai_core.cognition.memory_backend import parse_date_bounds_utc
+
     norm_kind = normalize_entity_kind_filter(entity_kind)
-    if (not query.strip() and not norm_kind) or not kinds:
+    ob_start, ob_end = (
+        parse_date_bounds_utc(date_from, date_to)
+        if (date_from or "").strip() or (date_to or "").strip()
+        else (None, None)
+    )
+    has_date_range = ob_start is not None or ob_end is not None
+    if (not query.strip() and not norm_kind and not has_date_range and not compact_index) or not kinds:
         return []
     if norm_kind and not (kinds & frozenset({CogKind.ENTITY, CogKind.FACT})):
         return []
@@ -136,6 +148,7 @@ async def search_cognition(
         tasks.append(asyncio.create_task(coro))
         labels.append(label)
 
+    structured_mem_mode = bool(norm_kind or has_date_range or compact_index)
     if kinds & MEMORY_KINDS:
         _spawn(
             "memory",
@@ -148,18 +161,21 @@ async def search_cognition(
                 member_query=dossier_q,
                 speaker_names=speaker_names,
                 entity_kind=norm_kind,
+                date_from=date_from,
+                date_to=date_to,
+                compact_index=compact_index,
             ),
         )
-    if CogKind.JOURNAL in kinds and scope.persona_name and not norm_kind:
+    if CogKind.JOURNAL in kinds and scope.persona_name and not structured_mem_mode:
         _spawn("journal", _search_journal_backend(search_q, scope=scope, limit=limit, memory_intent=memory_intent))
-    if (kinds & KNOWLEDGE_KINDS) and search_q and not norm_kind:
+    if (kinds & KNOWLEDGE_KINDS) and search_q and not structured_mem_mode:
         _spawn("knowledge", _search_knowledge_backend(search_q, scope=scope, limit=limit))
-    if CogKind.TOOL_OUTPUT in kinds and search_q and not norm_kind:
+    if CogKind.TOOL_OUTPUT in kinds and search_q and not structured_mem_mode:
         _spawn("fileos", _search_fileos(search_q, scope=scope, limit=limit))
-    if CogKind.ARTIFACT in kinds and _artifact_enabled() and search_q and not norm_kind:
+    if CogKind.ARTIFACT in kinds and _artifact_enabled() and search_q and not structured_mem_mode:
         _spawn("artifact", _search_artifacts(search_q, scope=scope, limit=limit))
 
-    need_extra = not norm_kind and (
+    need_extra = not structured_mem_mode and (
         DEFAULT_RECALL_KINDS <= kinds
         or CogKind.RECORD in kinds
         or bool(kinds & MEDIA_KINDS)
@@ -182,9 +198,24 @@ async def search_cognition(
             _spawn("meme_knowledge", extra_backends.search_meme_knowledge_backend(query, scope=scope, limit=limit))
         if CogKind.OUTBOUND in kinds:
             _spawn("outbound", extra_backends.search_outbound(query, scope=scope, limit=limit))
+    elif has_date_range and CogKind.OUTBOUND in kinds:
+        from datetime import timezone as _tz
 
-    # 节点是索引层。说话人/纯记忆面不跑：公共实体节点会把 episode 挤出 RRF。
-    if (CogKind.KNOWLEDGE in kinds or CogKind.SELF_NOTE in kinds) and search_q and not norm_kind:
+        from gsuid_core.ai_core.cognition import extra_backends
+
+        since_ts = int(ob_start.replace(tzinfo=_tz.utc).timestamp()) if ob_start is not None else None
+        until_ts = int(ob_end.replace(tzinfo=_tz.utc).timestamp()) if ob_end is not None else None
+        if scope.clock_at is not None:
+            clk = scope.clock_at if scope.clock_at.tzinfo is not None else scope.clock_at.replace(tzinfo=_tz.utc)
+            clk_excl = int(clk.astimezone(_tz.utc).timestamp()) + 1
+            until_ts = min(until_ts, clk_excl) if until_ts is not None else clk_excl
+        _spawn(
+            "outbound",
+            extra_backends.search_outbound(search_q, scope=scope, limit=limit, since_ts=since_ts, until_ts=until_ts),
+        )
+
+    # 节点是索引层。说话人/纯记忆/结构化浏览面不跑：公共实体节点会把记忆挤出 RRF。
+    if (CogKind.KNOWLEDGE in kinds or CogKind.SELF_NOTE in kinds) and search_q and not structured_mem_mode:
         _spawn("nodes", _search_nodes(query, kinds=kinds, scope=scope, limit=limit))
 
     if not tasks:
@@ -210,11 +241,14 @@ async def search_cognition(
         for hid, hit in hits.items():
             btop = bucket_tops[(hit.source or label, hit.kind)]
             bfloor = btop * floor_ratio if btop > 0 else 0.0
-            confident = hit.score >= bfloor
+            confident = False if hit.source == "date_range_tail" else (hit.score >= bfloor)
             body = hit.summary or hit.title
+            # 过语义地板或结构化目录/日期区间命中的片段直接信任，弱锚点/邻条仍需词面命中。
             if (
                 hit.kind is CogKind.EPISODE
+                and not structured_mem_mode
                 and memory_intent not in ("timeline_order", "broad_summary")
+                and hit.score < 0.50
                 and not text_has_query_needles(search_q, body)
             ):
                 confident = False
@@ -224,7 +258,8 @@ async def search_cognition(
         logger.debug(t("log.ai.cognition_empty", q=search_q[:40]))
         return []
 
-    fused_ids = _fuse_ids(ranked_lists, labels, limit=limit, merged=merged, query=search_q)
+    fuse_limit = max(limit, 240) if structured_mem_mode else limit
+    fused_ids = _fuse_ids(ranked_lists, labels, limit=fuse_limit, merged=merged, query=search_q)
     ordered = [merged[i] for i in fused_ids if i in merged]
     kind_hi: Dict[CogKind, int] = {}
     capped: List[CognitiveHit] = []
@@ -247,24 +282,24 @@ async def search_cognition(
             for h in final
             if h.kind is not CogKind.TOOL_OUTPUT or _token_overlap_score(search_q, f"{h.title} {h.summary}") >= 0.35
         ]
-    # 弱相关片段收口：有强命中只留强命中；无强命中时保留前几条高分语义候选，避免同义/跨语问句只剩1条。
+    # 弱相关片段收口：保留全部强命中 + 至多 6 条高分语义次候选供翻页扩展，不污染首页。
     has_strong_ep = any(h.kind is CogKind.EPISODE and h.high_confidence for h in final)
+    ep_secondary = sorted(
+        (h for h in final if h.kind is CogKind.EPISODE and not h.high_confidence and h.score > 0),
+        key=lambda h: h.score,
+        reverse=True,
+    )[:6]
+    keep_sec_ids = {h.id for h in ep_secondary}
     if has_strong_ep:
-        final = [h for h in final if h.kind is not CogKind.EPISODE or h.high_confidence]
+        final = [h for h in final if h.kind is not CogKind.EPISODE or h.high_confidence or h.id in keep_sec_ids]
     else:
-        ep_candidates = sorted(
-            (h for h in final if h.kind is CogKind.EPISODE and h.score > 0),
-            key=lambda h: h.score,
-            reverse=True,
-        )[:6]
-        keep_ep_ids = {h.id for h in ep_candidates}
-        final = [h for h in final if h.kind is not CogKind.EPISODE or h.id in keep_ep_ids]
+        final = [h for h in final if h.kind is not CogKind.EPISODE or h.id in keep_sec_ids]
     logger.debug(t("log.ai.cognition_hits", n=len(final), backends=",".join(labels)))
     return final
 
 
-def _knowledge_mentions_query(hit: CognitiveHit, query: str) -> bool:
-    """知识条要带上 query 里的专名才占预留名额。汉字不进专名正则，改对可索引词。"""
+def knowledge_mentions_query(hit: CognitiveHit, query: str) -> bool:
+    """知识条须命中问句专名或至少 2 字实词（禁止单字误撞如「米→米卡」抢占名额）。"""
     body = f"{hit.title}\n{hit.summary}"
     if query_required_needles(query):
         return text_has_query_needles(query, body)
@@ -299,7 +334,7 @@ def _fuse_ids(
     knowledge_ids = [
         rid
         for rid in other_ids
-        if rid in merged and merged[rid].kind is CogKind.KNOWLEDGE and _knowledge_mentions_query(merged[rid], query)
+        if rid in merged and merged[rid].kind is CogKind.KNOWLEDGE and knowledge_mentions_query(merged[rid], query)
     ]
     journal_ids = [rid for rid in other_ids if rid in merged and merged[rid].kind is CogKind.JOURNAL]
     outbound_ids = [rid for rid in other_ids if rid in merged and merged[rid].kind is CogKind.OUTBOUND]
@@ -390,6 +425,7 @@ def _collect_journal_hits_sync(
     """按严格群/私聊隔离读取当前手账分片与月度 JSONL 归档。"""
     import json
 
+    from gsuid_core.ai_core.journal.manager import _self_timeline_line_visible
     from gsuid_core.ai_core.journal.storage import (
         SELF_SHARD_ID,
         _archives_dir,
@@ -441,9 +477,12 @@ def _collect_journal_hits_sync(
                         continue
                 if is_silent_payload(text):
                     continue
-                # 仅对自我分片做全局敏感词防泄；群/用户分片按所属会话范围返回。
-                if sid == SELF_SHARD_ID and _sensitive_fact_hit(text, extra_sensitive):
-                    continue
+                # 自我分片必须同时执行跨群/跨人可见性与全局敏感词防泄；群/用户分片按所属会话返回。
+                if sid == SELF_SHARD_ID:
+                    if not _self_timeline_line_visible(text, gid=group_id or "", uid=user_id):
+                        continue
+                    if _sensitive_fact_hit(text, extra_sensitive):
+                        continue
                 low = text.lower()
                 hits = sum(1 for tok in toks if tok in low)
                 if hits == 0 and not (broad and sec_label in ("长期", "当月", "昨日")):
@@ -485,9 +524,12 @@ def _collect_journal_hits_sync(
                 text = entry.strip()
                 if is_silent_payload(text):
                     continue
-                # 仅对自我分片做全局敏感词防泄；群/用户归档按所属会话范围返回。
-                if rec_shard == SELF_SHARD_ID and _sensitive_fact_hit(text, extra_sensitive):
-                    continue
+                # 自我分片归档同样执行跨群/跨人可见性与全局敏感词防泄。
+                if rec_shard == SELF_SHARD_ID:
+                    if not _self_timeline_line_visible(text, gid=group_id or "", uid=user_id):
+                        continue
+                    if _sensitive_fact_hit(text, extra_sensitive):
+                        continue
                 hits = sum(1 for tok in toks if tok in text.lower())
                 item = (
                     round(0.70 + min(0.20, hits * 0.06) + (0.03 if rec_kind == "monthly_rollup" else 0.0), 4),
@@ -659,6 +701,10 @@ async def _collect_hybrid_hits(
     return hybrid_ids, hybrid_meta
 
 
+def _clock_display_day(scope: CogScope) -> str:
+    return to_display(scope.clock_at).strftime("%Y-%m-%d") if scope.clock_at is not None else ""
+
+
 async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _BackendResult:
     from gsuid_core.ai_core.planning.tool_output_store import (
         AIToolOutputRecord,
@@ -683,9 +729,13 @@ async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _Backend
     fused = rrf_fuse([hybrid_ids, [r.id for r in sql_rows]], limit=limit)
 
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for rid in fused:
         if rid in sql_map:
             rec = sql_map[rid]
+            rec_day = rec.date_str[:10] if rec.date_str else ""
+            if clock_day and rec_day and rec_day > clock_day:
+                continue
             bag.add(
                 CognitiveHit(
                     kind=CogKind.TOOL_OUTPUT,
@@ -700,6 +750,9 @@ async def _search_fileos(query: str, *, scope: CogScope, limit: int) -> _Backend
             )
         elif rid in hybrid_meta:
             meta = hybrid_meta[rid]
+            meta_day = str(meta["date_str"])[:10] if "date_str" in meta and meta["date_str"] else ""
+            if clock_day and meta_day and meta_day > clock_day:
+                continue
             sm = str(meta["summary"]) if "summary" in meta else ""
             tn = str(meta["tool_name"]) if "tool_name" in meta else ""
             indexed_title = str(meta["title"]) if "title" in meta else ""
@@ -741,9 +794,13 @@ async def _search_artifacts(query: str, *, scope: CogScope, limit: int) -> _Back
     )
     fused = rrf_fuse([hybrid_ids, sql_ids], limit=limit) if hybrid_ids else sql_ids[:limit]
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for rid in fused:
         if rid in sql_map:
             row = sql_map[rid]
+            row_day = to_display(row.created_at).strftime("%Y-%m-%d")
+            if clock_day and row_day and row_day > clock_day:
+                continue
             bag.add(
                 CognitiveHit(
                     kind=CogKind.ARTIFACT,
@@ -751,13 +808,16 @@ async def _search_artifacts(query: str, *, scope: CogScope, limit: int) -> _Back
                     title=row.from_profile or row.artifact_kind,
                     summary=row.summary[:200],
                     score=0.55 if rid in hybrid_meta else 0.45,
-                    as_of=row.created_at.strftime("%Y-%m-%d"),
+                    as_of=row_day,
                     handle=row.id,
                     source="artifact",
                 )
             )
         elif rid in hybrid_meta:
             meta = hybrid_meta[rid]
+            meta_day = str(meta["date_str"])[:10] if "date_str" in meta and meta["date_str"] else ""
+            if clock_day and meta_day and meta_day > clock_day:
+                continue
             sm = str(meta["summary"]) if "summary" in meta else ""
             bag.add(
                 CognitiveHit(
@@ -808,7 +868,11 @@ async def _search_nodes(
         private_strict_owner_for_groups=scope.is_private,
     )
     bag = _HitBag()
+    clock_day = _clock_display_day(scope)
     for row in rows:
+        row_day = row.as_of[:10] if row.as_of else ""
+        if clock_day and row_day and row_day > clock_day:
+            continue
         bag.add(
             CognitiveHit(
                 kind=CogKind(row.kind),

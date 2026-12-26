@@ -66,6 +66,8 @@ class AgentHookContext:
     memory_covered: bool = False
     # True：本轮不检索、不注入记忆（同账号 U_full / 金标粘贴）。
     skip_memory: bool = False
+    # True：本轮仅只读应答，不记录助手回复到记忆或手账（如 enable_observer=False）。
+    skip_observe: bool = False
     # 本轮显式时钟（评测 HTTP clock_at）。None=墙上时钟。
     clock_at: Optional[datetime] = None
     relationship: Optional["RelationshipView"] = None
@@ -88,6 +90,8 @@ class AgentHookContext:
     thinking_text: str = ""
     tool_names_called: Tuple[str, ...] = ()
     result_text: str = ""
+    # H08 完整可见回复原文（剥协议标签、未截断），供记忆等套件观察助手发言。
+    delivered_text: str = ""
     # dispatcher 在调用每个 hook 前写入，用于 hint 归属与日志
     current_kit_id: Optional[str] = None
 

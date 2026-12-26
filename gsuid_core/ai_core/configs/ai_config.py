@@ -34,6 +34,12 @@ AI_CONFIG: Dict[str, GSC] = {
         "指定是否启用记忆功能",
         True,
     ),
+    "display_timezone": GsStrConfig(
+        "显示时区",
+        "模型看到的当前时间、记忆日期、定时任务所用时区",
+        "Asia/Shanghai",
+        options=["Asia/Shanghai", "UTC", "Asia/Tokyo", "America/New_York", "Europe/London"],
+    ),
     "high_level_provider_config_name": GsStrConfig(
         title="高级任务AI模型配置名称",
         desc="指定用于高级任务(工具调用)的AI配置文件名称，格式为 'provider++config_name'（如 'openai++MiniMAX'）",
@@ -101,6 +107,8 @@ AI_CONFIG: Dict[str, GSC] = {
         "指定网络搜索的主用提供方。未配置或主用无 Key 时走 AnySearch 匿名额度。"
         "Parallel 无需 API Key，选用后会将搜索词发送给 Parallel。"
         "SpecStream 需在「框架配置 → GsCore AI SpecStream搜索配置」（specstream_config.json）填写 API Key。"
+        "TinyFish 需在「框架配置 → GsCore AI TinyFish搜索配置」（tinyfish_config.json）填写 API Key，"
+        "选用后会将搜索词发送给 TinyFish。"
         "多源策略非「无」时，失败会按备用顺序切换到其它已配置源",
         "AnySearch",
         options=[
@@ -114,6 +122,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Keenable",
             "Parallel",
             "SpecStream",
+            "TinyFish",
         ],
     ),
     "websearch_lb_strategy": GsStrConfig(
@@ -126,7 +135,7 @@ AI_CONFIG: Dict[str, GSC] = {
         "网络搜索备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用源）。留空则自动收集已配置源"
         "（顺序：AnySearch → Firecrawl → DeepSeek → Tavily → Exa → Jina → MCP；"
-        "Keenable、Parallel 和 SpecStream 需手动加入备用顺序或设为主用）",
+        "Keenable、Parallel、SpecStream 和 TinyFish 需手动加入备用顺序或设为主用）",
         [],
         options=[
             "AnySearch",
@@ -139,6 +148,7 @@ AI_CONFIG: Dict[str, GSC] = {
             "Keenable",
             "Parallel",
             "SpecStream",
+            "TinyFish",
         ],
     ),
     "webfetch_provider": GsStrConfig(
@@ -147,9 +157,22 @@ AI_CONFIG: Dict[str, GSC] = {
         "Exa：经 Exa Contents 读取这个 URL 的正文（用 exa_config 的 Key）；"
         "AnySearch：经 AnySearch Extract 读取正文（用 anysearch_config 的 Key，可匿名）；"
         "Keenable：经 Keenable /v1/fetch 抓取 Markdown（用 keenable_config 的 Key，可无 Key 走公开端点）；"
+        "Parallel：经 Parallel 公开 MCP web_fetch 提取 Markdown（无需 API Key）；"
+        "SpecStream：经 SpecStream /v1/extract 提取正文（用 specstream_config 的 Key）；"
+        "TinyFish：经 TinyFetch api.fetch.tinyfish.ai 渲染并提取 Markdown（用 tinyfish_config 的 Key）；"
         "local：本机直连抓取并转 Markdown。多源策略非「无」时，失败会按备用顺序切换",
         "Jina",
-        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
+        options=[
+            "Jina",
+            "DeepSeek",
+            "Exa",
+            "AnySearch",
+            "local",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+            "TinyFish",
+        ],
     ),
     "webfetch_lb_strategy": GsStrConfig(
         "网页抓取多源策略",
@@ -161,7 +184,17 @@ AI_CONFIG: Dict[str, GSC] = {
         "网页抓取备用源顺序",
         "错误切换/自动分流时的候选顺序（不含主用）。默认 local",
         ["local"],
-        options=["Jina", "DeepSeek", "Exa", "AnySearch", "local", "Keenable"],
+        options=[
+            "Jina",
+            "DeepSeek",
+            "Exa",
+            "AnySearch",
+            "local",
+            "Keenable",
+            "Parallel",
+            "SpecStream",
+            "TinyFish",
+        ],
     ),
     "render_image_sources": GsListStrConfig(
         "出图配图来源",
@@ -363,12 +396,15 @@ AI_CONFIG: Dict[str, GSC] = {
         "长文本呈现",
     ),
     "render_long_markdown_as_image": GsBoolConfig(
-        "长markdown整篇出图(呈现层兜底)",
-        "仅作**兜底**：主路径应委派 render_agent 出设计图。"
-        "开启后, 仍漏网的结构化长 markdown 先交给 render_agent 出图；"
-        "未启用出图或没交出图片时，才用 render_md_to_bytes。"
-        "默认关闭，避免主人格浅分析被渲成丑图。判定刻意保守。",
+        "超长文本强制转图片兜底",
+        "日常出图由 Agent 自主委派 render_agent；仅单轮文本达到硬上限字数时走本地确定性渲染防刷屏。",
         False,
+    ),
+    "markdown_image_hard_ceiling": GsIntConfig(
+        "超长文本强制转图片硬上限字数",
+        "单轮主通道回复达到该字数时触发本地 render_md_to_bytes 兜底转长图（默认 800 字）。",
+        800,
+        options=[600, 800, 1000, 1200, 1600, 2000],
     ),
     "ToolTuning": GsDivider(
         "工具检索装配调参",
@@ -542,10 +578,36 @@ EXA_CONFIG: Dict[str, GSC] = {
     ),
 }
 
+TINYFISH_CONFIG: Dict[str, GSC] = {
+    "api_key": GsListStrConfig(
+        "TinyFish API密钥",
+        "指定 TinySearch / TinyFetch API 的密钥（X-API-Key），仅读取本配置（不读环境变量）。"
+        "请前往 https://agent.tinyfish.ai/api-keys 创建。支持多 Key 池轮询。"
+        "搜索不传地区与语言，结果默认面向美国 / 英文",
+        [],
+        options=[],
+        secret=True,
+    ),
+    "max_results": GsIntConfig(
+        "最大搜索结果数",
+        "TinySearch 无条数参数，单页结果在本地截断，默认 10，范围 1–10",
+        10,
+        max_value=10,
+        options=[3, 5, 8, 10],
+    ),
+    "timeout": GsIntConfig(
+        "请求超时(秒)",
+        "调用 TinySearch / TinyFetch API 的超时时间，默认 30 秒，范围 5–60 秒",
+        30,
+        max_value=60,
+        options=[10, 15, 20, 30, 45, 60],
+    ),
+}
+
 SPECSTREAM_CONFIG: Dict[str, GSC] = {
     "api_key": GsListStrConfig(
         "SpecStream API密钥",
-        "指定 SpecStream Search API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
+        "指定 SpecStream Search / Extract API 的密钥（Bearer），仅读取本配置（不读环境变量）。"
         "请前往 https://specstream.ai/workspace 的 Agents & API 页面创建。支持多 Key 池轮询",
         [],
         options=[],
@@ -560,7 +622,7 @@ SPECSTREAM_CONFIG: Dict[str, GSC] = {
     ),
     "timeout": GsIntConfig(
         "请求超时(秒)",
-        "调用 SpecStream Search API 的超时时间，默认 30 秒，范围 5–60 秒",
+        "调用 SpecStream Search / Extract API 的超时时间，默认 30 秒，范围 5–60 秒",
         30,
         max_value=60,
         options=[10, 15, 20, 30, 45, 60],
@@ -814,14 +876,16 @@ WEB_FETCH_CONFIG: Dict[str, GSC] = {
 LOCAL_EMBEDDING_CONFIG: Dict[str, GSC] = {
     "embedding_model_name": GsStrConfig(
         "指定嵌入模型名称",
-        "本地 fastembed 模型。bge-small-en-v1.5 为 384 维英文模型，中文工具召回由 CJK-BM25 补齐；"
-        "minishlab/potion-multilingual-128M 为 256 维多语言静态嵌入，NumPy 查表无 ONNX 内存池膨胀",
-        "BAAI/bge-small-en-v1.5",
+        "本地嵌入模型。默认 minishlab/blink-multilingual-64M-int8（61MB，8192 token，2C2G 首选），"
+        "与 minishlab/potion-multilingual-128M 均为 256 维多语言静态嵌入，NumPy 查表无 ONNX 内存池膨胀；"
+        "bge-small-en-v1.5 为 384 维英文模型，中文工具召回由 CJK-BM25 补齐",
+        "minishlab/blink-multilingual-64M-int8",
         options=[
+            "minishlab/blink-multilingual-64M-int8",
+            "minishlab/potion-multilingual-128M",
             "jinaai/jina-embeddings-v2-base-zh",
             "BAAI/bge-small-zh-v1.5",
             "BAAI/bge-small-en-v1.5",
-            "minishlab/potion-multilingual-128M",
         ],
     ),
     "embedding_modalities": GsListStrConfig(
@@ -1127,6 +1191,12 @@ specstream_config = StringConfig(
     "GsCore AI SpecStream搜索配置",
     get_res_path("ai_core") / "specstream_config.json",
     SPECSTREAM_CONFIG,
+)
+
+tinyfish_config = StringConfig(
+    "GsCore AI TinyFish搜索配置",
+    get_res_path("ai_core") / "tinyfish_config.json",
+    TINYFISH_CONFIG,
 )
 
 keenable_config = StringConfig(

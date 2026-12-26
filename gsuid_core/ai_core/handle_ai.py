@@ -12,6 +12,7 @@ from gsuid_core.bot import Bot, _Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.hooks import HookDecision, AgentHookPoint, AgentHookContext, fire_hooks
 from gsuid_core.ai_core.startup import is_ai_core_ready, wait_ai_core_ready
 from gsuid_core.message_history import MessageRecord, get_history_manager
@@ -28,6 +29,7 @@ from gsuid_core.ai_core.thread_view import render_delta
 from gsuid_core.ai_core.relationship import RelationshipView, fetch_relationship, collect_priority_speakers
 from gsuid_core.message_history.link import EventLink
 from gsuid_core.ai_core.content_guard import GuardFlags, annotate_untrusted_message_ex
+from gsuid_core.ai_core.protocol_text import is_silence_marker
 from gsuid_core.ai_core.turn_pipeline import (
     evaluate_budget,
     check_budget_gate,
@@ -123,6 +125,7 @@ async def run_passive_interactive_chat(
     settle: bool = True,
     outbound_stream: bool = False,
     stats_chat_type: Optional[str] = None,
+    sync_delegation: bool = False,
     inbox_turn: Optional[InboxTurn] = None,
 ) -> PassiveChatResult:
     """适配器与 HTTP Agent 共用的被动聊天入口（不含 ``_ai_semaphore``）。
@@ -217,6 +220,7 @@ async def run_passive_interactive_chat(
             settle=settle,
             outbound_stream=outbound_stream,
             stats_chat_type=stats_chat_type,
+            sync_delegation=sync_delegation,
             inbox_turn=inbox_turn,
         )
         if turn.is_silence:
@@ -267,6 +271,13 @@ async def handle_inbox_turn(turn: InboxTurn, ws: _Bot) -> TurnOutcome:
             return TurnOutcome(
                 reached_model=turn.reached_model,
                 error=bool(inner.is_error) if inner is not None else False,
+                answered=frozenset(turn.answered),
+            )
+        except AIDisabledError as e:
+            logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+            return TurnOutcome(
+                reached_model=turn.reached_model,
+                error=False,
                 answered=frozenset(turn.answered),
             )
         except Exception as e:
@@ -332,6 +343,7 @@ async def run_interactive_turn(
     history_context: Optional[str] = None,
     outbound_stream: bool = False,
     stats_chat_type: Optional[str] = None,
+    sync_delegation: bool = False,
     inbox_turn: Optional[InboxTurn] = None,
 ) -> InteractiveTurnResult:
     """生产与评测共用的一轮编排（H01 之后的分类 / 检索 / 装配 / 结算）。
@@ -548,6 +560,7 @@ async def run_interactive_turn(
         turn_graph=turn_graph,
         outbound_stream=outbound_stream,
         stats_chat_type=stats_chat_type,
+        sync_delegation=sync_delegation,
     )
 
     result_text, is_silence, is_error = classify_run_result(chat_result)
@@ -593,12 +606,24 @@ async def run_interactive_turn(
                 if _uid_pb:
                     record_agent_engaged(_gid_pb, _uid_pb)
 
+    delivered_parts: list[str] = []
+    if not is_error:
+        for sent in session._run_sent_order:
+            s_clean = sent.strip()
+            if s_clean and not is_silence_marker(s_clean) and s_clean not in delivered_parts:
+                delivered_parts.append(s_clean)
+        if result_text and not is_silence:
+            r_clean = result_text.strip()
+            if r_clean and r_clean not in delivered_parts:
+                delivered_parts.append(r_clean)
+    delivered_text = "\n".join(delivered_parts)
     if settle and session.persona_name:
         hook_ctx.tool_names_called = tuple(session._last_attempt_tool_calls)
         # 入档/蒸馏用的是剥签台词；<reply #n> 只留给出站路由。
         from gsuid_core.ai_core.const import THINKING_TEXT_MAX
 
         hook_ctx.result_text = strip_protocol_tags(result_text).strip()[:200]
+        hook_ctx.delivered_text = strip_protocol_tags(delivered_text).strip() if delivered_text else ""
         _think = session._last_attempt_thinking or ""
         hook_ctx.thinking_text = _think[-THINKING_TEXT_MAX:] if _think else ""
         await _settle_and_fire_after_run(
@@ -616,9 +641,6 @@ async def run_interactive_turn(
             is_error=is_error,
             persona_name=session.persona_name or "",
         )
-    delivered_text = result_text if (result_text and not is_silence and not is_error) else ""
-    if not delivered_text and not is_error and session._run_sent_order:
-        delivered_text = "\n".join(s for s in session._run_sent_order if s.strip())
     return InteractiveTurnResult(
         chat_result,
         result_text,

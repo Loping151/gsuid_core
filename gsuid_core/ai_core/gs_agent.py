@@ -22,7 +22,7 @@ from pydantic_ai.messages import (
     ModelResponse,
     UserPromptPart,
 )
-from pydantic_ai.settings import ThinkingLevel
+from pydantic_ai.settings import ModelSettings, ThinkingLevel
 from pydantic_ai.exceptions import ModelHTTPError
 
 from gsuid_core.bot import Bot
@@ -30,6 +30,7 @@ from gsuid_core.i18n import t as i18n_t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
 from gsuid_core.ai_core import output_gate
+from gsuid_core.ai_core.gate import AIDisabledError, require_ai_enabled
 from gsuid_core.ai_core.const import (
     ERROR_QUOTA_EXHAUSTED,
     STALE_CHAT_REQUEST_TTL,
@@ -114,6 +115,10 @@ from gsuid_core.ai_core.configs.provider_router import (
     provider_router,
     priority_for_create_by,
     looks_like_provider_failure,
+)
+from gsuid_core.ai_core.configs.request_headers import (
+    new_session_affinity_id,
+    resolve_model_request_settings,
 )
 from gsuid_core.ai_core.control.outbound_detectors import (
     SOFT_JUDGE_CATEGORIES as _SOFT_JUDGE_CATEGORIES,
@@ -286,9 +291,10 @@ class GsCoreAIAgent(RunOnceMixin):
         self.task_kind: Optional[str] = task_kind
 
         self.create_by = create_by
-        # 本 run 出站模式 / 用量分类；run() 入口写入，纠正轮读同一份
+        # 本 run 出站模式 / 用量分类 / 委派同步等待；run() 入口写入，纠正轮读同一份
         self._outbound_stream: bool = False
         self._stats_chat_type: str = ""
+        self._sync_delegation: bool = False
         # 能力代理 node_id（仅 CapabilityAgent）；契约/日志用，勿靠 session 子串猜
         self.capability_node_id: str = (capability_node_id or "").strip()
         # 思考配置覆写：None=沿用全局/默认；False/True/ThinkingLevel 显式指定
@@ -304,11 +310,15 @@ class GsCoreAIAgent(RunOnceMixin):
             is_subagent = True
         self.session_id: str = session_id
         self.is_subagent: bool = is_subagent
+        # 实例级按配置隔离的随机亲和 ID（不耦合日志 chain_id）：防跨上游关联，清会话/切人格自动换新
+        self._session_affinity_ids: dict[str, str] = {}
         # 五层自动装配（dynamic 能力族）开关：True=每轮装配并与显式 tools 合并；
         # False=永不装配；None=沿用旧门（create_by ∈ _AGENTIC_CREATE_BY 且未传 tools）。
         self.dynamic_tools: Optional[bool] = dynamic_tools
         # 本轮显式时钟（评测 HTTP clock_at）。生产 WS 为 None，检索回落墙上时钟。
         self.turn_clock: Optional[datetime] = None
+        # True：本轮只读，不将助手回复写入记忆或手账。
+        self.skip_observe: bool = False
         # 预算归属 scope：(group_id, user_id, bot_id)。ev 缺失的自主入口经 bind_budget_scope
         # 显式绑定，使 Token 记入对应 Session 额度并受闸门约束；None=未绑定，回退 contextvar。
         self._budget_scope: Optional[Tuple[str, str, str]] = None
@@ -337,6 +347,7 @@ class GsCoreAIAgent(RunOnceMixin):
         self._last_attempt_delegated_render: bool = False
         self._last_attempt_image_sent: bool = False
         self._last_attempt_pending_async: bool = False
+        self._last_attempt_effectual_mutate: bool = False
         self._last_attempt_has_status_tool: bool = False
         self._last_attempt_tool_outcomes: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
         self._last_attempt_thinking: str = ""
@@ -592,6 +603,8 @@ class GsCoreAIAgent(RunOnceMixin):
         model = self.model
         if isinstance(model, Model):
             sys_name = model.system.lower()
+            if sys_name in ("google-cloud", "google-vertex"):
+                return "vertex"
             if sys_name in ("google", "gemini"):
                 return "gemini"
             if sys_name == "anthropic":
@@ -680,6 +693,8 @@ class GsCoreAIAgent(RunOnceMixin):
             session_id=self.session_id,
             persona_name=self.persona_name,
             disable_direct_image=self._disable_direct_image_in_run,
+            active_config_name=self._active_config_name or "",
+            create_by=self.create_by,
         )
 
     async def _prepare_video_content(
@@ -839,6 +854,7 @@ class GsCoreAIAgent(RunOnceMixin):
         ``_execute_run_once`` 内走专属兜底总结、不会传到这里，故不会被重试。
         每次重试都复用未被改写的 ``self.history``（成功后才追加），从干净状态重跑。
         """
+        require_ai_enabled("agent_run")
         from gsuid_core.ai_core.statistics import statistics_manager
 
         # 跨重试共享、按用户轮次重置：重试重跑 _execute_run_once 不会重发已送达的段；
@@ -901,6 +917,9 @@ class GsCoreAIAgent(RunOnceMixin):
                         turn_graph=turn_graph,
                         is_framework_injection=is_framework_injection,
                     )
+                except AIDisabledError:
+                    self._session_logger.log_run_end()
+                    raise
                 except Exception as e:
                     err_str = str(e)
                     # 自愈：图片下载失败或 base64/格式被上游 400 拒绝时，剥离历史图片并在重试时降级走文字转述
@@ -970,6 +989,38 @@ class GsCoreAIAgent(RunOnceMixin):
         finally:
             self._disable_direct_image_in_run = False
 
+    def _session_affinity_id_for(self, config_full_name: str) -> str:
+        """按配置全名懒生成并复用随机亲和 ID，隔离主备故障切换时的跨上游关联。"""
+        key = config_full_name or "__default__"
+        if key not in self._session_affinity_ids:
+            self._session_affinity_ids[key] = new_session_affinity_id()
+        return self._session_affinity_ids[key]
+
+    def rotate_session_affinity_id(self) -> str:
+        """原地清空对话历史时轮换会话亲和 ID，避免沿用旧上游会话缓存键。"""
+        self._session_affinity_ids.clear()
+        active = self._active_config_name or self.model_config_name or ""
+        return self._session_affinity_id_for(active)
+
+    def _resolve_request_settings(
+        self,
+        *,
+        base_settings: ModelSettings | None = None,
+        scope: Optional[Tuple[str, str, str]] = None,
+    ) -> ModelSettings:
+        """统一组装单次模型请求的 ModelSettings（User-Agent、会话亲和头与归属透传）。"""
+        resolved_scope = scope if scope is not None else self._resolve_budget_scope(None)
+        config_full_name = self._active_config_name or self.model_config_name or ""
+        return resolve_model_request_settings(
+            config_full_name=config_full_name,
+            task_level=self.task_level,
+            scope=resolved_scope,
+            session_id=self.session_id,
+            create_by=self.create_by,
+            session_affinity_id=self._session_affinity_id_for(config_full_name),
+            base_settings=base_settings,
+        )
+
     async def _lightweight_text_rewrite(
         self,
         rewrite_message: str,
@@ -977,14 +1028,18 @@ class GsCoreAIAgent(RunOnceMixin):
         max_tokens: Optional[int] = None,
     ) -> str:
         """无工具单轮 Agent 重写；失败或 SILENCE 返回空串。"""
+        require_ai_enabled("agent_run")
         cap = max_tokens if max_tokens is not None else self.max_tokens
         if cap is None:
             cap = 1024
         try:
+            rewrite_settings = self._resolve_request_settings(
+                base_settings=ModelSettings(max_tokens=cap),
+            )
             rewrite_agent = Agent(
                 model=self.model,
                 system_prompt=self.system_prompt or "你是一个智能助手。",
-                model_settings={"max_tokens": cap},
+                model_settings=rewrite_settings,
                 tools=[],
                 toolsets=[],
                 retries=0,
@@ -1395,6 +1450,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> str: ...
 
     @overload
@@ -1417,6 +1473,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> _T: ...
 
     async def run(
@@ -1437,6 +1494,7 @@ class GsCoreAIAgent(RunOnceMixin):
         is_framework_injection: bool = False,
         outbound_stream: bool = False,
         stats_chat_type: Optional[str] = None,
+        sync_delegation: bool = False,
     ) -> object:
         """
         运行 Agent 并返回结果
@@ -1463,13 +1521,16 @@ class GsCoreAIAgent(RunOnceMixin):
             outbound_stream: True=可见文本按 delta 出站；False=等完整 TextPart。
                 与 pydantic-ai ``node.stream()``（TTFT/TPS）正交。
             stats_chat_type: Token 用量分类；空则用 ``create_by``。HTTP 入口传 Http_Chat。
+            sync_delegation: 调用方无异步回灌通道且显式要求同步等待 Kanban 终态时传 True。
 
         Returns:
             Agent 执行结果。默认返回 str，当 output_type 指定时返回对应模型实例
         """
+        require_ai_enabled("agent_run")
         self._outbound_stream = outbound_stream
         self._stats_chat_type = stats_chat_type if stats_chat_type else ""
         async with self._run_lock:
+            self._sync_delegation = sync_delegation
             logger.info(i18n_t("log.agent.acquired_lock"))
             # 本 generation 独立 cancel 事件；上轮 set 过的不得污染本轮
             self._cancel_generation = asyncio.Event()
@@ -1561,15 +1622,20 @@ class GsCoreAIAgent(RunOnceMixin):
             )
         )
         _route_priority = priority_for_create_by(self.create_by, is_subagent=self.is_subagent)
+        _force_route_next = ""
         for _attempt in range(2):
             if _attempt > 0:
                 await self.refresh_model_if_changed()
-            routed_name = provider_router.pick_route(
-                self.task_level,
-                session_id=self.session_id,
-                task_kind=self.task_kind,
-                priority=_route_priority,
-            )
+            if _force_route_next:
+                routed_name = _force_route_next
+                _force_route_next = ""
+            else:
+                routed_name = provider_router.pick_route(
+                    self.task_level,
+                    session_id=self.session_id,
+                    task_kind=self.task_kind,
+                    priority=_route_priority,
+                )
             logger.debug(
                 i18n_t(
                     "log.agent.attempt_routed_config_name",
@@ -1586,6 +1652,8 @@ class GsCoreAIAgent(RunOnceMixin):
 
                     temp_model = get_model_by_full_name(routed_name, fast=is_fast_task_kind(self.task_kind))
                     self.model = temp_model
+                except AIDisabledError:
+                    raise
                 except Exception as e:
                     logger.warning(
                         i18n_t(
@@ -1600,6 +1668,7 @@ class GsCoreAIAgent(RunOnceMixin):
                 result = await _do_run()
                 _is_error_str = isinstance(result, str) and result.startswith(ERROR_RESULT_PREFIX)
                 _is_provider_failure = _is_error_str and looks_like_provider_failure(result)
+                _is_content_refusal = _is_error_str and ERROR_CONTENT_REJECTED in result
                 logger.debug(
                     i18n_t(
                         "log.agent.run_str_fail_provider",
@@ -1609,6 +1678,29 @@ class GsCoreAIAgent(RunOnceMixin):
                         attempt=_attempt,
                     )
                 )
+                _has_side_effects = bool(
+                    self._run_sent_texts
+                    or self._last_attempt_image_sent
+                    or self._last_attempt_pending_async
+                    or self._last_attempt_effectual_mutate
+                )
+                if (
+                    _attempt == 0
+                    and _is_content_refusal
+                    and not _has_side_effects
+                    and _secondary_cfg
+                    and _secondary_cfg != (routed_name or self.model_config_name)
+                ):
+                    # 内容策略拒审不标记主源故障，仅在尚无对外副作用时单次降级尝试备用源。
+                    _force_route_next = _secondary_cfg
+                    logger.warning(
+                        i18n_t(
+                            "log.agent.content_refusal_fallback_retry",
+                            secondary=_secondary_cfg,
+                            r=result[:200],
+                        )
+                    )
+                    continue
                 if _attempt == 0 and _is_provider_failure:
                     provider_router.mark_failure(routed_name or self.model_config_name)
                     logger.warning(
@@ -1618,7 +1710,8 @@ class GsCoreAIAgent(RunOnceMixin):
                         )
                     )
                     continue
-                provider_router.mark_success(routed_name or self.model_config_name)
+                if not _is_provider_failure and not _is_content_refusal:
+                    provider_router.mark_success(routed_name or self.model_config_name)
                 logger.info(i18n_t("log.agent.lock_ok"))
                 return result
             except Exception as e:

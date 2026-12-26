@@ -32,19 +32,23 @@ from gsuid_core.bot import Bot
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import AIDisabledError
 from gsuid_core.ai_core.proactive import emit_proactive_message
-from gsuid_core.ai_core.control.lines import MEDIA_HANDLE_RE
+from gsuid_core.ai_core.control.lines import MEDIA_HANDLE_RE, extract_rm_image_ids_from_hint
 from gsuid_core.ai_core.journal.sanitizer import NO_BROADCAST_TOKEN, is_silent_payload
 
 from . import kanban
 from .models import AIAgentTask, AIAgentTaskLog, AIAgentArtifact, RecurringStatus
 from .runtime import (
     PlanRunContext,
+    DeliveryWakePayload,
     bind_plan_context,
     bind_delivery_root,
     reset_plan_context,
     reset_delivery_root,
     current_delivery_root_id,
+    bind_delivery_wake_payload,
+    reset_delivery_wake_payload,
 )
 from .workspace import put_artifact, ensure_workspace
 
@@ -194,7 +198,7 @@ def _format_subtask_prompt(
             ' `artifact_put(file_path="workspace 内文件名", summary=...)` 登记；'
             '**不要**用 `artifact_put(payload=\'{"file": "..."}\')` 这种 JSON 元数据冒充文件——'
             "只有真实文件 artifact 才能被主人格经 `send_message_by_ai` 作为图片/文件发出"
-            "（图片用 image_ids，文件用 file_ids，单文件 ≤10MB）。"
+            "（所有图片一律用 image_ids，仅非图片文件用 file_ids，单文件 ≤10MB）。"
         )
     else:
         file_rule = (
@@ -595,14 +599,15 @@ def _task_attribution_bits(task: AIAgentTask, owner: str) -> list[str]:
     return bits
 
 
-def _format_delivery_for_main_agent(
+def _build_delivery_for_main_agent(
     task: AIAgentTask,
     raw_result: str,
     arts: Sequence[AIAgentArtifact],
     *,
     allow_render: bool = True,
-) -> str:
-    """统一终态交付收据格式化（同步纯计算核心）。"""
+    recurring_root_hint: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """统一终态交付收据与结构化待发图片句柄（同步纯计算核心）。"""
     from gsuid_core.ai_core.planning.tool_output_store import (
         PersistedHandleCard,
         load_payload_text,
@@ -618,7 +623,7 @@ def _format_delivery_for_main_agent(
         if attr_bits:
             parts.append("｜".join(attr_bits) + "。")
         parts.append(f"内部受阻原因（仅供知情，勿对用户复述内部细节，禁止为此出图）: {reason}")
-        return "\n".join(parts)
+        return "\n".join(parts), ()
 
     selected_arts, primary_art = select_delivery_artifacts(task, arts)
     truncated_cards = len(selected_arts) > _DELIVERY_CARD_LIMIT
@@ -668,6 +673,13 @@ def _format_delivery_for_main_agent(
         for m in MEDIA_HANDLE_RE.finditer(raw_result or "")
         if not m.group(0).startswith("res_") and m.group(0) not in seen_ids
     ]
+    image_ids: list[str] = []
+    if task.status == "completed":
+        if primary and primary_is_image:
+            image_ids.append(primary)
+        for token in extract_rm_image_ids_from_hint(raw_result or ""):
+            if token not in image_ids:
+                image_ids.append(token)
 
     if task.status == "waiting_approval":
         status_word = "等待审批"
@@ -679,6 +691,8 @@ def _format_delivery_for_main_agent(
     if attr_bits:
         tail_rule = "。本帧产物只发给该发起人，禁止改 user_id，禁止发送其它任务的句柄。" if owner else "。"
         parts.append("｜".join(attr_bits) + tail_rule)
+    if recurring_root_hint:
+        parts.append(recurring_root_hint)
     if cards:
         parts.append("产物句柄卡：")
         parts.extend(cards)
@@ -691,7 +705,85 @@ def _format_delivery_for_main_agent(
     if direct_media:
         uniq_media = ", ".join(list(dict.fromkeys(direct_media))[:4])
         parts.append(f"💡 媒体资源: {uniq_media} → send_message_by_ai 对应媒体参数发送（勿把句柄写入台词）。")
-    return "\n".join(parts)
+    return "\n".join(parts), tuple(image_ids)
+
+
+def _format_delivery_for_main_agent(
+    task: AIAgentTask,
+    raw_result: str,
+    arts: Sequence[AIAgentArtifact],
+    *,
+    allow_render: bool = True,
+    recurring_root_hint: str = "",
+) -> str:
+    """兼容旧调用点的文本包装（直接复用 _build_delivery_for_main_agent）。"""
+    receipt, _image_ids = _build_delivery_for_main_agent(
+        task,
+        raw_result,
+        arts,
+        allow_render=allow_render,
+        recurring_root_hint=recurring_root_hint,
+    )
+    return receipt
+
+
+async def _resolve_active_recurring_root_hint(task: AIAgentTask) -> str:
+    """仅当本节点属于仍在 armed 的周期模板时，返回所属周期树提示行。"""
+    from gsuid_core.ai_core.control.lines import recurring_delivery_root_line
+
+    if task.template_subtask_id:
+        tpl_sub = await AIAgentTask.get_by_id(task.template_subtask_id)
+        if tpl_sub is None or tpl_sub.recurring_status != RecurringStatus.ARMED or tpl_sub.status == "paused":
+            return ""
+        root = await AIAgentTask.get_by_id(task.root_task_id) if task.root_task_id else None
+        if root is None or root.status in ("failed", "cancelled", "completed", "paused"):
+            return ""
+        return recurring_delivery_root_line(root.ordinal, root.id)
+
+    tpl_root_id = task.template_root_id or ""
+    if not tpl_root_id and task.root_task_id and task.root_task_id != task.id:
+        parent_root = await AIAgentTask.get_by_id(task.root_task_id)
+        if parent_root is not None and parent_root.template_root_id:
+            tpl_root_id = parent_root.template_root_id
+    if tpl_root_id:
+        tpl_root = await AIAgentTask.get_by_id(tpl_root_id)
+        if (
+            tpl_root is not None
+            and tpl_root.recurring_status == RecurringStatus.ARMED
+            and tpl_root.status not in ("failed", "cancelled", "completed", "paused")
+        ):
+            return recurring_delivery_root_line(tpl_root.ordinal, tpl_root.id)
+    return ""
+
+
+async def _build_task_delivery_payload(
+    task: AIAgentTask,
+    raw_result: str = "",
+    arts: Optional[Sequence[AIAgentArtifact]] = None,
+    *,
+    allow_render: bool = True,
+    inline_claimed: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """统一终态交付收据与待发图片句柄（子节点按节点取产物防上游污染，根节点按整树汇总）。"""
+    if task.status == "failed":
+        resolved_arts: Sequence[AIAgentArtifact] = ()
+    elif arts is not None:
+        resolved_arts = arts
+    elif task.parent_task_id:
+        resolved_arts = await AIAgentArtifact.list_for_task(task.id)
+    else:
+        resolved_arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
+    recurring_hint = "" if task.status == "failed" else await _resolve_active_recurring_root_hint(task)
+    receipt, image_ids = _build_delivery_for_main_agent(
+        task,
+        raw_result,
+        resolved_arts,
+        allow_render=allow_render,
+        recurring_root_hint=recurring_hint,
+    )
+    if inline_claimed and task.status == "completed":
+        return f"{receipt}\n{_INLINE_CLAIM_DELIVERY_NOTE}", image_ids
+    return receipt, image_ids
 
 
 async def format_task_delivery_receipt(
@@ -702,18 +794,14 @@ async def format_task_delivery_receipt(
     allow_render: bool = True,
     inline_claimed: bool = False,
 ) -> str:
-    """统一终态交付收据（子节点按节点取产物防上游污染，根节点按整树汇总）。"""
-    if task.status == "failed":
-        resolved_arts: Sequence[AIAgentArtifact] = ()
-    elif arts is not None:
-        resolved_arts = arts
-    elif task.parent_task_id:
-        resolved_arts = await AIAgentArtifact.list_for_task(task.id)
-    else:
-        resolved_arts = await AIAgentArtifact.list_for_root(task.root_task_id or task.id)
-    receipt = _format_delivery_for_main_agent(task, raw_result, resolved_arts, allow_render=allow_render)
-    if inline_claimed and task.status == "completed":
-        return f"{receipt}\n{_INLINE_CLAIM_DELIVERY_NOTE}"
+    """统一终态交付收据文本包装（保持外部签名兼容）。"""
+    receipt, _image_ids = await _build_task_delivery_payload(
+        task,
+        raw_result,
+        arts,
+        allow_render=allow_render,
+        inline_claimed=inline_claimed,
+    )
     return receipt
 
 
@@ -811,7 +899,7 @@ async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) 
     from gsuid_core.ai_core.agent_node.registry import persona_allows_capability_agent
 
     allow_render = (not is_failed) and persona_allows_capability_agent(task.persona_name, "render_agent")
-    delivery = await format_task_delivery_receipt(task, raw_result, allow_render=allow_render)
+    delivery, delivery_image_ids = await _build_task_delivery_payload(task, raw_result, allow_render=allow_render)
     ev = _build_event(task)
     bot = _get_bot(task, ev)
 
@@ -862,6 +950,12 @@ async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) 
 
     record_delivery_wake(session_id, root_id)
     root_token = bind_delivery_root(root_id)
+    wake_token = bind_delivery_wake_payload(
+        DeliveryWakePayload(
+            image_ids=() if is_failed else delivery_image_ids,
+            is_failed=is_failed,
+        )
+    )
     _rt.active_delivery_wakes.add(root_id)
     try:
         with detached_turn_scope():
@@ -873,10 +967,20 @@ async def _wake_main_agent_for_delivery_now(task: AIAgentTask, raw_result: str) 
                 has_active_task=not is_failed,
                 is_framework_injection=True,
             )
+    except AIDisabledError as e:
+        logger.info(t("log.ai.gate_disabled_capability", capability=e.capability or "agent_run"))
+        return
     finally:
         _rt.active_delivery_wakes.discard(root_id)
+        reset_delivery_wake_payload(wake_token)
         reset_delivery_root(root_token)
-    if session.last_run_sent_visible_reply or session.last_run_sent_image:
+    expects_image = (not is_failed) and bool(delivery_image_ids)
+    delivered_ok = (
+        session.last_run_sent_image
+        if expects_image
+        else (session.last_run_sent_visible_reply or session.last_run_sent_image)
+    )
+    if delivered_ok:
         mark_root_delivered(root_id)
     note_delivery_followup_if_sent(
         session,
@@ -1175,7 +1279,7 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     root, children = await kanban.get_task_tree(root_task_id)
     if root is None:
         return
-    if root.status in ("completed", "failed", "cancelled"):
+    if root.status in ("completed", "failed", "cancelled", "paused"):
         return
     if root.recurring_trigger and root.recurring_status == RecurringStatus.ARMED:
         logger.debug(
@@ -1201,7 +1305,7 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
         return
 
     # 先把"依赖已满足、可以 arm"的周期子任务模板挂到 APScheduler—— 这一步对一棵新树第一次 kick 时把 init
-    await _maybe_arm_recurring_subtasks(root, children)
+    await _maybe_arm_recurring_subtasks(root.id)
 
     ready = kanban.get_ready_child_tasks(children, root_status=root.status)
     if not ready:
@@ -1217,38 +1321,33 @@ async def _execute_ready_tasks_detached(root_task_id: str) -> None:
     await _schedule_continuation(root_task_id, depth=0)
 
 
-async def _maybe_arm_recurring_subtasks(
-    root: AIAgentTask,
-    children: List[AIAgentTask],
-) -> None:
-    """对一棵任务树里所有"依赖已满足、待 arm"的周期子任务模板做一次 arm。
-
-    arm 等于"把模板挂到 APScheduler + 数据库写 recurring_status='armed'"。arm 失败
-    时模板自动转 disarmed，避免阻塞下游。本函数在 ``execute_ready_tasks`` 入口
-    调用，效果是：
-    - 新树第一次 kick：init 子任务派出 + 周期子任务 arm 等到点 fire；
-    - 上游 init 完成后再 kick：刚解锁依赖的周期子任务跟着 arm；
-    - 重复 kick：已 armed 的模板被 ``get_pending_recurring_templates_ready_to_arm``
-      过滤（要求 recurring_status 为空），所以幂等。
-    """
-    ready_templates = kanban.get_pending_recurring_templates_ready_to_arm(children, root_status=root.status)
-    for tpl in ready_templates:
-        try:
-            ok, msg = await kanban.arm_recurring_subtask(tpl, tpl.recurring_trigger or "")
-            if not ok:
-                logger.warning(t("log.ai.kanban_arm_recurring_subtask_fail", p0=tpl.id, p1=root.id, msg=msg))
-        except Exception as e:
-            logger.exception(t("log.ai.kanban_arming_recurring_subtask_fail", p0=tpl.id, p1=root.id, e=e))
+async def _maybe_arm_recurring_subtasks(root_task_id: str) -> None:
+    """持根刷新锁重读最新状态并 arm 依赖已满足的周期子任务模板，防与暂停竞态。"""
+    async with kanban.get_root_refresh_lock(root_task_id):
+        fresh_root, fresh_children = await kanban.get_task_tree(root_task_id)
+        if fresh_root is None:
+            return
+        ready_templates = kanban.get_pending_recurring_templates_ready_to_arm(
+            fresh_children,
+            root_status=fresh_root.status,
+        )
+        for tpl in ready_templates:
+            try:
+                ok, msg = await kanban.arm_recurring_subtask(tpl, tpl.recurring_trigger or "")
+                if not ok:
+                    logger.warning(t("log.ai.kanban_arm_recurring_subtask_fail", p0=tpl.id, p1=fresh_root.id, msg=msg))
+            except Exception as e:
+                logger.exception(t("log.ai.kanban_arming_recurring_subtask_fail", p0=tpl.id, p1=fresh_root.id, e=e))
 
 
 async def _schedule_continuation(root_task_id: str, depth: int) -> None:
     if depth >= 4:
         return
     root, children = await kanban.get_task_tree(root_task_id)
-    if root is None or root.status in ("completed", "failed", "cancelled"):
+    if root is None or root.status in ("completed", "failed", "cancelled", "paused"):
         return
     # 上游子任务刚完成可能解锁周期子任务的依赖 → 再 arm 一遍
-    await _maybe_arm_recurring_subtasks(root, children)
+    await _maybe_arm_recurring_subtasks(root.id)
     new_ready = kanban.get_ready_child_tasks(children, root_status=root.status)
     if not new_ready:
         return

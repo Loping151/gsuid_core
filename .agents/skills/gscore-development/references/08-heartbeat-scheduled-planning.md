@@ -112,8 +112,7 @@ MIN_INTERVAL_SECONDS = 300        # 循环最小间隔 5 分钟
 
 ### 执行器与重启恢复
 
-`execute_scheduled_task(task_id)`：读 DB → 建 Event → `get_ai_session(ev)` 加载 persona →
-`session.run()` 执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
+`execute_scheduled_task(task_id)`：读 DB → 建 Event → 派中性子代理 `ScheduledTask_Exec`（`max_iterations=16`、`wall_clock_budget=180s`，接入 `ToolCircuitBreaker` 连错按工具名硬熔断并保留 `state_*` 通道）执行 → 按类型更新状态（循环则 +`current_executions`、重算 `next_run_time`、
 重注册）→ 记 `record_trigger("scheduled")` → 推送结果（出站正文不附带内部 `task_id` 尾注，
 `task_id` 留存在 `extra_metadata`（`source_label` / `trigger_reason`）与主会话同步历史；
 群内 `once` 任务若正文中没有可解析的 `<@数字ID>`，前置称呼闸门与推送均自动以
@@ -171,9 +170,7 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 每轮对话由 `planning.context.build_task_context` 注入活跃**根任务**摘要（不含子任务，避免顶层
 概览被污染）。
 
-> **没有定时器**：Kanban 纯事件驱动。需要"明天 6 点触发""每天复盘"等时间条件，用
-> `add_once_task`/`add_interval_task` 在那个时刻把主人格唤醒，再视情况 `register_kanban_task`；
-> **不要把时间塞进子任务字段**。
+> **周期模板与暂停/恢复约束（根级 + 子任务级）**：Kanban 支持根级与子任务级 `recurring_trigger`（`planning/recurring.py` 桥接 APScheduler）以及子任务 `not_before`。暂停、恢复、终结与周期触发统一在 `get_root_refresh_lock` 下串行（覆盖 `pause_task_tree` / `resume_task_tree` / `pause_task` / `resume_task` / `fail_task_tree` / `_fire_template` / `clone_subtask_for_fire` / `_maybe_arm_recurring_subtasks` / `refresh_root_status`）：暂停时在单事务内把根级与子任务级活跃周期模板置为 `status="paused"` + `recurring_status="paused"`、在途周期克隆实例标 `cancelled`、普通待跑节点置 `paused` 并摘除周期与 `not_before` job，已永久 `disarmed` 的模板不触碰、恢复时不复活；`refresh_root_status` 保留人工 `paused`、不把单子节点暂停升格为整树暂停，并在完结汇总时忽略永久 `disarmed` 周期模板与已取消周期实例；单子节点恢复在整树暂停时被拒。恢复时分别按 `arm_template` / `_resume_subtask_locked` 重挂未过期 `PAUSED` 模板及 `not_before`（过期模板转 `DISARMED`）。周期实例交付卡通过 `control/lines.py::recurring_delivery_root_line` 附带所属周期树句柄。此外 `state_set` / `state_append` / `state_delete` 拦截共享前缀 `RECORD_KEY_PREFIX`（`record:`），防止误覆写 `record_*` 集合底键。
 
 ### 能力代理（执行/表达分离）`ai_core/capability_agents/`
 
@@ -185,7 +182,7 @@ current_task；引用类工具用自然语言句柄（`resolver.resolve_task_ref
 > `create_subagent(agent_profile=...)` 走 `_dispatch_via_kanban` 建**叶子根**、`kick_root` 后
 > **立刻返回 deferred ack**，主 session 放锁，群里其他人可以继续说话或再委派。结论只走
 > `_wake_main_agent_for_delivery` 回灌主人格，由主人格转述/发图。执行体把 leaf-root 登进
-> `_rt.interactive_relay_roots` + `_rt.deferred_main_delivery_roots`；终态时消费 deferred 才唤醒，内联或出站已认领（`claim_inline_delivery`）则自动拦截回灌防双发。`create_by` 为 TEST 时同步等到终态，因为该入口等不到回灌。
+> `_rt.interactive_relay_roots` + `_rt.deferred_main_delivery_roots`；终态时消费 deferred 才唤醒，内联或出站已认领（`claim_inline_delivery`）则自动拦截回灌防双发。`create_by` 为 TEST，或 `run(sync_delegation=True)`（`chat_with_history` / `eval_inbox` 等无回灌通道的同步 HTTP 入口）时同步等到终态（90s）；超时返回「勿承诺稍后补发」的提示，不走 deferred。
 > 回灌帧带发起人。任何轮次发 `res_` 都跟当前 `ev.user_id` 对发起人，对不上、没有说话人或没有发起人记录就拒发；
 > 模型传入的 `user_id` 不能改收件人。回灌轮仍把 C 端 @ 钉在 `ev.user_id`。本帧已有主图则禁止再委派；
 > 同一条任务根在 180 秒内第 2 次回灌禁止再委派。同一发起人的另一条任务各自回灌，次数不共用。没有主会话的兜底通知不算回灌次数。群/频道排队**不受** `STALE_CHAT_REQUEST_TTL`（8s）丢弃：
@@ -238,7 +235,8 @@ artifact 原文查回来，再用角色口吻转告主人。**严禁**自行 `we
 ### WebConsole 管理
 
 - `/api/ai/kanban/*`：5 列看板 / 详情 / 暂停 / 恢复 / 终止 / 审批 / 重派 / 评估触发（`webconsole/docs/35-kanban.md`）。
-- `/api/ai/artifacts/*` + `/api/ai/kanban/tasks/{id}/workspace/*`：Artifact Hub 与 Workspace 文件管理。
+- `/api/ai/artifacts/*` + `/api/ai/kanban/tasks/{id}/workspace/*`：Artifact Hub 与 Workspace 文件管理；支持按生成时间 / `artifact_kind` / `keyword` 与 `search_body=true` 检索。
+- `/api/ai/outputs/index-status`（纯内存进度轮询）+ `/api/ai/outputs/index-reconcile`（手动触发后台对账）：对应独立 FTS5 侧库 `data/ai_core/outputs_fts.db`（`planning/outputs_fts.py`，不占主库写闸门且兼容 MySQL/PG，通过 `register_live_sqlite_path` 接入活库热备与延迟还原）。
 - `/api/ai/capability-agents/*`：AgentNode CRUD（builtin/plugin/user/persona 四态，字段已 v2 化，`webconsole/docs/34-capability-agents.md`）。
 
 ## 8.4 自主行动（`ai_core/autonomy/`）
@@ -250,9 +248,9 @@ APScheduler 任务 `ai_autonomy_tick`，每 5 分钟最多挑一个到期人格�
 预算允许、距上一行审计已过 `autonomy_interval_minutes`（15–720，默认 45）再乘 0.8–1.2。
 表是空的时，首次延迟 10–20 分钟。这些门没过不写审计行。底片是空的则写一行休息，不打模型。
 
-一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
-→ 一次性 Agent（`create_by="Autonomy"`，工具表关闭，思考轮数用 `task_max_iterations`；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，不走私聊隐私过滤，底片外群仍拒读）
-→ 只认成功工具的事实 → 交付。没做成事、或动力是休息，只记审计。
+一轮四段：观察底片（好感达到 `autonomy_care_min_zone` 的用户，当前活跃 bot 域有发言或好感记录的主人始终留下；末条发言已为 Bot 自身的静默群自动跳过防独白；底片预算 3600 字，活跃弧与冷却话题排在群近况之前防截断；话题疲劳按子串或非虚词二字片段归并防换词绕过）
+→ 一次性 Agent（`create_by="Autonomy"`，白名单禁用 `create_subagent`，思考轮数上限 8 轮 / 180s 并接入 `ToolCircuitBreaker` 连错熔断；调用 `read_chat_history` 读本轮 `allowed_groups` 时走群全量视角，空查询默认返回近期尾窗，底片外群仍拒读）
+→ 只认成功工具的事实 → 交付与手账落盘（只要命中单群 pin 或单群步骤结构化参数，笔记回写 `group:{gid}` 且手账写入对应群分片，严禁落入全局 `self.md`；`journal/manager.py` 与 `cognition/facade.py` 在读与检两端均二次拦截 `self.md` 中指向他群的条目）。没做成事、或动力是休息，只记审计。
 
 交付三条：亲近或主人且对方没在说话，立刻把摘要发出去；熟人、配额满或对方正忙，挂到下次开口
 （4 小时，和定时任务的 300 秒合并槽分开）；自我探索只挂槽，不立刻发。模型点名的群或用户不在

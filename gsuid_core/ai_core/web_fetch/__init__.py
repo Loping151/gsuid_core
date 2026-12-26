@@ -2,11 +2,12 @@
 Web Fetch 模块
 
 提供网页内容抓取并转换为文本格式的功能。
-支持 Jina、DeepSeek、Exa Contents、AnySearch Extract、Keenable 与本机 aiohttp 等多源提供方。
+支持 Jina、DeepSeek、Exa Contents、AnySearch Extract、Keenable、Parallel、SpecStream、TinyFish
+与本机 aiohttp 等多源提供方。
 
 注意：不同提供方返回的文本格式有所差异：
-- Jina Reader、Keenable Fetch 与 local 模式返回结构化的 Markdown 文本；
-- Exa Contents、AnySearch Extract 或 DeepSeek 抓取返回经过服务端清洗提取的网页正文文本，
+- Jina Reader、Keenable Fetch、Parallel MCP、TinyFetch 与 local 模式返回结构化的 Markdown 文本；
+- Exa Contents、AnySearch Extract、SpecStream Extract 或 DeepSeek 抓取返回经过服务端清洗提取的网页正文文本，
   并不一定包含 Markdown 标记（如二级标题、超链接等）。
 调用方应按网页文本处理，勿强假设其包含 Markdown 语法结构。
 
@@ -17,11 +18,9 @@ Web Fetch 模块
 from __future__ import annotations
 
 import json
-import random
 import asyncio
 import itertools
 import threading
-from typing import Any, Dict, List, Tuple, Optional
 from urllib.parse import urljoin
 from urllib.request import getproxies
 
@@ -32,6 +31,19 @@ from markdownify import markdownify as md
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
+from gsuid_core.ai_core.web_http import (
+    as_int,
+    key_pool,
+    clamp_int,
+    as_str_dict,
+    timeout_sec as _provider_timeout_sec,
+    rotate_chain as _rotate_provider_chain,
+    run_key_pool_loop,
+    truncate_markdown,
+    normalize_lb_strategy,
+    resolve_optional_keys,
+)
 from gsuid_core.ai_core.configs.ai_config import (
     ai_config,
     jina_config,
@@ -45,7 +57,10 @@ from gsuid_core.ai_core.web_fetch.url_safety import (
 )
 from gsuid_core.ai_core.web_search.exa_search import exa_fetch_markdown
 from gsuid_core.ai_core.web_search.keenable_search import keenable_fetch_markdown
+from gsuid_core.ai_core.web_search.parallel_search import parallel_fetch_markdown
+from gsuid_core.ai_core.web_search.tinyfish_search import tinyfish_fetch_markdown
 from gsuid_core.ai_core.web_search.anysearch_search import anysearch_fetch_markdown
+from gsuid_core.ai_core.web_search.specstream_search import specstream_fetch_markdown
 
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -64,57 +79,34 @@ _balance_lock = threading.Lock()
 _balance_counter = itertools.count()
 
 
-def _cfg_data(key: str) -> Any:
+class _RetryableFetchError(Exception):
+    """内部可换 Key 重试错误（429 / 401 / 403 / 空正文），不触发网络错误 warning。"""
+
+
+def _cfg_data(key: str) -> object:
     """读 web_fetch_config 项的 data。"""
     return web_fetch_config.get_config(key).data
 
 
-def _as_int(value: Any, default: int) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        return default
-    if isinstance(value, int):
-        return value
-    if isinstance(value, str) and value.strip():
-        return int(value)
-    if isinstance(value, float):
-        return int(value)
-    return default
-
-
 def _resolve_runtime_settings(
-    timeout: Optional[int],
-    max_length: Optional[int],
-) -> Tuple[int, int, int, Dict[str, str], Optional[str], bool]:
+    timeout: int | None,
+    max_length: int | None,
+) -> tuple[int, int, int, dict[str, str], str | None, bool]:
     """合并调用参数与配置文件，返回运行时抓取参数。
 
     Returns:
         (timeout_sec, max_md_chars, max_download_bytes, headers, proxy, trust_env)
     """
-    try:
-        timeout_sec = _as_int(
-            timeout if timeout is not None else _cfg_data("timeout"),
-            DEFAULT_TIMEOUT,
-        )
-    except (TypeError, ValueError):
-        timeout_sec = DEFAULT_TIMEOUT
-    timeout_sec = max(1, min(timeout_sec, 300))
-
-    try:
-        max_md = _as_int(
-            max_length if max_length is not None else _cfg_data("max_content_length"),
-            MAX_CONTENT_LENGTH,
-        )
-    except (TypeError, ValueError):
-        max_md = MAX_CONTENT_LENGTH
-    max_md = max(1000, max_md)
-
-    try:
-        max_mb = _as_int(_cfg_data("max_download_mb"), 5)
-    except (TypeError, ValueError):
-        max_mb = 5
-    max_mb = max(1, min(max_mb, 50))
+    timeout_sec = clamp_int(
+        as_int(timeout if timeout is not None else _cfg_data("timeout"), DEFAULT_TIMEOUT),
+        1,
+        300,
+    )
+    max_md = max(
+        1000,
+        as_int(max_length if max_length is not None else _cfg_data("max_content_length"), MAX_CONTENT_LENGTH),
+    )
+    max_mb = clamp_int(as_int(_cfg_data("max_download_mb"), 5), 1, 50)
     max_dl = max_mb * 1024 * 1024
 
     ua = str(_cfg_data("user_agent") or _DEFAULT_UA).strip() or _DEFAULT_UA
@@ -126,7 +118,7 @@ def _resolve_runtime_settings(
     }
 
     proxy_raw = str(_cfg_data("proxy") or "").strip()
-    proxy: Optional[str] = proxy_raw or None
+    proxy: str | None = proxy_raw or None
 
     trust_env_raw = _cfg_data("trust_env")
     if isinstance(trust_env_raw, str):
@@ -139,7 +131,7 @@ def _resolve_runtime_settings(
     return timeout_sec, max_md, max_dl, headers, proxy, trust_env
 
 
-def _normalize_fetch_provider(raw: Any) -> str:
+def _normalize_fetch_provider(raw: object) -> str:
     s = str(raw or "Jina").strip()
     lowered = s.lower()
     if lowered in ("jina", "r.jina.ai", "reader") or s == "Jina":
@@ -154,37 +146,31 @@ def _normalize_fetch_provider(raw: Any) -> str:
         return "AnySearch"
     if lowered == "keenable" or s == "Keenable":
         return "Keenable"
+    if lowered == "parallel" or s == "Parallel":
+        return "Parallel"
+    if lowered == "specstream" or s == "SpecStream":
+        return "SpecStream"
+    if lowered == "tinyfish" or s == "TinyFish":
+        return "TinyFish"
     return "Jina"
 
 
 def _webfetch_provider() -> str:
-    """主用源：local | Jina | DeepSeek | Exa | AnySearch | Keenable；控制台热改，无需重启。默认 Jina。"""
+    """主用源：local/Jina/DeepSeek/Exa/AnySearch/Keenable/Parallel/SpecStream/TinyFish；热改无需重启。"""
     raw = ai_config.get_config("webfetch_provider", "Jina").data
     return _normalize_fetch_provider(raw)
 
 
 def _webfetch_lb_strategy() -> str:
     """none | error_switch | auto_balance。"""
-    raw = ai_config.get_config("webfetch_lb_strategy", "error_switch").data
-    s = str(raw or "error_switch").strip().lower()
-    if s in ("none", "error_switch", "auto_balance"):
-        return s
-    mapping = {
-        "无": "none",
-        "错误切换": "error_switch",
-        "自动分流": "auto_balance",
-        "failover": "error_switch",
-        "round_robin": "auto_balance",
-        "rr": "auto_balance",
-    }
-    return mapping[s] if s in mapping else "error_switch"
+    return normalize_lb_strategy(ai_config.get_config("webfetch_lb_strategy", "error_switch").data)
 
 
-def _webfetch_fallback_order() -> List[str]:
+def _webfetch_fallback_order() -> list[str]:
     """备用源列表；未配置/空列表时默认 local。"""
     raw = ai_config.get_config("webfetch_fallback_order").data
     if isinstance(raw, list) and raw:
-        out: List[str] = []
+        out: list[str] = []
         for item in raw:
             p = _normalize_fetch_provider(item)
             if p not in out:
@@ -193,38 +179,20 @@ def _webfetch_fallback_order() -> List[str]:
     return ["local"]
 
 
-def _build_fetch_chain() -> List[str]:
+def _build_fetch_chain() -> list[str]:
     primary = _webfetch_provider()
     strategy = _webfetch_lb_strategy()
     if strategy == "none":
         return [primary]
-    chain: List[str] = [primary]
+    chain: list[str] = [primary]
     for name in _webfetch_fallback_order():
         if name != primary and name not in chain:
             chain.append(name)
     return chain
 
 
-def _rotate_chain(chain: List[str]) -> List[str]:
-    if len(chain) <= 1:
-        return chain
-    with _balance_lock:
-        start = next(_balance_counter) % len(chain)
-    return chain[start:] + chain[:start]
-
-
-def _jina_api_keys() -> list[Optional[str]]:
-    raw_keys = jina_config.get_config("api_key").data
-    api_keys: list[str] = []
-    if isinstance(raw_keys, list):
-        api_keys = [k for k in raw_keys if isinstance(k, str) and k]
-    elif isinstance(raw_keys, str) and raw_keys:
-        api_keys = [raw_keys]
-    # 无 Key 也允许匿名请求
-    keys_to_try: list[Optional[str]] = list(api_keys) if api_keys else [None]
-    if len(keys_to_try) > 1:
-        random.shuffle(keys_to_try)
-    return keys_to_try
+def _rotate_chain(chain: list[str]) -> list[str]:
+    return _rotate_provider_chain(chain, _balance_lock, _balance_counter)
 
 
 async def _fetch_via_jina(url: str, max_md: int) -> str:
@@ -232,26 +200,14 @@ async def _fetch_via_jina(url: str, max_md: int) -> str:
     base = str(jina_config.get_config("reader_base_url").data or "https://r.jina.ai").strip().rstrip("/")
     if not base:
         base = "https://r.jina.ai"
-    try:
-        timeout_sec = max(5, min(180, _as_int(jina_config.get_config("timeout").data, 30)))
-    except (TypeError, ValueError):
-        timeout_sec = 30
-
-    keys_to_try = _jina_api_keys()
-    auth_mode = "with_api_key" if any(keys_to_try) else "anonymous"
-    logger.info(
-        t(
-            "log.ai.webfetch_start",
-            provider="Jina",
-            url=url,
-            detail=f"endpoint={base} auth={auth_mode}",
-        )
-    )
+    timeout_s = _provider_timeout_sec(jina_config, default=30, low=5, high=180)
+    api_keys = resolve_optional_keys(jina_config, provider="Jina", error_cls=ValueError)
+    auth_mode = "with_api_key" if api_keys else "anonymous"
+    logger.info(t("log.ai.webfetch_start", provider="Jina", url=url, detail=f"endpoint={base} auth={auth_mode}"))
 
     target = f"{base}/{url}"
-    last_err: Optional[Exception] = None
 
-    for api_key in keys_to_try:
+    async def _run(api_key: str) -> str:
         headers = {
             "Accept": "text/markdown, text/plain, */*",
             "X-Return-Format": "markdown",
@@ -259,143 +215,102 @@ async def _fetch_via_jina(url: str, max_md: int) -> str:
         }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as session:
+            async with session.get(target, headers=headers) as resp:
+                body = await resp.text()
+                if resp.status == 429:
+                    raise _RetryableFetchError(f"Jina rate limit 429: {body[:200]}")
+                if resp.status in (401, 403) and api_key:
+                    raise _RetryableFetchError(f"Jina auth {resp.status}: {body[:200]}")
+                if resp.status >= 400:
+                    raise ValueError(t("Jina 抓取失败，状态码: {p0}，URL: {url}", p0=resp.status, url=url))
+                result = (body or "").strip()
+                if not result:
+                    raise _RetryableFetchError(t("抓取结果为空，切换下一源"))
+                result = truncate_markdown(result, max_md)
+                logger.info(t("log.ai.webfetch_jina_ok", url=url, p0=len(result)))
+                return result
 
-        try:
-            client_timeout = aiohttp.ClientTimeout(total=timeout_sec)
-            async with aiohttp.ClientSession(timeout=client_timeout) as session:
-                async with session.get(target, headers=headers) as resp:
-                    body = await resp.text()
-                    if resp.status == 429:
-                        last_err = ValueError(f"Jina rate limit 429: {body[:200]}")
-                        continue
-                    if resp.status in (401, 403) and api_key:
-                        last_err = ValueError(f"Jina auth {resp.status}: {body[:200]}")
-                        continue
-                    if resp.status >= 400:
-                        raise ValueError(
-                            t(
-                                "Jina 抓取失败，状态码: {p0}，URL: {url}",
-                                p0=resp.status,
-                                url=url,
-                            )
-                        )
-                    result = (body or "").strip()
-                    if not result:
-                        last_err = ValueError(t("抓取结果为空，切换下一源"))
-                        continue
-                    if len(result) > max_md:
-                        result = result[:max_md] + "\n\n...(内容已截断)"
-                    logger.info(t("log.ai.webfetch_jina_ok", url=url, p0=len(result)))
-                    return result
-        except ValueError:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-            last_err = e
-            logger.warning(t("log.ai.webfetch_jina_try_fail", url=url, e=e))
-            continue
+    def _on_retry(_key: str, exc: Exception, _left: int) -> None:
+        if not isinstance(exc, _RetryableFetchError):
+            logger.warning(t("log.ai.webfetch_jina_try_fail", url=url, e=exc))
 
-    if last_err is not None:
-        raise ValueError(t("Jina 抓取失败: {e}", e=last_err)) from last_err
-    raise ValueError(t("Jina 抓取失败: empty response"))
-
-
-def _deepseek_api_keys() -> list[str]:
-    raw_keys = deepseek_config.get_config("api_key").data
-    if isinstance(raw_keys, list):
-        return [k for k in raw_keys if isinstance(k, str) and k]
-    if isinstance(raw_keys, str) and raw_keys:
-        return [raw_keys]
-    return []
+    return await run_key_pool_loop(
+        api_key_pool=api_keys,
+        request_fn=_run,
+        allow_anonymous=True,
+        passthrough_errors=(ValueError,),
+        retry_errors=(_RetryableFetchError, aiohttp.ClientError, asyncio.TimeoutError, OSError),
+        on_retry=_on_retry,
+        all_failed_factory=lambda last: ValueError(
+            t("Jina 抓取失败: {e}", e=last) if last is not None else t("Jina 抓取失败: empty response")
+        ),
+    )
 
 
 async def _fetch_via_deepseek(url: str, max_md: int) -> str:
     """经 DeepSeek 官方 Fetch 接口抓取并返回 Markdown。"""
     raw_base = deepseek_config.get_config("fetch_base_url").data
-    base = str(raw_base or "https://api.deepseek.com/v1/tools/fetch").strip()
-    if not base:
-        base = "https://api.deepseek.com/v1/tools/fetch"
-    try:
-        timeout_sec = max(5, min(180, _as_int(deepseek_config.get_config("timeout").data, 30)))
-    except (TypeError, ValueError):
-        timeout_sec = 30
-
-    api_keys = _deepseek_api_keys()
+    base = (
+        str(raw_base or "https://api.deepseek.com/v1/tools/fetch").strip() or "https://api.deepseek.com/v1/tools/fetch"
+    )
+    timeout_s = _provider_timeout_sec(deepseek_config, default=30, low=5, high=180)
+    api_keys = key_pool(deepseek_config)
     if not api_keys:
         raise ValueError(t("DeepSeek 抓取失败: {e}", e="API Key 未配置"))
 
-    keys_to_try = list(api_keys)
-    if len(keys_to_try) > 1:
-        random.shuffle(keys_to_try)
+    logger.info(t("log.ai.webfetch_start", provider="DeepSeek", url=url, detail=f"endpoint={base} auth=with_api_key"))
 
-    logger.info(
-        t(
-            "log.ai.webfetch_start",
-            provider="DeepSeek",
-            url=url,
-            detail=f"endpoint={base} auth=with_api_key",
-        )
-    )
-
-    last_err: Optional[Exception] = None
-    for api_key in keys_to_try:
+    async def _run(api_key: str) -> str:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "gsuid-core-deepseek-fetch/1.0",
             "Authorization": f"Bearer {api_key}",
         }
-        payload = {"url": url}
-        try:
-            client_timeout = aiohttp.ClientTimeout(total=timeout_sec)
-            async with aiohttp.ClientSession(timeout=client_timeout) as session:
-                async with session.post(base, json=payload, headers=headers) as resp:
-                    body = await resp.text()
-                    if resp.status == 429:
-                        last_err = ValueError(f"DeepSeek rate limit 429: {body[:200]}")
-                        continue
-                    if resp.status in (401, 403):
-                        last_err = ValueError(f"DeepSeek auth {resp.status}: {body[:200]}")
-                        continue
-                    if resp.status >= 400:
-                        raise ValueError(
-                            t(
-                                "DeepSeek 抓取失败，状态码: {p0}，URL: {url}",
-                                p0=resp.status,
-                                url=url,
-                            )
-                        )
-                    try:
-                        data = json.loads(body) if body else {}
-                    except json.JSONDecodeError as err:
-                        raise ValueError(t("DeepSeek 抓取失败: {e}", e="invalid JSON")) from err
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout_s)) as session:
+            async with session.post(base, json={"url": url}, headers=headers) as resp:
+                body = await resp.text()
+                if resp.status == 429:
+                    raise _RetryableFetchError(f"DeepSeek rate limit 429: {body[:200]}")
+                if resp.status in (401, 403):
+                    raise _RetryableFetchError(f"DeepSeek auth {resp.status}: {body[:200]}")
+                if resp.status >= 400:
+                    raise ValueError(t("DeepSeek 抓取失败，状态码: {p0}，URL: {url}", p0=resp.status, url=url))
+                try:
+                    data: object = json.loads(body) if body else {}
+                except json.JSONDecodeError as err:
+                    raise ValueError(t("DeepSeek 抓取失败: {e}", e="invalid JSON")) from err
 
-                    result = ""
-                    if isinstance(data, dict):
-                        content_val = data.get("content")
-                        if isinstance(content_val, str) and content_val.strip():
-                            result = content_val.strip()
-                        elif "title" in data:
-                            title_val = data.get("title")
-                            if isinstance(title_val, str) and title_val.strip():
-                                result = f"# {title_val.strip()}"
+                result = ""
+                mapped = as_str_dict(data)
+                if mapped is not None:
+                    content_val = mapped["content"] if "content" in mapped else None
+                    if isinstance(content_val, str) and content_val.strip():
+                        result = content_val.strip()
+                    elif "title" in mapped and isinstance(mapped["title"], str) and mapped["title"].strip():
+                        result = f"# {mapped['title'].strip()}"
 
-                    if not result:
-                        last_err = ValueError(t("抓取结果为空，切换下一源"))
-                        continue
-                    if len(result) > max_md:
-                        result = result[:max_md] + "\n\n...(内容已截断)"
-                    logger.info(t("log.ai.webfetch_deepseek_ok", url=url, p0=len(result)))
-                    return result
-        except ValueError:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as e:
-            last_err = e
-            logger.warning(t("log.ai.webfetch_deepseek_try_fail", url=url, e=e))
-            continue
+                if not result:
+                    raise _RetryableFetchError(t("抓取结果为空，切换下一源"))
+                result = truncate_markdown(result, max_md)
+                logger.info(t("log.ai.webfetch_deepseek_ok", url=url, p0=len(result)))
+                return result
 
-    if last_err is not None:
-        raise ValueError(t("DeepSeek 抓取失败: {e}", e=last_err)) from last_err
-    raise ValueError(t("DeepSeek 抓取失败: empty response"))
+    def _on_retry(_key: str, exc: Exception, _left: int) -> None:
+        if not isinstance(exc, _RetryableFetchError):
+            logger.warning(t("log.ai.webfetch_deepseek_try_fail", url=url, e=exc))
+
+    return await run_key_pool_loop(
+        api_key_pool=api_keys,
+        request_fn=_run,
+        passthrough_errors=(ValueError,),
+        retry_errors=(_RetryableFetchError, aiohttp.ClientError, asyncio.TimeoutError, OSError),
+        on_retry=_on_retry,
+        all_failed_factory=lambda last: ValueError(
+            t("DeepSeek 抓取失败: {e}", e=last) if last is not None else t("DeepSeek 抓取失败: empty response")
+        ),
+    )
 
 
 def _html_to_markdown(html_content: str, url: str) -> str:
@@ -453,7 +368,7 @@ def _html_to_markdown(html_content: str, url: str) -> str:
     return "\n".join(cleaned_lines).strip()
 
 
-def _uses_proxy(proxy: Optional[str], trust_env: bool) -> bool:
+def _uses_proxy(proxy: str | None, trust_env: bool) -> bool:
     if proxy:
         return True
     if not trust_env:
@@ -464,8 +379,8 @@ def _uses_proxy(proxy: Optional[str], trust_env: bool) -> bool:
 
 async def _fetch_via_local(
     url: str,
-    timeout: Optional[int] = None,
-    max_length: Optional[int] = None,
+    timeout: int | None = None,
+    max_length: int | None = None,
 ) -> str:
     """本机 aiohttp 直连 + HTML→Markdown。"""
     await validate_public_url_dns(url)
@@ -491,6 +406,8 @@ async def _fetch_via_local(
             sock_read=timeout_sec,
         )
         current_url = url
+        is_json_body = False
+        html_content = ""
         # 直连模式在建连解析器内校验 IP 消除 DNS 重绑定 TOCTOU；显式或环境代理可能位于本机域名
         connector = aiohttp.TCPConnector(resolver=PublicOnlyResolver()) if not _uses_proxy(proxy, trust_env) else None
         try:
@@ -504,7 +421,7 @@ async def _fetch_via_local(
                 for _hop in range(6):
                     async with session.get(current_url, proxy=proxy, allow_redirects=False) as response:
                         if response.status in (301, 302, 303, 307, 308):
-                            loc = response.headers.get("Location")
+                            loc = response.headers["Location"] if "Location" in response.headers else None
                             if not loc:
                                 raise ValueError(
                                     t("请求失败，状态码: {p0}，URL: {url}", p0=response.status, url=current_url)
@@ -519,7 +436,8 @@ async def _fetch_via_local(
                             )
 
                         content_type = response.content_type or ""
-                        if "text" not in content_type and "html" not in content_type:
+                        is_json_body = "json" in content_type.lower()
+                        if "text" not in content_type and "html" not in content_type and not is_json_body:
                             raise ValueError(
                                 t(
                                     "不支持的内容类型: {content_type}，仅支持 HTML/文本页面",
@@ -527,7 +445,7 @@ async def _fetch_via_local(
                                 )
                             )
 
-                        cl_hdr = response.headers.get("Content-Length")
+                        cl_hdr = response.headers["Content-Length"] if "Content-Length" in response.headers else None
                         if cl_hdr is not None and cl_hdr.isdigit() and int(cl_hdr) > max_dl:
                             raise ValueError(
                                 t(
@@ -566,13 +484,16 @@ async def _fetch_via_local(
         logger.error(t("log.ai.webfetch_network_request_url_fail", url=url, e=e))
         raise ValueError(t("网络请求失败: {e}", e=e)) from e
 
-    result = _html_to_markdown(html_content, url)
+    if _looks_like_json_body(is_json_body, html_content):
+        result = html_content.strip()
+    else:
+        result = _html_to_markdown(html_content, url)
     if not result:
         raise ValueError(t("抓取结果为空，切换下一源"))
 
     if len(result) > max_md:
         original_len = len(result)
-        result = result[:max_md] + "\n\n...(内容已截断)"
+        result = truncate_markdown(result, max_md)
         logger.warning(
             t(
                 "log.ai.webfetch_content_long_truncated",
@@ -586,11 +507,25 @@ async def _fetch_via_local(
     return result
 
 
+def _looks_like_json_body(is_json_ct: bool, body: str) -> bool:
+    """仅 Content-Type 声明 JSON 或正文通过 json.loads 校验时跳过 HTML 转 Markdown。"""
+    if is_json_ct:
+        return True
+    s = body.strip()
+    if not ((s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]"))):
+        return False
+    try:
+        json.loads(s)
+    except ValueError:
+        return False
+    return True
+
+
 async def _invoke_fetch_provider(
     provider: str,
     url: str,
-    timeout: Optional[int],
-    max_length: Optional[int],
+    timeout: int | None,
+    max_length: int | None,
     max_md: int,
 ) -> str:
     if provider == "Jina":
@@ -603,19 +538,25 @@ async def _invoke_fetch_provider(
         return await anysearch_fetch_markdown(url, max_md)
     if provider == "Keenable":
         return await keenable_fetch_markdown(url, max_md)
+    if provider == "Parallel":
+        return await parallel_fetch_markdown(url, max_md)
+    if provider == "SpecStream":
+        return await specstream_fetch_markdown(url, max_md)
+    if provider == "TinyFish":
+        return await tinyfish_fetch_markdown(url, max_md)
     return await _fetch_via_local(url, timeout=timeout, max_length=max_length)
 
 
 async def fetch_webpage_as_markdown(
     url: str,
-    timeout: Optional[int] = None,
-    max_length: Optional[int] = None,
+    timeout: int | None = None,
+    max_length: int | None = None,
 ) -> str:
     """
     抓取指定 URL 的网页内容并转换为文本格式。
 
-    按 ``webfetch_provider`` + ``webfetch_lb_strategy`` 在 Jina / DeepSeek / Exa / AnySearch / Keenable / local
-    间切换或分流。配置热读，控制台修改后无需重启。
+    按 ``webfetch_provider`` + ``webfetch_lb_strategy`` 在 Jina / DeepSeek / Exa / AnySearch /
+    Keenable / Parallel / SpecStream / TinyFish / local 间切换或分流。配置热读，控制台修改后无需重启。
 
     注意：
         Jina 与 local 模式输出 Markdown 格式；Exa Contents、AnySearch Extract 与 DeepSeek
@@ -632,6 +573,7 @@ async def fetch_webpage_as_markdown(
     Raises:
         ValueError: URL 无效、响应异常、网络/超时失败
     """
+    require_ai_enabled("web_fetch")
     validate_public_url_syntax(url)
 
     _, max_md, _, _, _, _ = _resolve_runtime_settings(timeout, max_length)
@@ -643,6 +585,7 @@ async def fetch_webpage_as_markdown(
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_fetch")
         try:
             result = await _invoke_fetch_provider(provider, url, timeout, max_length, max_md)
             if not result.strip():

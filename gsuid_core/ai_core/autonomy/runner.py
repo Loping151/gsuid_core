@@ -1,5 +1,6 @@
 """阶段二：一次无状态的行动。会话不复用，工具表在进模型前收口。"""
 
+import json
 import time
 import uuid
 import asyncio
@@ -42,6 +43,8 @@ AUTONOMY_SYSTEM_GUIDE = """\
   要在这个群里点名对方时，再传 user_id。系统会在这条群消息里 @ 对方。
   一次自主行动只成功发送 1 条。配额或冷静期拦住时，用 artifact_put 把结果记成笔记。
 - 主动发信说明：
+  自主行动的 send_message_by_ai 仅发纯文字短句，不支持附带图片或文件；严禁在 text 里写 res_/img_/fil_ 句柄，
+  也不要发「图做好了发群里」这类没带图的空话。
   调 send_message_by_ai 时，在 text 里写清你想聊的核心念头与关键依据即可（不要自编「刚才看到群里在聊…」
   「我去翻了下资料…」这类套话，也不要塞入多条数值/词条清单或空口承诺后续补发图）；
   框架的发声层会自动按你的人格口吻润色成简短自然的话发出，若结合当下气氛突兀则自动保持沉默。
@@ -50,8 +53,9 @@ AUTONOMY_SYSTEM_GUIDE = """\
 - 私聊结尾禁止写「不用回我」「说完我就走了」「只是提醒一下」这类单向通知句。
 - 话题连续性与纪律：
   底片中的“上次琢磨的话题”是之前自主行动留下的记录，可以接着查一轮也可以放下换别的；
-  每个话题最多跟几轮，到了就收尾。
-  但需严格遵守：1. 线索必须与具体对象对应，严禁张冠李戴；2. 若最近已就该话题发过信且对方尚未回复，切勿重复发信打扰。
+  每个话题最多跟几轮，到了就收尾（收尾只需 artifact_put 存笔记并在文末总结，不必强行发群）。
+  但需严格遵守：1. 线索必须与原属群/具体对象严格对应，严禁跨群张冠李戴；若 read_chat_history 未在目标群核实到对应话题，
+  禁止仅凭模糊地名或摘要向该群发信；2. 若最近已就该话题发过信且对方尚未回复，切勿重复发信打扰。
 - 收尾不必圆满：查到了有意思的结论（found）、术语太绕或说法打架懒得再查（confused）、
   查着查着被旁边更有趣的东西带走（distracted）、发现自己原先猜错了（wrong_guess），都算正常结局。
 - 聊天记录查阅：可用 read_chat_history 搜索底片中群聊或私聊（如 session_id="group:123456"）的历史记录；
@@ -151,6 +155,56 @@ class AutonomyReport:
         self.sent_count = sent_count
 
 
+def _group_id_from_session_id(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if s.startswith("group:"):
+        return s[6:].strip()
+    if ":group:" in s:
+        return s.rsplit(":group:", 1)[1].strip()
+    return ""
+
+
+def parse_step_args_json(raw_args: str) -> dict[str, object] | None:
+    """解析 LLM 工具调用参数 JSON 对象（可能被截断，属 §1.1 不可信输入例外）。"""
+    text = raw_args.strip()
+    if not text:
+        return None
+    try:
+        parsed: object = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def extract_step_group_ids(tool_name: str, raw_args: str) -> tuple[str, ...]:
+    """从工具参数 JSON 中提取真实涉及的群号（对齐 read_chat_history/send_message_by_ai 签名）。"""
+    if tool_name not in ("read_chat_history", "send_message_by_ai"):
+        return ()
+    parsed = parse_step_args_json(raw_args)
+    if parsed is None:
+        return ()
+    found: list[str] = []
+    if tool_name == "read_chat_history":
+        gid = _group_id_from_session_id(parsed["session_id"] if "session_id" in parsed else None)
+        if gid:
+            found.append(gid)
+        return tuple(found)
+    raw_gid = parsed["group_id"] if "group_id" in parsed else None
+    if isinstance(raw_gid, str) and raw_gid.strip():
+        found.append(raw_gid.strip())
+        return tuple(found)
+    raw_ttype = parsed["target_type"] if "target_type" in parsed else None
+    ttype = raw_ttype.strip().lower() if isinstance(raw_ttype, str) else "group"
+    raw_uid = parsed["user_id"] if "user_id" in parsed else None
+    has_uid = isinstance(raw_uid, str) and bool(raw_uid.strip())
+    raw_tid = parsed["target_id"] if "target_id" in parsed else None
+    if ttype != "user" and not has_uid and isinstance(raw_tid, str) and raw_tid.strip():
+        found.append(raw_tid.strip())
+    return tuple(found)
+
+
 class TraceCollector:
     """把 ``tool`` 和随后的 ``tool_result`` 配成一步。"""
 
@@ -161,10 +215,12 @@ class TraceCollector:
     def observe(self, kind: str, text: str) -> None:
         if kind == "tool":
             name, _, args = text.partition("|")
+            tool_name = name.strip()
             step = AutonomyStepTrace(
                 step_index=len(self.steps),
-                tool_name=name.strip(),
+                tool_name=tool_name,
                 args_summary=args[:500],
+                target_group_ids=extract_step_group_ids(tool_name, args),
             )
             self.steps.append(step)
             bucket = list(self._waiting[name]) if name in self._waiting else []
@@ -196,7 +252,7 @@ async def run_autonomy_agent(
     def _on_trace(kind: TraceKind, text: str) -> None:
         collector.observe(kind, text)
 
-    # 思考轮走任务档 task_max_iterations（create_by=Autonomy）。
+    # 自主行动思考轮上限 8 轮 / 180s，避免无意义空转。
     session_id = f"autonomy:{digest.persona_name}:{uuid.uuid4()}"
     agent = GsCoreAIAgent(
         system_prompt=system_prompt,
@@ -207,6 +263,7 @@ async def run_autonomy_agent(
         task_level="high",
         session_id=session_id,
         dynamic_tools=True,
+        max_iterations=8,
         wall_clock_budget=180,
         on_trace=_on_trace,
     )

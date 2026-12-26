@@ -11,6 +11,7 @@ from pydantic_ai.exceptions import UsageLimitExceeded
 
 from gsuid_core.bot import Bot
 from gsuid_core.models import Event
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.tools import (
     ToolList,
 )
@@ -18,6 +19,7 @@ from gsuid_core.ai_core.agent_run.host import RunOnceHost
 from gsuid_core.ai_core.agent_run.state import (
     BUDGET_GATE_PASS,
     RunOnceState,
+    DeliveryGuardCarry,
 )
 from gsuid_core.ai_core.configs.ai_config import ai_config
 from gsuid_core.ai_core.configs.task_kinds import capability_agent_task_kind
@@ -42,6 +44,7 @@ class OrchestratorPhase:
         turn_graph: Optional[TurnGraph] = None,
         is_framework_injection: bool = False,
         injection_reason: str = "",
+        delivery_guard_carry: Optional[DeliveryGuardCarry] = None,
     ) -> object:
         """
         实际执行 Agent 运行的内部方法（单次尝试）
@@ -65,6 +68,8 @@ class OrchestratorPhase:
         """
         from gsuid_core.ai_core.statistics import statistics_manager
 
+        require_ai_enabled("agent_run")
+
         # 形参默认 False；配置默认 True。任一为 True 则抑制（控制台可改配置）。
         _suppress = suppress_intermediate_text or bool(ai_config.get_config("suppress_intermediate_text").data)
         _default_stats_type = (
@@ -87,8 +92,10 @@ class OrchestratorPhase:
             turn_graph=turn_graph,
             is_framework_injection=is_framework_injection,
             injection_reason=injection_reason,
+            delivery_guard_carry=delivery_guard_carry,
             outbound_stream=self._outbound_stream,
             stats_chat_type=self._stats_chat_type if self._stats_chat_type else _default_stats_type,
+            sync_delegation=self._sync_delegation,
         )
 
         # 1) 预算闸门（可早退；放行返回哨兵，尚未 install 墙钟 / scope token）

@@ -13,14 +13,15 @@ Web Search 公共 API 模块
 from __future__ import annotations
 
 import json
+import time
 import itertools
 import threading
-from typing import Any
 
 import httpx2
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import AIDisabledError, require_ai_enabled
 from gsuid_core.ai_core.mcp.utils import (
     is_mcp_provider,
     sanitize_mcp_text,
@@ -33,8 +34,12 @@ from gsuid_core.ai_core.configs.ai_config import (
     exa_config,
     tavily_config,
 )
-from gsuid_core.utils.plugins_config.gs_config import StringConfig
 
+from ..web_http import (
+    key_pool as _key_pool,
+    rotate_chain as _rotate_provider_chain,
+    normalize_lb_strategy as _normalize_lb_strategy,
+)
 from .date_utils import normalize_published_date
 from .exa_search import exa_search
 from .jina_search import jina_search, jina_search_configured
@@ -44,6 +49,7 @@ from .tavily_search import (
 )
 from .deepseek_search import deepseek_search, deepseek_search_configured
 from .keenable_search import keenable_search, keenable_search_configured
+from .tinyfish_search import tinyfish_search, tinyfish_search_configured
 from .anysearch_search import anysearch_search, anysearch_search_configured
 from .firecrawl_search import firecrawl_search, firecrawl_search_configured
 from .specstream_search import specstream_search, specstream_search_configured
@@ -53,6 +59,51 @@ _MAX_MCP_RAW_CHARS = 4000
 
 _balance_lock = threading.Lock()
 _balance_counter = itertools.count()
+_PROVIDER_COOLDOWN_LOCK = threading.Lock()
+_PROVIDER_FAILS: dict[str, tuple[int, float]] = {}
+_PROVIDER_FAIL_THRESHOLD = 3
+_PROVIDER_COOLDOWN_SEC = 300.0
+
+
+def _is_provider_cooled(provider: str) -> bool:
+    now = time.monotonic()
+    with _PROVIDER_COOLDOWN_LOCK:
+        entry = _PROVIDER_FAILS[provider] if provider in _PROVIDER_FAILS else None
+        if entry is None:
+            return False
+        fails, until = entry
+        if fails < _PROVIDER_FAIL_THRESHOLD:
+            return False
+        if now >= until:
+            del _PROVIDER_FAILS[provider]
+            return False
+        return True
+
+
+def _note_provider_ok(provider: str) -> None:
+    with _PROVIDER_COOLDOWN_LOCK:
+        if provider in _PROVIDER_FAILS:
+            del _PROVIDER_FAILS[provider]
+
+
+def _note_provider_err(provider: str) -> None:
+    now = time.monotonic()
+    with _PROVIDER_COOLDOWN_LOCK:
+        prev_fails = _PROVIDER_FAILS[provider][0] if provider in _PROVIDER_FAILS else 0
+        new_fails = prev_fails + 1
+        until = now + _PROVIDER_COOLDOWN_SEC if new_fails >= _PROVIDER_FAIL_THRESHOLD else 0.0
+        _PROVIDER_FAILS[provider] = (new_fails, until)
+
+
+def _prioritize_healthy(chain: list[str]) -> list[str]:
+    if len(chain) <= 1:
+        return chain
+    healthy: list[str] = []
+    cooled: list[str] = []
+    for p in chain:
+        (cooled if _is_provider_cooled(p) else healthy).append(p)
+    return healthy + cooled
+
 
 # 默认候选顺序（主用源会插到队首）。AnySearch / Firecrawl 可匿名，未配置 Key 时仍可用。
 _DEFAULT_PROVIDER = "AnySearch"
@@ -85,28 +136,7 @@ def _get_provider() -> str:
 
 def _get_lb_strategy() -> str:
     """多源策略：none | error_switch | auto_balance。"""
-    raw = ai_config.get_config("websearch_lb_strategy", "error_switch").data
-    s = str(raw or "error_switch").strip().lower()
-    if s in ("none", "error_switch", "auto_balance"):
-        return s
-    mapping = {
-        "无": "none",
-        "错误切换": "error_switch",
-        "自动分流": "auto_balance",
-        "failover": "error_switch",
-        "round_robin": "auto_balance",
-        "rr": "auto_balance",
-    }
-    return mapping[s] if s in mapping else "error_switch"
-
-
-def _key_pool(config_obj: StringConfig, key: str = "api_key") -> list[str]:
-    raw = config_obj.get_config(key).data
-    if isinstance(raw, list):
-        return [k for k in raw if isinstance(k, str) and k]
-    if isinstance(raw, str) and raw:
-        return [raw]
-    return []
+    return _normalize_lb_strategy(ai_config.get_config("websearch_lb_strategy", "error_switch").data)
 
 
 def _provider_configured(provider: str) -> bool:
@@ -130,6 +160,8 @@ def _provider_configured(provider: str) -> bool:
         return True
     if name == "SpecStream":
         return specstream_search_configured()
+    if name == "TinyFish":
+        return tinyfish_search_configured()
     if is_mcp_provider(name) or name.upper() == "MCP":
         return bool(get_mcp_tool_id_optional("websearch_mcp_tool_id"))
     return False
@@ -171,11 +203,7 @@ def _build_provider_chain() -> list[str]:
 
 
 def _rotate_chain(chain: list[str]) -> list[str]:
-    if len(chain) <= 1:
-        return chain
-    with _balance_lock:
-        start = next(_balance_counter) % len(chain)
-    return chain[start:] + chain[:start]
+    return _rotate_provider_chain(chain, _balance_lock, _balance_counter)
 
 
 async def _mcp_search(query: str, max_results: int | None = None) -> list[dict]:
@@ -209,21 +237,20 @@ def _parse_mcp_search_result(raw_text: str, max_results: int | None = None) -> l
 
     logger.debug(t("log.ai.websearch_mcp_structured_return", p0=cleaned[:500]))
 
-    results: Any
+    raw_items: object
     if isinstance(data, list):
-        results = data
+        raw_items = data
     elif isinstance(data, dict):
         if "organic" in data:
-            results = data["organic"]
+            raw_items = data["organic"]
         elif "results" in data:
-            results = data["results"]
+            raw_items = data["results"]
         else:
-            results = [data]
+            raw_items = [data]
     else:
-        results = [data]
+        raw_items = [data]
 
-    if not isinstance(results, list):
-        results = [results]
+    results: list[object] = list(raw_items) if isinstance(raw_items, list) else [raw_items]
 
     if max_results is not None and len(results) > max_results:
         results = results[:max_results]
@@ -305,6 +332,10 @@ async def _invoke_provider(
         results = await specstream_search(query=query, max_results=max_results)
         return {"results": results, "answer": None} if with_context else results
 
+    if name == "TinyFish":
+        results = await tinyfish_search(query=query, max_results=max_results)
+        return {"results": results, "answer": None} if with_context else results
+
     if is_mcp_provider(name) or name.upper() == "MCP":
         results = await _mcp_search(query=query, max_results=max_results)
         return {"results": results, "answer": None} if with_context else results
@@ -345,19 +376,25 @@ async def web_search(
     按 ``websearch_lb_strategy`` 在多源间切换/分流；配置热读，无需重启。
     异常或空结果在 error_switch/auto_balance 下会尝试下一源。
     """
+    require_ai_enabled("web_search")
+
     strategy = _get_lb_strategy()
     chain = _build_provider_chain()
     if strategy == "auto_balance":
         configured = [p for p in chain if _provider_configured(p)]
         chain = _rotate_chain(configured or chain)
+    if strategy != "none":
+        chain = _prioritize_healthy(chain)
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_search")
         try:
             raw = await _invoke_provider(provider, query, max_results, with_context=False)
             if not isinstance(raw, list):
                 raise TypeError(f"{provider} returned non-list: {type(raw).__name__}")
             results = _ensure_non_empty_list(raw)
+            _note_provider_ok(provider)
             if idx > 0:
                 logger.info(
                     t(
@@ -368,7 +405,11 @@ async def web_search(
                     )
                 )
             return results
+        except AIDisabledError:
+            raise
         except _FAILOVER_ERRORS as e:
+            if not isinstance(e, ProviderEmptyResultError):
+                _note_provider_err(provider)
             errors.append(f"{provider}: {e}")
             logger.warning(
                 t(
@@ -399,19 +440,25 @@ async def web_search_with_context(
     """
     统一的带上下文 web 搜索接口（Tavily 可返回 answer；其它源 answer=None）。
     """
+    require_ai_enabled("web_search")
+
     strategy = _get_lb_strategy()
     chain = _build_provider_chain()
     if strategy == "auto_balance":
         configured = [p for p in chain if _provider_configured(p)]
         chain = _rotate_chain(configured or chain)
+    if strategy != "none":
+        chain = _prioritize_healthy(chain)
 
     errors: list[str] = []
     for idx, provider in enumerate(chain):
+        require_ai_enabled("web_search")
         try:
             raw = await _invoke_provider(provider, query, max_results, with_context=True)
             if not isinstance(raw, dict):
                 raise TypeError(f"{provider} returned non-dict: {type(raw).__name__}")
             result = _ensure_non_empty_context(raw)
+            _note_provider_ok(provider)
             if idx > 0:
                 results_list = result["results"] if isinstance(result["results"], list) else []
                 logger.info(
@@ -423,7 +470,11 @@ async def web_search_with_context(
                     )
                 )
             return result
+        except AIDisabledError:
+            raise
         except _FAILOVER_ERRORS as e:
+            if not isinstance(e, ProviderEmptyResultError):
+                _note_provider_err(provider)
             errors.append(f"{provider}: {e}")
             logger.warning(
                 t(

@@ -7,9 +7,9 @@ from dataclasses import dataclass
 
 from gsuid_core.i18n import t
 from gsuid_core.logger import logger
+from gsuid_core.ai_core.gate import require_ai_enabled
 from gsuid_core.ai_core.rag.embedding.base import EmbeddingProvider
 from gsuid_core.ai_core.rag.embedding.static_mmap import (
-    STATIC_MAX_LENGTH,
     StaticMmapEmbedding,
     resolve_snapshot_dir,
     find_known_static_model,
@@ -29,6 +29,7 @@ class FastEmbedModelSpec:
     model_file: str
     is_static: bool
     static_max_tokens: int
+    dense_score_scale: float = 1.0
 
 
 def resolve_fastembed_model_spec(model_name: str) -> FastEmbedModelSpec:
@@ -39,7 +40,8 @@ def resolve_fastembed_model_spec(model_name: str) -> FastEmbedModelSpec:
             hf_repo=known_static.hf_repo,
             model_file=known_static.model_file,
             is_static=True,
-            static_max_tokens=STATIC_MAX_LENGTH,
+            static_max_tokens=known_static.max_length,
+            dense_score_scale=known_static.dense_score_scale,
         )
 
     from gsuid_core.ai_core.rag.base import _get_embedding_hf_repo
@@ -76,6 +78,7 @@ def resolve_fastembed_model_spec(model_name: str) -> FastEmbedModelSpec:
                     model_file=desc.model_file,
                     is_static=is_static,
                     static_max_tokens=static_cap,
+                    dense_score_scale=0.55 if is_static else 1.0,
                 )
 
     return FastEmbedModelSpec(
@@ -115,11 +118,15 @@ def _configured_max_tokens(cache_dir: str, model_name: str, spec: FastEmbedModel
     resolved = spec if spec is not None else resolve_fastembed_model_spec(model_name)
     root = resolve_model_cache_dir(Path(cache_dir), resolved.hf_repo)
     cfg_path: Path | None = None
-    ref = root / "refs" / "main"
-    if ref.is_file():
-        named = root / "snapshots" / ref.read_text(encoding="utf-8").strip() / "config.json"
-        if named.is_file():
-            cfg_path = named
+    flat_cfg = root / "config.json"
+    if flat_cfg.is_file():
+        cfg_path = flat_cfg
+    if cfg_path is None:
+        ref = root / "refs" / "main"
+        if ref.is_file():
+            named = root / "snapshots" / ref.read_text(encoding="utf-8").strip() / "config.json"
+            if named.is_file():
+                cfg_path = named
     if cfg_path is None:
         snapshots = root / "snapshots"
         if snapshots.is_dir():
@@ -128,14 +135,14 @@ def _configured_max_tokens(cache_dir: str, model_name: str, spec: FastEmbedModel
                 if candidate.is_file():
                     cfg_path = candidate
                     break
-    configured = _FALLBACK_MAX_TOKENS
+    configured: int | None = None
     if cfg_path is not None:
         try:
             raw = json.loads(cfg_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             raw = None
         if isinstance(raw, dict):
-            for key in ("model_max_length", "max_position_embeddings"):
+            for key in ("max_length", "model_max_length", "max_position_embeddings"):
                 if key not in raw:
                     continue
                 value = raw[key]
@@ -143,8 +150,8 @@ def _configured_max_tokens(cache_dir: str, model_name: str, spec: FastEmbedModel
                     configured = value
                     break
     if resolved.is_static:
-        return min(configured, resolved.static_max_tokens)
-    return configured
+        return resolved.static_max_tokens if configured is None else min(configured, resolved.static_max_tokens)
+    return configured if configured is not None else _FALLBACK_MAX_TOKENS
 
 
 def _config_int(key: str) -> "int | None":
@@ -177,8 +184,10 @@ class LocalEmbeddingProvider(EmbeddingProvider):
     def __init__(self, model_name: str, cache_dir: str, threads: int | None = None, *, mmap: bool | None = None):
         spec = resolve_fastembed_model_spec(model_name)
         self._model_name = model_name
+        self._model_identifier = f"local:{spec.hf_repo.strip().lower()}"
         self._batch_size = _resolve_batch_size()
         self._is_static = spec.is_static
+        self._dense_score_scale = spec.dense_score_scale
         self._static_model: StaticMmapEmbedding | None = None
 
         if spec.is_static:
@@ -187,7 +196,12 @@ class LocalEmbeddingProvider(EmbeddingProvider):
             effective_threads = 0
             cache_root = resolve_model_cache_dir(Path(cache_dir), spec.hf_repo)
             snapshot_dir = resolve_snapshot_dir(cache_root, spec.model_file)
-            static_model = StaticMmapEmbedding(snapshot_dir, spec.model_file, use_mmap=use_mmap)
+            static_model = StaticMmapEmbedding(
+                snapshot_dir,
+                spec.model_file,
+                use_mmap=use_mmap,
+                max_length=spec.static_max_tokens,
+            )
             self._static_model = static_model
             self._model = static_model
         else:
@@ -223,11 +237,25 @@ class LocalEmbeddingProvider(EmbeddingProvider):
     def max_input_tokens(self) -> int:
         return self._max_input_tokens
 
+    @property
+    def dense_score_scale(self) -> float:
+        return self._dense_score_scale
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def model_identifier(self) -> str:
+        return self._model_identifier
+
     def embed_sync(self, texts: list[str]) -> list[list[float]]:
+        require_ai_enabled("embedding")
         # 显式限制 batch_size 控制驻留内存峰值（2C2G 关键）；fastembed 内部按此分批。
         return [[float(x) for x in v] for v in self._model.embed(texts, batch_size=self._batch_size)]
 
     def embed_single_sync(self, text: str) -> list[float]:
+        require_ai_enabled("embedding")
         return [float(x) for x in next(iter(self._model.embed([text])))]
 
     def close(self) -> None:

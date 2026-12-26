@@ -125,7 +125,7 @@ EmbeddingProvider (ABC)
 | 配置项 | 默认 | 说明 |
 |--------|------|------|
 | `embedding_provider` | `"local"` | `local` / `openai` |
-| `embedding_model_name`（local） | `"BAAI/bge-small-zh-v1.5"` | 本地嵌入模型 |
+| `embedding_model_name`（local） | `"minishlab/blink-multilingual-64M-int8"` | 本地嵌入模型 |
 | `base_url`（openai） | `"https://api.openai.com/v1"` | API URL |
 | `api_key`（openai） | `["sk-"]` | 密钥列表 |
 | `embedding_model`（openai） | `"text-embedding-3-small"` | 嵌入模型 |
@@ -165,14 +165,18 @@ WebConsole API：`/api/embedding_config/*`（provider / local / openai / summary
 **2C2G / 小核机**：本地嵌入会周期性打满核，`embedding_provider=openai`（远程）几乎必选——
 既消 CPU-bound 瓶颈又去掉最大动态内存；配 reranker 关（`enable_rerank=false`，本地 reranker ONNX
 是另一大内存项）+ `qdrant_provider=remote`。2 核机保持 `embed_threads=1`。若坚持纯离线本地嵌入，
-可选配静态模型 `minishlab/potion-multilingual-128M`（`safetensors` + 默认 `mmap=True`，纯 NumPy 查表池化，
-不走 `onnxruntime` 故无内存 arena 膨胀，代价是细粒度语义区分弱于上下文模型）。
+可选配静态模型 `minishlab/blink-multilingual-64M-int8`（61MB，8192 token，首选）或
+`minishlab/potion-multilingual-128M`（`safetensors` + 默认 `mmap=True`，纯 NumPy 查表池化，
+不走 `onnxruntime` 故无内存 arena 膨胀，代价是细粒度语义区分弱于上下文模型）。静态模型按
+`KnownStaticModel.dense_score_scale`（`0.55`，`potion-retrieval-32M` 为 `0.70`）经
+`rag/base.py::scale_dense_threshold` / `calibrate_dense_score` 做 `[0, 1]` 分段单调反函数校准
+（`<=0.85` 线性缩放、`>0.85` 映射到 `[0.85*scale, 1.0]`），防止 BGE 门槛饿死静态模型并保护高分段排序与实体去重精度。
 
 ## 10.6 周边 AI 接口
 
 | 模块 | 文件 | 说明 |
 |------|------|------|
 | Image Understand | `image_understand/understand.py` | 统一图片理解。模型 `model_support` 含 `image` → 原生多模态转述；否则回退 MCP。**记忆摄入/视频帧/表情包打标等后台路径也调它，不经 `_prepare_user_message` 能力分支，故必须自身优先走原生多模态**，否则未配 MCP 时刷"图片理解失败" |
-| Web Search | `web_search/search.py` | `web_search()` 按 `websearch_provider`（默认 **AnySearch**，可匿名）+ `websearch_lb_strategy` 调度 AnySearch/Firecrawl/Tavily/Jina/Exa/MCP；异常或空结果可换源。MiniMax 搜索已迁 MCP |
-| Web Fetch | `web_fetch/__init__.py` | `fetch_webpage_as_markdown`：默认 Jina Reader（Key 可选）。可选 DeepSeek、Exa Contents、local。`webfetch_*` 与搜索同构多源策略 |
+| Web Search | `web_search/search.py` | `web_search()` 按 `websearch_provider`（默认 **AnySearch**，可匿名）+ `websearch_lb_strategy` 调度 AnySearch/Firecrawl/DeepSeek/Tavily/Jina/Exa/Keenable/Parallel/SpecStream/TinyFish/MCP；异常或空结果可换源。共享 Key 池 ASCII 校验（非法非空 Key 拒回落匿名）、轮询、URL 过滤、错误分级与正文截断统一收口于 `ai_core/web_http.py`。MiniMax 搜索已迁 MCP |
+| Web Fetch | `web_fetch/__init__.py` | `fetch_webpage_as_markdown`：默认 Jina Reader（Key 可选）。可选 DeepSeek、Exa Contents、AnySearch Extract、Keenable Fetch、local。`webfetch_*` 与搜索同构多源策略，复用 `ai_core/web_http.py` |
 | Meme 表情包 | `meme/` + `buildin_tools/meme_tools.py` | 采集/打标/检索（`collect_meme`/`search_meme`）；主人格发送走 `<meme:情绪>` |

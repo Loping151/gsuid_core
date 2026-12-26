@@ -49,6 +49,22 @@ PURE_MEME_NO_MATCH_OBSERVATION = (
     "现在请直接用当前角色口吻回一句简短台词回应对方，不要再写 `<meme:...>`，也不要只输出 `<SILENCE>`。"
 )
 
+
+def delivery_image_unsent_observation(image_ids: Sequence[str], *, already_sent_text: bool) -> str:
+    """交付回灌含待发图片但本轮未发图时的纠正观察文案。"""
+    id_hint = f"（资源ID: {', '.join(image_ids)}）" if image_ids else ""
+    if already_sent_text:
+        return (
+            f"本轮交付回灌包含已生成的图片产物{id_hint}，你只发了文字却尚未调用 send_message_by_ai 发送图片。"
+            "现在立即调用 send_message_by_ai(image_ids=[...]) 只发送图片（不要重复再发一遍刚才的配文），"
+            "发完后直接输出 <SILENCE>。"
+        )
+    return (
+        f"本轮交付回灌包含已生成的图片产物{id_hint}，但你尚未调用 send_message_by_ai 把图片发给发起人。"
+        "现在立即调用 send_message_by_ai(image_ids=[...]) 把图片发出去，并可附一句简短角色配文。"
+    )
+
+
 OOC_FEEDBACK_PREFIXES: tuple[str, ...] = (
     FUND_CLAIM_PREFIX,
     MACHINE_DUMP_PREFIX,
@@ -136,9 +152,14 @@ UNMET_TOOL_REMINDER = (
 )
 
 FIND_TOOLS_GAP_NOTE = (
-    "（系统：连续检索未暴露新工具。下一动：改 need 再检索，或委派通用调研。"
-    "禁止对用户讲检索过程、禁止念工具名、禁止说成「你要的东西不存在」。）"
+    "（系统：本次检索未发现新工具。若换一个确切方向仍无命中，说明本地未提供该能力——"
+    "不要反复改词重搜；可直接用已有工具/联网，或用当前角色口吻如实说明查不到，禁提内部工具名。）"
 )
+FIND_TOOLS_EXHAUSTED_NOTE = (
+    "⛔ 本轮已连续多次未发现新的对口工具，已停止继续搜索工具。"
+    "立即停止调用 find_tools，直接用已有信息答复或用当前角色口吻如实说明此刻查不到/办不到（禁提内部工具/接口/权限词）。"
+)
+FIND_TOOLS_CALL_CAP_NOTE = "（系统：本轮已达工具检索次数上限，请基于已发现的工具与信息完成答复，勿再调用 find_tools。）"
 
 TOOLS_EXECUTION_GATED_DENY = "ℹ️ 当前轮次为未点名跟话或旁白点评，无需调用工具，请直接简短回复或输出 <SILENCE>。"
 
@@ -167,7 +188,7 @@ PENDING_DELEGATION_HOLD = (
 POST_TOOL_OUTPUT_CONTRACT = (
     "（系统：本轮已有工具返回。"
     "长对照/多日清单适合委派 render_agent 出图；一两句能说清就直接答。"
-    "结果不对或不够新，换更具体的词再查，或交给对口的能力节点。"
+    "结果不对或不够新，换与用户问句同语种的核心词再查，或交给对口的能力节点。"
     "不要自写 HTML / 直调 render_* / 输出 <report>；"
     "不要把整表当台词念。）"
 )
@@ -271,14 +292,21 @@ def opening_repetition_line(opening: str) -> str:
     return f"（系统：你最近几条反复用「{opening}」开头，这条换个自然开场直接说。）"
 
 
-def alias_binding_line(body: str) -> str:
-    """body 是「表面名→插件」用分号接好的表。"""
-    return (
-        "（系统：别名表命中，仅在调工具查角色/实体数据时归属只认下表，禁止改判成别的插件："
-        + body
-        + "。问这些专名的数据只查上表插件，find_tools 的 need 禁止改写成别的插件；"
-        "日常闲聊打趣时该词可能指代你本人或普通字面义，切勿套用此表把昵称替换成表中角色名或纠正称呼。）"
-    )
+def alias_binding_line(body: str = "", *, ambiguous: str = "") -> str:
+    """本地插件词表参考行（单归属 + 多插件重名候选）。入史前按「（系统：」自动剥除。"""
+    chunks: list[str] = []
+    if body:
+        chunks.append(
+            "本地插件词表参考（仅在决定调用对应插件工具时作归属线索，不代表世界唯一含义；"
+            "若上下文指代其他作品、对象或日常用语请按用户原意理解，切勿强行套用）：" + body
+        )
+    if ambiguous:
+        chunks.append(
+            "重名候选（以下词条同时登记在多个插件，请结合上下文判断；仍不确定时先简短问清，勿盲猜）：" + ambiguous
+        )
+    if not chunks:
+        return ""
+    return "（系统：" + "；".join(chunks) + "）"
 
 
 def quote_object_line(when: str, who: str, topic: str, extra: str) -> str:
@@ -318,6 +346,15 @@ def delivery_at_hint(owner: str) -> str:
 def delivery_title_ban_hint(title: str) -> str:
     """非主人发起人的称呼禁令提示。"""
     return f"发起人不是主人，整句禁止出现「{title}」字样（第三人称提及时改用昵称或「他/对方」）。"
+
+
+def recurring_delivery_root_line(ordinal: int, root_id: str) -> str:
+    """周期任务实例回灌时附带所属周期树句柄，便于主人格在条件达成后直接停用。"""
+    return (
+        f"所属周期树：任务#{ordinal}（句柄 `dlg_{root_id}`，仍在周期触发中；"
+        "若目标已达成无需继续，调 pause_my_kanban_tree 停用周期触发；任务作废时调 fail_task_tree；"
+        "严禁把任务号/句柄写入台词）。"
+    )
 
 
 def background_tool_detached_ack() -> str:
@@ -360,11 +397,24 @@ def format_rm_resource_hint(
         )
     return (
         f"[已生成 {count} 个文件，资源ID: {id_list}。"
-        "如需发送给用户，请调用 send_message_by_ai 传入 file_ids；严禁把资源ID写入回复正文。]"
+        "如需发送给用户，请调用 send_message_by_ai 传入 file_ids（仅限非图片文件；图片一律走 image_ids）；"
+        "严禁把资源ID写入回复正文。]"
     )
 
 
 _RM_HINT_LINE_RE = re.compile(r"资源ID:.*(?:res|img|aud|vid|fil)_[0-9a-fA-F]{3,}")
+_RM_IMAGE_HINT_RE = re.compile(r"\[已生成\s+\d+\s*张图片，资源ID:\s*([^。\]\n]+)")
+
+
+def extract_rm_image_ids_from_hint(text: str) -> tuple[str, ...]:
+    """从 format_rm_resource_hint('image', ...) 提示中提取图片句柄，避免误抓自由文本。"""
+    ids: list[str] = []
+    for match in _RM_IMAGE_HINT_RE.finditer(text or ""):
+        for raw in match.group(1).split(","):
+            token = raw.strip()
+            if token.startswith("img_") and MEDIA_HANDLE_RE.fullmatch(token) and token not in ids:
+                ids.append(token)
+    return tuple(ids)
 
 
 def _trim_result_preserving_rm_hints(result_body: str, limit: int = 2000) -> str:
@@ -467,14 +517,16 @@ AUTONOMY_MERGE_PREFIX = "（系统：你在空闲自主行动时完成了以下�
 
 # 记忆证据抬头（user 侧注入，入史前剥除）。
 SPEECH_ACT_HINT = (
-    "每条只证明谁在该时点说过这句（[]为说话时间，[发生]为折算日期），不代表现在仍成立；问现在如何时以最晚记录为准。"
+    "每条只证明谁在该时点说过这句（[提及:]为说话日期，[发生:]为事件日期），"
+    "不代表现在仍成立；问现在如何时以最晚记录为准；助手过往科普估算不等于用户本人事实。"
+    "若提问中的特定对象、头衔或比较项在记录中缺失，首句直接说明缺记录无法作答，勿以相近项代答。"
 )
 MEMORY_TIMELINE_ORDER_NOTE = (
     "（以下记忆片段已按真实发生时间从早到晚严格升序排列；回答事件先后顺序时直接依据序号与时间戳，不要按重要性重排。）"
 )
 MEMORY_CONFLICT_NOTE = (
-    "（标记 [存在未消解矛盾/已被否认] 的成对记录来自不同时间或不同发言者，"
-    "尚未确认哪一条仍成立，请结合双方说法如实说明。）"
+    "（标记 [存在未消解矛盾/已被否认] 的成对记录若来自同一人不同时间，按最晚记录作当前事实并可简述旧值；"
+    "若来自不同发言者且尚未证实，请结合双方说法如实说明。）"
 )
 MEMORY_STAGING_NOTE = "（标记 [群友传闻·本人未证实] 的边仅作转述线索参考，不可当作既成事实断言。）"
 MEMORY_SPEAKER_ISOLATION_NOTE = (
@@ -641,6 +693,33 @@ EVIDENCE_OUTCOME_LABELS: Final[dict[str, str]] = {
 }
 
 
+SEND_TOOL_SETTLE_NOTE: Final[str] = (
+    "（当前会话已送达；若无其他未交付的新增信息，下一步直接输出 <SILENCE> 结束，勿重复说明已发送）"
+)
+
+# 前缀探针（prefix_probe）识别「全量 user 瘦身为 lean user」的动态块锚点（§1.11 集中定义）。
+LEAN_USER_BLOCK_START_PREFIXES: Final[tuple[str, ...]] = (
+    "[历史对话]",
+    "[长期记忆",
+    "【当前群聊语境】",
+    "【当前说话人",
+)
+LEAN_USER_CORE_SKIP_PREFIXES: Final[tuple[str, ...]] = (
+    MSG_SECTION_MARK,
+    "[当前时间：",
+    "【当前时间】",
+    "（当前对话者：",
+    "（你刚连着",
+    "（系统",
+    "（本轮",
+    "⏰",
+    FRAMEWORK_NOTICE_PREFIX,
+)
+DYNAMIC_USER_CONTEXT_MARKERS: Final[tuple[str, ...]] = (
+    *LEAN_USER_BLOCK_START_PREFIXES,
+    *LEAN_USER_CORE_SKIP_PREFIXES,
+)
+
 # ── 共享正则模式（纯叶子常量，供路由/护栏/检索复用）──────────────────────────
 CLOCK_LINE_PATTERN: Final[str] = r"(?:【当前时间】[^\n]*|\[当前时间[：:][^\n]*\])"
 CLOCK_LINE_RE: Final[re.Pattern[str]] = re.compile(CLOCK_LINE_PATTERN)
@@ -648,12 +727,8 @@ CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```.*?```", re.DOTALL)
 CODE_SPAN_RE: Final[re.Pattern[str]] = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
 RES_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\bres_[0-9a-fA-F]{6,}\b")
 MEDIA_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:img|res|aud|vid)_[0-9a-fA-F]{6,}\b")
+MEDIA_OR_FILE_HANDLE_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:img|res|aud|vid|fil)_[0-9a-fA-F]{6,}\b")
 SCHED_TASK_NOUN_BASE: Final[str] = r"提醒|闹钟|定时(?:任务)?|日程|待办|订阅"
-MD_NUM_MARKER: Final[str] = r"\d+[.、)]"
-MD_BULLET_MARKER: Final[str] = r"[-*•]"
-MD_LIST_ITEM_RE: Final[re.Pattern[str]] = re.compile(
-    rf"(?m)^\s*(?:{MD_BULLET_MARKER}|{MD_NUM_MARKER})\s+\S",
-)
 TOOL_OR_API_TERM: Final[str] = r"(?:工具(?!人)|接口)"
 CAPABILITY_OR_DEV_LEAK_RE: Final[re.Pattern[str]] = re.compile(
     rf"{TOOL_OR_API_TERM}.{{0,8}}没(?:挂|装|配)"
@@ -683,6 +758,7 @@ INTERNAL_HANDLE_PATTERN: Final[str] = (
     r"|(?<![A-Za-z0-9_])(?:kb_plugin|kb_kbdoc):[^\s：,，。；;、？！!?）)\]】」』`\"'<>]+"
     r"|(?<![A-Za-z0-9_])journal:[^\s:：,，。；;、？！!?）)\]】」』`\"'<>]+:[^\s：,，。；;、？！!?）)\]】」』`\"'<>]*\d{4}-\d{2}(?:-\d{2})?"
 )
+FREE_TEXT_GROUP_REF_RE: Final[re.Pattern[str]] = re.compile(r"(?:group:([A-Za-z0-9_-]{3,})|群\s*[:：]?\s*(-?\d{5,}))")
 INTERNAL_HANDLE_RE: Final[re.Pattern[str]] = re.compile(INTERNAL_HANDLE_PATTERN, re.IGNORECASE)
 INTERNAL_ARTIFACT_TOKEN_PATTERN: Final[str] = (
     r"\bsend_message_by_ai\b|\bcreate_subagent\b|\bartifact_get\b|\bartifact_put\b|"

@@ -36,7 +36,9 @@ from gsuid_core.webconsole._local_test_gate import (
     require_local_test,
     require_auth_or_local_test,
 )
+from gsuid_core.ai_core.memory.vector.startup import EpisodeRechunkStatus
 from gsuid_core.webconsole.ai_memory_curation import (
+    ReconcileResult,
     patch_entity_record,
     merge_entity_records,
     split_entity_records,
@@ -449,9 +451,9 @@ async def _find_episode_id_in_range(scope_key: str, start_ts: datetime, end_ts: 
         return ""
 
 
-async def _reconcile_scope_index(scope_key: str) -> Dict[str, Any]:
-    """零 LLM 全量主键游标对账：FTS5 重建 + Qdrant 全量缺失向量补偿。"""
-    return dict(await reconcile_scope_index_full(scope_key))
+async def _reconcile_scope_index(scope_key: str, *, vectors_only: bool = False) -> ReconcileResult:
+    """零 LLM 全量主键游标对账：FTS5 重建 + Qdrant 向量补偿。"""
+    return await reconcile_scope_index_full(scope_key, vectors_only=vectors_only)
 
 
 async def _count_entities_edges(scope_key: str) -> Tuple[int, int]:
@@ -724,6 +726,8 @@ async def replay_observe(
             continue
         ts = parse_iso_or_unix_timestamp(turn.timestamp)
         is_assistant = turn.role == "assistant"
+        # 与生产 observe_assistant_reply 语义完全对齐：助手回复同窗落入 Episode 可供回忆，
+        # 同时保持 is_assistant_context=True 与 __assistant_* 标识，严禁当作人类事实源抽取。
         records.append(
             ObservationRecord(
                 raw_content=content,
@@ -741,13 +745,14 @@ async def replay_observe(
             )
         )
 
-    from gsuid_core.ai_core.memory.ingestion.worker import split_observe_windows
+    from gsuid_core.ai_core.memory.ingestion.worker import WINDOW_MAX_CHARS, split_observe_windows
 
     windows = split_observe_windows(
         records,
         max_messages=memory_config.window_max_messages,
         idle_seconds=memory_config.window_idle_seconds,
         max_age_seconds=memory_config.window_max_age_seconds,
+        max_chars=WINDOW_MAX_CHARS,
     )
 
     total_windows = 0
@@ -975,16 +980,11 @@ async def delete_episode(
             if episode is None:
                 return {"status": 1, "msg": f"未找到 Episode: {episode_id}", "data": None}
 
-            # 删除 Qdrant 向量
+            # 删除 Qdrant 向量（含长片段的全部子块）
             try:
-                from gsuid_core.ai_core.rag.base import client
-                from gsuid_core.ai_core.memory.vector.ops import MEMORY_EPISODES_COLLECTION
+                from gsuid_core.ai_core.memory.vector.ops import delete_episode_vectors_by_ids
 
-                if client is not None:
-                    await client.delete(
-                        collection_name=MEMORY_EPISODES_COLLECTION,
-                        points_selector=[episode.qdrant_id],
-                    )
+                await delete_episode_vectors_by_ids([episode.qdrant_id or episode.id])
             except _RUNTIME_ERRORS:
                 pass
 
@@ -2057,6 +2057,7 @@ async def get_hiergraph_status(
 async def trigger_hiergraph_rebuild(
     group_id: Optional[str] = None,
     scope_key: Optional[str] = None,
+    vectors_only: bool = False,
     _: Optional[Dict[str, Any]] = Depends(require_auth_or_local_test),
 ) -> Dict[str, Any]:
     try:
@@ -2065,10 +2066,45 @@ async def trigger_hiergraph_rebuild(
             actual_scope_key = make_scope_key(ScopeType.GROUP, group_id)
         if actual_scope_key is None:
             return {"status": 1, "msg": "必须提供 group_id 或 scope_key", "data": None}
-        stats = await _reconcile_scope_index(actual_scope_key)
+        stats = await _reconcile_scope_index(actual_scope_key, vectors_only=vectors_only)
         return {"status": 0, "msg": "ok", "data": stats}
     except _RUNTIME_ERRORS as e:
         return {"status": 1, "msg": f"索引对账失败: {str(e)}", "data": None}
+
+
+class EpisodeRechunkStatusResponse(TypedDict):
+    status: int
+    msg: str
+    data: Optional[EpisodeRechunkStatus]
+
+
+@app.get("/api/ai/memory/episode_rechunk/status", summary="探测历史长混装 Episode 角色重切状态", tags=AI_MEMORY)
+async def get_episode_rechunk_status(
+    force: bool = False,
+    _: object = Depends(require_auth_or_local_test),
+) -> EpisodeRechunkStatusResponse:
+    try:
+        from gsuid_core.ai_core.memory.vector.startup import probe_episode_rechunk_status
+
+        data = await probe_episode_rechunk_status(force=force)
+        return {"status": 0, "msg": "ok", "data": data}
+    except _RUNTIME_ERRORS as e:
+        logger.warning(t("log.memory.episode_rechunk_probe_fail", e=e))
+        return {"status": 1, "msg": "探测片段重切状态失败", "data": None}
+
+
+@app.post("/api/ai/memory/episode_rechunk/start", summary="后台触发全库历史 Episode 角色重切（零 LLM）", tags=AI_MEMORY)
+async def start_episode_rechunk(
+    _: object = Depends(require_auth_or_local_test),
+) -> EpisodeRechunkStatusResponse:
+    try:
+        from gsuid_core.ai_core.memory.vector.startup import start_episode_rechunk_backfill
+
+        data = await start_episode_rechunk_backfill()
+        return {"status": 0, "msg": "ok", "data": data}
+    except _RUNTIME_ERRORS as e:
+        logger.warning(t("log.memory.episode_rechunk_start_fail", e=e))
+        return {"status": 1, "msg": "启动片段重切失败", "data": None}
 
 
 @app.get("/api/ai/memory/threads", summary="故事线列表", tags=AI_MEMORY)

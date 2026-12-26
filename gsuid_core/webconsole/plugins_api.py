@@ -7,6 +7,7 @@ import base64
 import hashlib
 from typing import Any, Dict, Literal, Optional, TypedDict
 from pathlib import Path
+from datetime import datetime
 
 from fastapi import Body, File, Query, Depends, Request, UploadFile
 from pydantic import Field, BaseModel
@@ -74,6 +75,7 @@ from gsuid_core.utils.plugins_update.install_plan import (
     install_plan_to_dict,
     count_plugin_dep_gaps,
     find_plugin_dependents,
+    parse_store_entry_deps,
     dependencies_snapshot_to_dict,
     build_installed_plugin_dependencies,
 )
@@ -1252,6 +1254,36 @@ def _plugin_store_star_order_key(
     return (int(deprecated), int(star_count is None), star_order, random_key, plugin_id.lower())
 
 
+def _parse_listed_at(raw: object) -> float | None:
+    """把商店 JSON 的 ``listed_at``（ISO 8601）解析成时间戳；缺失 / 非法返回 None。"""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _plugin_store_listed_order_key(
+    *,
+    deprecated: bool,
+    listed_ts: float | None,
+    descending: bool,
+) -> tuple[int, int, float]:
+    """按上架时间排序。
+
+    停止维护始终垫底；没有 ``listed_at`` 的条目（非商店本地插件、远端未补字段）排在有时间条目之后，
+    且彼此保持列表原顺序——list.sort 稳定，无需再显式带下标。
+    """
+    ts = listed_ts if listed_ts is not None else 0.0
+    return (int(deprecated), int(listed_ts is None), -ts if descending else ts)
+
+
 def _build_local_only_store_entry(
     plugin_key: str, raw_local: object, meta: LocalPluginMeta | None
 ) -> dict[str, object]:
@@ -1302,12 +1334,15 @@ def _build_local_only_store_entry(
         "hasUpdate": False,
         "status": "installed",
         "in_store": False,
+        "listed_at": None,
         "is_git": is_git,
         "kind": "meta" if meta is not None and meta.is_meta else "plugin",
         "provides": meta.meta_provides if meta is not None else None,
         "installed_version": meta.version if meta is not None else "",
         "missing_recommended_count": missing_rec,
         "unmet_required_count": unmet_req,
+        "required_plugins": [spec.id for spec in meta.require_plugins] if meta is not None else [],
+        "recommended_plugins": [spec.id for spec in meta.recommend_plugins] if meta is not None else [],
         "local_plugin_name": meta.name if meta is not None else display_name,
         "local_source_kind": source_kind,
         "local_upstream_url": upstream_url,
@@ -1327,7 +1362,9 @@ async def get_plugin_store_list(
     limit: Optional[int] = Query(None, ge=1, le=200, description="单页条数；不传=全量"),
     offset: int = Query(0, ge=0, description="偏移量"),
     order_seed: Optional[str] = Query(None, min_length=1, max_length=128, description="分页随机排序种子"),
-    sort: Optional[str] = Query(None, description="排序方式：default / stars_desc / stars_asc"),
+    sort: Optional[str] = Query(
+        None, description="排序方式：default / stars_desc / stars_asc / listed_desc / listed_asc"
+    ),
 ):
     """
     获取远程插件商店的插件列表
@@ -1427,6 +1464,15 @@ async def get_plugin_store_list(
             elif local_meta is not None and local_meta.meta_provides is not None:
                 store_provides = local_meta.meta_provides
 
+            if local_meta is not None:
+                declared_req = [spec.id for spec in local_meta.require_plugins]
+                declared_rec = [spec.id for spec in local_meta.recommend_plugins]
+            else:
+                self_names = frozenset({pid_lower, *({store_provides.lower()} if store_provides else set())})
+                store_req, store_rec = parse_store_entry_deps(plugin_info, self_names=self_names)
+                declared_req = [spec.id for spec in store_req]
+                declared_rec = [spec.id for spec in store_rec]
+
             formatted_plugins.append(
                 {
                     "id": plugin_id,
@@ -1438,6 +1484,8 @@ async def get_plugin_store_list(
                     "provides": store_provides,
                     "missing_recommended_count": missing_rec,
                     "unmet_required_count": unmet_req,
+                    "required_plugins": declared_req,
+                    "recommended_plugins": declared_rec,
                     "author": author,
                     "tags": raw_alias,
                     "icon": plugin_info["icon"]
@@ -1472,6 +1520,11 @@ async def get_plugin_store_list(
                         else ""
                     ),
                     "alias": raw_alias,
+                    "listed_at": (
+                        plugin_info["listed_at"].strip()
+                        if "listed_at" in plugin_info and isinstance(plugin_info["listed_at"], str)
+                        else None
+                    ),
                     "installed": is_installed,
                     "hasUpdate": False,
                     "status": "installed" if is_installed else "not_installed",
@@ -1539,8 +1592,8 @@ async def get_plugin_store_list(
                 or (isinstance(p["tags"], list) and any(keyword in str(tag).lower() for tag in p["tags"]))
             ]
 
-        effective_sort = sort if sort in ("stars_desc", "stars_asc") else "default"
-        if effective_sort != "default":
+        effective_sort = sort if sort in ("stars_desc", "stars_asc", "listed_desc", "listed_asc") else "default"
+        if effective_sort in ("stars_desc", "stars_asc"):
             from gsuid_core.webconsole.github_auth_api import parse_github_repo, resolve_repo_star_counts
 
             repo_by_id: dict[str, str] = {}
@@ -1569,6 +1622,14 @@ async def get_plugin_store_list(
                 )
 
             selected.sort(key=_star_key)
+        elif effective_sort in ("listed_desc", "listed_asc"):
+            selected.sort(
+                key=lambda p: _plugin_store_listed_order_key(
+                    deprecated=p["type"] == "danger" and p["content"] == "停止维护",
+                    listed_ts=_parse_listed_at(p.get("listed_at")),
+                    descending=effective_sort == "listed_desc",
+                )
+            )
         else:
             selected.sort(
                 key=lambda p: _plugin_store_order_key(
@@ -1945,7 +2006,7 @@ async def uninstall_plugin(
             }
 
         result = await _uninstall_plugin(found.path, force=force)
-        if "❌" in result:
+        if "❌" in result or "✅" not in result:
             return {"status": 1, "msg": result}
         return {"status": 0, "msg": result}
     except Exception as e:

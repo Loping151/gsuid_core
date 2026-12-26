@@ -74,7 +74,9 @@ RERANKER_HF_REPO: Final[str] = RERANKER_MODEL_NAME  # BAAI/bge-reranker-base
 
 # ============== 配置开关（动态读取，避免模块加载时配置文件不存在导致默认值错误） ==============
 def is_enable_ai() -> bool:
-    return ai_config.get_config("enable").data
+    from gsuid_core.ai_core.gate import is_ai_enabled
+
+    return is_ai_enabled()
 
 
 def is_enable_rerank() -> bool:
@@ -302,6 +304,47 @@ def get_dimension() -> int:
             )
         )
     return DEFAULT_DIMENSION
+
+
+# 检索门槛（<=0.85）按线性刻度缩放，高分段（>0.85，如实体去重 0.92）平滑映回 [pivot, 1.0] 防误合并与饱和。
+_DENSE_CALIBRATION_PIVOT: Final[float] = 0.85
+
+
+def get_dense_score_scale() -> float:
+    """当前嵌入模型相对默认各向异性模型（BGE）的余弦刻度比；未初始化时返回 1.0。"""
+    if embedding_provider is not None:
+        scale = embedding_provider.dense_score_scale
+        if 0.0 < scale <= 1.0:
+            return scale
+    return 1.0
+
+
+def scale_dense_threshold(threshold: float) -> float:
+    """按当前嵌入模型余弦刻度映射稠密门槛（与 calibrate_dense_score 互为 [0, 1] 严格反函数）。"""
+    if threshold <= 0.0:
+        return threshold
+    scale = get_dense_score_scale()
+    if scale >= 1.0:
+        return round(threshold, 4)
+    clamped = min(1.0, threshold)
+    if clamped <= _DENSE_CALIBRATION_PIVOT:
+        return round(clamped * scale, 4)
+    raw_pivot = _DENSE_CALIBRATION_PIVOT * scale
+    tail_ratio = (clamped - _DENSE_CALIBRATION_PIVOT) / (1.0 - _DENSE_CALIBRATION_PIVOT)
+    return round(raw_pivot + tail_ratio * (1.0 - raw_pivot), 4)
+
+
+def calibrate_dense_score(score: float) -> float:
+    """将原始稠密余弦分严格单调映射回标准 [0, 1] 区间，保留高分排序区分度。"""
+    scale = get_dense_score_scale()
+    if scale >= 1.0:
+        return score
+    clamped = max(0.0, min(1.0, score))
+    raw_pivot = _DENSE_CALIBRATION_PIVOT * scale
+    if clamped <= raw_pivot:
+        return round(clamped / scale, 6)
+    tail_ratio = (clamped - raw_pivot) / (1.0 - raw_pivot)
+    return round(_DENSE_CALIBRATION_PIVOT + tail_ratio * (1.0 - _DENSE_CALIBRATION_PIVOT), 6)
 
 
 def get_strict_dimension() -> int:
@@ -616,14 +659,19 @@ async def pre_download_models():
         await asyncio.to_thread(_prefetch_local_embedding_model, model_name)
         logger.info(t("log.rag.embedding_pre_download"))
 
-        # 下载Reranker模型（仅本地 rerank 模式需要预下载）
+        # 下载Reranker模型（仅本地 rerank 模式需要预下载，按 fastembed 真实 HF 仓库解析）
         rerank_provider = ai_config.get_config("rerank_provider").data
         if is_enable_rerank() and rerank_provider == "local":
             from huggingface_hub import snapshot_download
 
-            logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=RERANKER_HF_REPO))
-            snapshot_download(
-                repo_id=RERANKER_HF_REPO,
+            from gsuid_core.ai_core.rag.embedding_migration import resolve_rerank_model_hf_repo
+
+            rerank_model = str(rerank_model_config.get_config("rerank_model_name").data or RERANKER_HF_REPO).strip()
+            rerank_repo = resolve_rerank_model_hf_repo(rerank_model)
+            logger.info(t("log.rag.pre_downloading_reranker_hf", RERANKER_HF_REPO=rerank_repo))
+            await asyncio.to_thread(
+                snapshot_download,
+                repo_id=rerank_repo,
                 cache_dir=str(RERANK_MODELS_CACHE),
             )
             logger.info(t("log.rag.reranker_pre_download"))

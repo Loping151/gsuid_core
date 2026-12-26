@@ -283,8 +283,36 @@ def _naive_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo is not None else dt
 
 
-def _user_only_like_conds(content: ColumnElement[str]) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
-    return (_as_bool_expr(~content.like("assistant:%")), _as_bool_expr(~content.like("[我此前说过]%")))
+def _user_only_like_conds(content: ColumnElement[str]) -> tuple[ColumnElement[bool], ...]:
+    return (_exclude_assistant_turns(content),)
+
+
+def stitch_episode_chunks(parts: Sequence[str]) -> str:
+    """拼接同时间戳长发言分块，去除续块重复的说话人或助手前缀。"""
+    cleaned: list[str] = []
+    first_prefix = ""
+    for idx, raw in enumerate(parts):
+        text = raw.strip()
+        if not text:
+            continue
+        if idx == 0:
+            head, sep, _tail = text.partition(":")
+            if sep and 0 < len(head) <= 48 and "\n" not in head:
+                first_prefix = head + ":"
+            cleaned.append(text)
+            continue
+        if first_prefix and text.startswith(first_prefix):
+            text = text[len(first_prefix) :].strip()
+        elif text.startswith("[我此前说过]"):
+            text = text[len("[我此前说过]") :].strip()
+        elif ":" in text[:48]:
+            head, sep, tail = text.partition(":")
+            h = head.strip()
+            if sep and (h.lower() == "assistant" or h.startswith("__assistant_")):
+                text = tail.strip()
+        if text:
+            cleaned.append(text)
+    return "\n".join(cleaned)
 
 
 _TCol = TypeVar("_TCol")
@@ -412,6 +440,15 @@ class AIMemEpisode(SQLModel, table=True):
             "lazy": "noload",
         },
     )
+
+    @classmethod
+    @with_read_session
+    async def get_by_id(cls, session: AsyncSession, episode_id: str) -> Optional["AIMemEpisode"]:
+        eid = (episode_id or "").strip()
+        if not eid:
+            return None
+        stmt = select(cls).where(col(cls.id) == eid).limit(1)
+        return (await session.execute(stmt)).scalar_one_or_none()
 
     @classmethod
     async def create_episode(
@@ -644,24 +681,215 @@ class AIMemEpisode(SQLModel, table=True):
         cls,
         session: AsyncSession,
         scope_keys: Sequence[str],
-        start: datetime,
-        end: datetime,
+        start: Optional[datetime] = None,
+        end: Optional[datetime] = None,
         limit: int = 80,
         ascending: bool = False,
+        user_only: bool = False,
+    ) -> list["AIMemEpisode"]:
+        keys = [sk for sk in scope_keys if sk]
+        if not keys or limit <= 0 or (start is None and end is None):
+            return []
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if start is not None:
+            conds.append(_as_bool_expr(c.valid_at >= _naive_utc(start)))
+        if end is not None:
+            conds.append(_as_bool_expr(c.valid_at < _naive_utc(end)))
+        if user_only:
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
+        stmt = select(cls).where(*conds).order_by(*order).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_recent_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        limit: int = 120,
+        *,
+        max_valid_at: Optional[datetime] = None,
     ) -> list["AIMemEpisode"]:
         keys = [sk for sk in scope_keys if sk]
         if not keys or limit <= 0:
             return []
         c = _model_table(cls).c
-        conds: list[ColumnElement[bool]] = [
-            _as_bool_expr(c.scope_key.in_(keys)),
-            _as_bool_expr(c.valid_at >= _naive_utc(start)),
-            _as_bool_expr(c.valid_at < _naive_utc(end)),
-        ]
-        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=ascending)
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if max_valid_at is not None:
+            conds.append(_as_bool_expr(c.valid_at <= _naive_utc(max_valid_at)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=False)
         stmt = select(cls).where(*conds).order_by(*order).limit(limit)
         result = await session.execute(stmt)
         return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_timeline_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        limit: int = 1200,
+        max_valid_at: Optional[datetime] = None,
+        user_only: bool = True,
+    ) -> list["AIMemEpisode"]:
+        """按时间升序拉取片段时间线，供目录模式跨全期均匀浏览与排序核对。"""
+        keys = [sk for sk in scope_keys if sk]
+        if not keys or limit <= 0:
+            return []
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [_as_bool_expr(c.scope_key.in_(keys))]
+        if max_valid_at is not None:
+            conds.append(_as_bool_expr(c.valid_at <= _naive_utc(max_valid_at)))
+        if user_only:
+            conds.extend(_user_only_like_conds(_as_str_col(c.content)))
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(limit)
+        result = await session.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_turn_context_for_episode(
+        cls,
+        session: AsyncSession,
+        ep: "AIMemEpisode",
+        *,
+        assistant_window_sec: int = 5,
+        max_valid_at: Optional[datetime] = None,
+    ) -> tuple[list["AIMemEpisode"], list["AIMemEpisode"]]:
+        """取同时间戳分块与紧邻的首条助手回复分块，还原完整一问一答上下文。"""
+        from datetime import timedelta
+
+        from gsuid_core.ai_core.memory.privacy import is_assistant_episode
+
+        if ep.valid_at is None or not ep.scope_key:
+            return [ep], []
+        base_dt = _naive_utc(ep.valid_at)
+        end_dt = base_dt + timedelta(seconds=max(1, assistant_window_sec))
+        if max_valid_at is not None:
+            clk = _naive_utc(max_valid_at)
+            if base_dt > clk:
+                return [], []
+            if clk < end_dt:
+                end_dt = clk
+        c = _model_table(cls).c
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(c.scope_key == ep.scope_key),
+            _as_bool_expr(c.valid_at >= base_dt),
+            _as_bool_expr(c.valid_at <= end_dt),
+        ]
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(24)
+        rows = list((await session.execute(stmt)).scalars().all())
+        if not rows:
+            return [ep], []
+        target_is_asst = is_assistant_episode(ep.content or "")
+        same_chunks: list[AIMemEpisode] = [
+            r
+            for r in rows
+            if r.valid_at is not None
+            and _naive_utc(r.valid_at) == base_dt
+            and is_assistant_episode(r.content or "") == target_is_asst
+        ]
+        if not same_chunks:
+            same_chunks = [ep]
+        follow_asst: list[AIMemEpisode] = []
+        if not target_is_asst:
+            first_asst_dt: datetime | None = None
+            for r in rows:
+                if r.valid_at is None:
+                    continue
+                r_dt = _naive_utc(r.valid_at)
+                if r_dt <= base_dt:
+                    continue
+                if ep.session_id and r.session_id and r.session_id != ep.session_id:
+                    continue
+                if not is_assistant_episode(r.content or ""):
+                    continue
+                if first_asst_dt is None:
+                    first_asst_dt = r_dt
+                if r_dt == first_asst_dt:
+                    follow_asst.append(r)
+                else:
+                    break
+        return same_chunks, follow_asst
+
+    @classmethod
+    @with_read_session
+    async def list_following_assistant_map(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        user_episodes: Sequence["AIMemEpisode"],
+        *,
+        window_sec: int = 5,
+        max_valid_at: Optional[datetime] = None,
+    ) -> dict[str, str]:
+        """单次查询为一批人类片段配对紧邻助手回复原文（返回 {user_ep.id: stitched_text}）。"""
+        from datetime import timedelta
+
+        keys = [sk for sk in scope_keys if sk]
+        valid_users = [u for u in user_episodes if u.valid_at is not None and u.scope_key]
+        if not keys or not valid_users:
+            return {}
+        min_dt = min(_naive_utc(u.valid_at) for u in valid_users if u.valid_at is not None)
+        max_dt = max(_naive_utc(u.valid_at) for u in valid_users if u.valid_at is not None) + timedelta(
+            seconds=max(1, window_sec)
+        )
+        if max_valid_at is not None:
+            clk = _naive_utc(max_valid_at)
+            if clk < max_dt:
+                max_dt = clk
+        c = _model_table(cls).c
+        content_col = _as_str_col(c.content)
+        asst_cond = _as_bool_expr(
+            content_col.like("assistant:%") | content_col.like("[我此前说过]%") | content_col.like("__assistant_%")
+        )
+        conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(c.scope_key.in_(keys)),
+            asst_cond,
+            _as_bool_expr(c.valid_at >= min_dt),
+            _as_bool_expr(c.valid_at <= max_dt),
+        ]
+        order = _time_order(_as_dt_col(c.valid_at), _as_str_col(c.id), ascending=True)
+        stmt = select(cls).where(*conds).order_by(*order).limit(2400)
+        asst_rows = list((await session.execute(stmt)).scalars().all())
+        if not asst_rows:
+            return {}
+        grouped: dict[str, list[tuple[datetime, str, list[str]]]] = {}
+        by_key: dict[tuple[str, datetime], tuple[str, list[str]]] = {}
+        for row in asst_rows:
+            if row.valid_at is None:
+                continue
+            r_dt = _naive_utc(row.valid_at)
+            pair_key = (row.scope_key, r_dt)
+            if pair_key not in by_key:
+                by_key[pair_key] = (row.session_id or "", [row.content or ""])
+                grouped.setdefault(row.scope_key, []).append((r_dt, *by_key[pair_key]))
+            else:
+                by_key[pair_key][1].append(row.content or "")
+        out: dict[str, str] = {}
+        for u in valid_users:
+            if u.valid_at is None or u.scope_key not in grouped:
+                continue
+            u_dt = _naive_utc(u.valid_at)
+            for a_dt, a_sid, parts in grouped[u.scope_key]:
+                delta = (a_dt - u_dt).total_seconds()
+                if delta <= 0:
+                    continue
+                if delta > window_sec:
+                    break
+                if u.session_id and a_sid and a_sid != u.session_id:
+                    continue
+                stitched = stitch_episode_chunks(parts)
+                if stitched:
+                    out[u.id] = stitched
+                break
+        return out
 
     @classmethod
     @with_read_session
@@ -1625,6 +1853,127 @@ class AIMemEntity(SQLModel, table=True):
 
     @classmethod
     @with_read_session
+    async def list_catalog_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        entity_kinds: Sequence[str] | None = None,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        limit: int = 120,
+    ) -> list[tuple["AIMemEntity", int]]:
+        """按范围列出实体目录及其活跃事实边计数，SQL 下推大类与私聊归属过滤后再排序。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        active_states = ["active", "contradicted"]
+        kinds = [k for k in entity_kinds if k] if entity_kinds else []
+        edge_conds: list[ColumnElement[bool]] = [
+            _as_bool_expr(col(AIMemEdge.scope_key).in_(scopes)),
+            _as_bool_expr(col(AIMemEdge.resolution_state).in_(active_states)),
+        ]
+        dm_cond = AIMemEdge._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            edge_conds.append(dm_cond)
+        src_stmt = select(col(AIMemEdge.source_entity_id), func.count(col(AIMemEdge.id))).where(*edge_conds)
+        tgt_stmt = select(col(AIMemEdge.target_entity_id), func.count(col(AIMemEdge.id))).where(
+            *edge_conds,
+            col(AIMemEdge.target_entity_id) != col(AIMemEdge.source_entity_id),
+        )
+        if kinds:
+            src_stmt = src_stmt.join(cls, col(cls.id) == col(AIMemEdge.source_entity_id)).where(
+                col(cls.entity_kind).in_(kinds)
+            )
+            tgt_stmt = tgt_stmt.join(cls, col(cls.id) == col(AIMemEdge.target_entity_id)).where(
+                col(cls.entity_kind).in_(kinds)
+            )
+        src_stmt = src_stmt.group_by(col(AIMemEdge.source_entity_id))
+        tgt_stmt = tgt_stmt.group_by(col(AIMemEdge.target_entity_id))
+        counts: dict[str, int] = {}
+        for eid, cnt in (await session.execute(src_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = (counts[eid] if eid in counts else 0) + int(cnt)
+        for eid, cnt in (await session.execute(tgt_stmt)).all():
+            if isinstance(eid, str) and eid:
+                counts[eid] = (counts[eid] if eid in counts else 0) + int(cnt)
+
+        deg_cap = max(limit * 3, 240)
+        top_deg_ids = [eid for eid, _ in sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:deg_cap]]
+        entities_by_id: dict[str, AIMemEntity] = {}
+        if top_deg_ids:
+            deg_stmt = select(cls).where(col(cls.scope_key).in_(scopes), col(cls.id).in_(top_deg_ids))
+            if kinds:
+                deg_stmt = deg_stmt.where(col(cls.entity_kind).in_(kinds))
+            for ent in (await session.execute(deg_stmt)).scalars().all():
+                entities_by_id[ent.id] = ent
+        if len(entities_by_id) < limit:
+            rec_stmt = select(cls).where(col(cls.scope_key).in_(scopes))
+            if dm_group_touch_entity_ids is not None:
+                touch_ids = list(dict.fromkeys(eid for eid in dm_group_touch_entity_ids if eid))
+                non_group_cond = _as_bool_expr(not_(col(cls.scope_key).startswith("group:")))
+                if touch_ids:
+                    rec_stmt = rec_stmt.where(or_(non_group_cond, _as_bool_expr(col(cls.id).in_(touch_ids))))
+                else:
+                    rec_stmt = rec_stmt.where(non_group_cond)
+            if kinds:
+                rec_stmt = rec_stmt.where(col(cls.entity_kind).in_(kinds))
+            rec_stmt = rec_stmt.order_by(col(cls.updated_at).desc()).limit(max(limit * 2, 160))
+            for ent in (await session.execute(rec_stmt)).scalars().all():
+                if ent.id not in entities_by_id:
+                    entities_by_id[ent.id] = ent
+        if not entities_by_id:
+            return []
+        ranked = sorted(
+            ((ent, counts[ent.id] if ent.id in counts else 0) for ent in entities_by_id.values()),
+            key=lambda pair: (pair[1], pair[0].updated_at),
+            reverse=True,
+        )
+        return [(ent, cnt) for ent, cnt in ranked[:limit]]
+
+    @classmethod
+    @with_read_session
+    async def list_in_date_range_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        include_ids: Collection[str] = (),
+        entity_kinds: Sequence[str] | None = None,
+        max_created_at: Optional[datetime] = None,
+        limit: int = 120,
+    ) -> list["AIMemEntity"]:
+        """列出在日期区间 [start_dt, end_dt) 内创建或被区间边触达的实体。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        norm_start = _naive_utc(start_dt) if start_dt is not None else None
+        norm_end = _naive_utc(end_dt) if end_dt is not None else None
+        created_conds: list[ColumnElement[bool]] = []
+        if norm_start is not None:
+            created_conds.append(_as_bool_expr(col(cls.created_at) >= norm_start))
+        if norm_end is not None:
+            created_conds.append(_as_bool_expr(col(cls.created_at) < norm_end))
+        range_branches: list[ColumnElement[bool]] = []
+        if created_conds:
+            range_branches.append(_as_bool_expr(and_(*created_conds)))
+        ids = list(dict.fromkeys(eid for eid in include_ids if eid))[:500]
+        if ids:
+            range_branches.append(_as_bool_expr(col(cls.id).in_(ids)))
+        if not range_branches:
+            return []
+        stmt = select(cls).where(col(cls.scope_key).in_(scopes), or_(*range_branches))
+        kinds = [k for k in entity_kinds if k] if entity_kinds else []
+        if kinds:
+            stmt = stmt.where(col(cls.entity_kind).in_(kinds))
+        if max_created_at is not None:
+            stmt = stmt.where(col(cls.created_at) <= _naive_utc(max_created_at))
+        stmt = stmt.order_by(col(cls.updated_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
     async def list_page_by_scope(
         cls,
         session: AsyncSession,
@@ -1832,6 +2181,7 @@ class AIMemEdge(SQLModel, table=True):
         Index("ix_mem_edge_scope_thread_time", "scope_key", "thread_id", "valid_at", "turn_index"),
         Index("ix_mem_edge_scope_state", "scope_key", "resolution_state"),
         Index("ix_mem_edge_scope_id", "scope_key", "id"),
+        Index("ix_mem_edge_scope_event_at", "scope_key", "event_at"),
         Index("ix_mem_edge_valid_at", "valid_at"),
     )
 
@@ -2074,6 +2424,90 @@ class AIMemEdge(SQLModel, table=True):
                 bucket.append(row)
                 grouped[tid] = bucket
         return grouped
+
+    @classmethod
+    @with_read_session
+    async def list_by_scopes_date_range(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        start_dt: Optional[datetime] = None,
+        end_dt: Optional[datetime] = None,
+        limit: int = 120,
+        include_inactive: bool = False,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        contains_any: Sequence[str] | None = None,
+    ) -> list["AIMemEdge"]:
+        """按半开日期区间 [start_dt, end_dt) 查询事实边（支持私聊归属与词面下推）。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        norm_start = _naive_utc(start_dt) if start_dt is not None else None
+        norm_end = _naive_utc(end_dt) if end_dt is not None else None
+        stmt = select(cls).where(col(cls.scope_key).in_(scopes))
+        if not include_inactive:
+            stmt = stmt.where(col(cls.resolution_state).in_(["active", "contradicted"]))
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            stmt = stmt.where(dm_cond)
+        toks = [tok.lower() for tok in (contains_any or ()) if tok][:6]
+        if toks:
+            stmt = stmt.where(or_(*(func.lower(col(cls.fact)).contains(tok, autoescape=True) for tok in toks)))
+        if norm_start is not None and norm_end is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) >= norm_start, col(cls.event_at) < norm_end),
+                    and_(col(cls.valid_at) >= norm_start, col(cls.valid_at) < norm_end),
+                )
+            )
+        elif norm_start is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) >= norm_start),
+                    col(cls.valid_at) >= norm_start,
+                )
+            )
+        elif norm_end is not None:
+            stmt = stmt.where(
+                or_(
+                    and_(col(cls.event_at).is_not(None), col(cls.event_at) < norm_end),
+                    col(cls.valid_at) < norm_end,
+                )
+            )
+        stmt = stmt.order_by(col(cls.valid_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
+
+    @classmethod
+    @with_read_session
+    async def list_active_by_scopes(
+        cls,
+        session: AsyncSession,
+        scope_keys: Sequence[str],
+        *,
+        limit: int = 150,
+        max_valid_at: Optional[datetime] = None,
+        dm_group_touch_entity_ids: Collection[str] | None = None,
+        contains_any: Sequence[str] | None = None,
+    ) -> list["AIMemEdge"]:
+        """按范围列出活跃/冲突事实边（支持私聊归属与词面下推），按 valid_at 倒序。"""
+        scopes = [sk for sk in scope_keys if sk]
+        if not scopes or limit <= 0:
+            return []
+        stmt = select(cls).where(
+            col(cls.scope_key).in_(scopes),
+            col(cls.resolution_state).in_(["active", "contradicted"]),
+        )
+        dm_cond = cls._dm_group_touch_cond(dm_group_touch_entity_ids)
+        if dm_cond is not None:
+            stmt = stmt.where(dm_cond)
+        toks = [tok.lower() for tok in (contains_any or ()) if tok][:6]
+        if toks:
+            stmt = stmt.where(or_(*(func.lower(col(cls.fact)).contains(tok, autoescape=True) for tok in toks)))
+        if max_valid_at is not None:
+            stmt = stmt.where(col(cls.valid_at) <= _naive_utc(max_valid_at))
+        stmt = stmt.order_by(col(cls.valid_at).desc()).limit(limit)
+        return list((await session.execute(stmt)).scalars().all())
 
     @classmethod
     @with_read_session

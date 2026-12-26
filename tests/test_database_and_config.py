@@ -244,58 +244,6 @@ def test_restart_env_guard_and_supervisor(tmp_path: Path, monkeypatch: pytest.Mo
     assert Supervisor(["core"], {}).run() == 3
     assert commands == [["core"], ["core"]]
 
-
-def test_sqlite_wal_keepalive_keeps_wal_and_allows_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """常驻连接开着时，会话关闭不再删建 -wal；自动/手动 checkpoint 仍能完成；关掉后 WAL 正常清理。"""
-    import sqlite3
-
-    db = tmp_path / "keepalive.db"
-    wal = Path(str(db) + "-wal")
-    base_models._enable_sqlite_wal(str(db))
-    conn = sqlite3.connect(str(db))
-    conn.execute("CREATE TABLE t(x)")
-    conn.commit()
-    conn.close()
-    monkeypatch.setattr(base_models, "_sqlite_wal_keepalive_conn", None)
-
-    def session_write(value: int) -> None:
-        conn = sqlite3.connect(str(db))
-        conn.execute("INSERT INTO t VALUES (?)", (value,))
-        conn.commit()
-        conn.close()
-
-    # 没有常驻连接：每个会话关闭都是最后一条连接，WAL 被删
-    session_write(0)
-    assert not wal.exists()
-
-    base_models._open_sqlite_wal_keepalive(str(db))
-    try:
-        keepalive = base_models._sqlite_wal_keepalive_conn
-        assert keepalive is not None
-        base_models._open_sqlite_wal_keepalive(str(db))  # 重复调用不另开
-        assert base_models._sqlite_wal_keepalive_conn is keepalive
-
-        inodes = set()
-        for i in range(1, 21):
-            session_write(i)
-            assert wal.exists()
-            inodes.add(wal.stat().st_ino)
-        assert len(inodes) == 1
-
-        # 常驻连接不持有读事务，不挡 checkpoint
-        conn = sqlite3.connect(str(db))
-        busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-        conn.close()
-        assert busy == 0 and log_frames == checkpointed
-    finally:
-        base_models._close_sqlite_wal_keepalive()
-
-    assert base_models._sqlite_wal_keepalive_conn is None
-    assert not wal.exists()
-    conn = sqlite3.connect(str(db))
-    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 21
-    conn.close()
-    base_models._close_sqlite_wal_keepalive()  # 已关闭时再调不报错
     # sync 成功：标记清掉
     supervisor_mod.mark_pending_dep_sync("core update")
     commands.clear()
@@ -1670,6 +1618,675 @@ def test_session_logs_task_kind_filter_and_categories(
         assert orphan_item["updated_at"] == 1700000045.0
         assert orphan_item["updated_at_str"] is not None
 
+        # 产出物与工具落盘：生成时间筛选、摘要/正文 FTS5 检索、详情命中片段与回滚孤儿清理
+        from datetime import datetime as _dt
+
+        from sqlalchemy import delete as _sql_delete
+
+        import gsuid_core.webconsole.artifacts_api as art_api
+        import gsuid_core.webconsole.tool_outputs_api as to_api
+        import gsuid_core.ai_core.planning.outputs_fts as outputs_fts_mod
+        from gsuid_core.ai_core.planning.models import AIAgentTask, AIAgentArtifact
+        from gsuid_core.ai_core.planning.tool_output_store import AIToolOutputRecord
+
+        art_root = tmp_path / "artifacts_root"
+        art_root.mkdir()
+        fts_store = outputs_fts_mod.OutputsFtsStore(tmp_path / "outputs_fts.db")
+        monkeypatch.setattr(outputs_fts_mod, "ARTIFACT_ROOT", art_root)
+        monkeypatch.setattr(outputs_fts_mod, "_DEFAULT_STORE", fts_store)
+        monkeypatch.setattr(art_api, "ARTIFACT_ROOT", art_root)
+        monkeypatch.setattr(to_api, "ARTIFACT_ROOT", art_root)
+
+        disk_art = art_root / "art_report.md"
+        disk_art.write_text("前置背景\n正文隐藏暗号 alpha777 落盘内容\n尾部总结", encoding="utf-8")
+        disk_img = art_root / "render.png"
+        disk_img.write_bytes(b"\x89PNG\r\n\x1a\nfakeimgpayload")
+        disk_nomime_img = art_root / "legacy_nomime.bin"
+        disk_nomime_img.write_bytes(b"\x89PNG\r\n\x1a\n\x00nomimebinarysecret")
+        disk_hot = art_root / "hot_kana.md"
+        hot_kana_text = "熱書きテスト ツールテスト ひらがな検索 本文"
+        disk_hot.write_text(hot_kana_text, encoding="utf-8")
+        disk_to = art_root / "to_search.md"
+        disk_to.write_text("工具落盘正文：命中信号 beta888 与策略复核", encoding="utf-8")
+
+        try:
+            async with isolated_sqlite_db(
+                tmp_path,
+                monkeypatch,
+                db_name="outputs-fts-api.db",
+                tables=[
+                    SQLModel.metadata.tables["aiagenttask"],
+                    SQLModel.metadata.tables["aiagentartifact"],
+                    SQLModel.metadata.tables["aitooloutputrecord"],
+                ],
+            ) as (_fts_eng, fts_maker):
+                async with fts_maker() as s:
+                    s.add_all(
+                        [
+                            AIAgentTask(
+                                id="root_1001",
+                                root_task_id="root_1001",
+                                goal="测试任务",
+                                owner_user_id="100000001",
+                                scope_key="group:100000001",
+                                bot_id="onebot",
+                            ),
+                            AIAgentArtifact(
+                                id="res_fts_0001",
+                                root_task_id="root_1001",
+                                task_id="task_1001",
+                                from_profile="report_agent",
+                                artifact_kind="report",
+                                mime="text/markdown",
+                                summary="测试日报甲 100%",
+                                payload_path=str(disk_art),
+                                size_bytes=disk_art.stat().st_size,
+                                created_at=_dt(2026, 12, 20, 10, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                            AIAgentArtifact(
+                                id="res_fts_0002",
+                                root_task_id="root_1001",
+                                task_id="task_1002",
+                                from_profile="render_agent",
+                                artifact_kind="output",
+                                mime="image/png",
+                                summary="测试图片产物",
+                                payload_path=str(disk_img),
+                                size_bytes=disk_img.stat().st_size,
+                                created_at=_dt(2026, 12, 24, 14, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                            AIAgentArtifact(
+                                id="res_fts_0003",
+                                root_task_id="root_1001",
+                                task_id="task_1003",
+                                from_profile="report_agent",
+                                artifact_kind="log",
+                                mime="text/plain",
+                                summary="测试过期日志",
+                                payload_inline="过期日志内容",
+                                size_bytes=18,
+                                created_at=_dt(2026, 12, 24, 16, 0, 0),
+                                expires_at=_dt(2020, 1, 1, 0, 0, 0),
+                            ),
+                            AIToolOutputRecord(
+                                id="to_fts_0001",
+                                root_task_id="root_1001",
+                                task_id="task_1001",
+                                session_id="sess_1",
+                                owner_user_id="100000001",
+                                scope_key="group_1",
+                                tool_name="web_search",
+                                summary="工具摘要乙",
+                                date_str="2026-12-22",
+                                payload_path=str(disk_to),
+                                size_bytes=disk_to.stat().st_size,
+                                created_at=_dt(2026, 12, 22, 9, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                            AIToolOutputRecord(
+                                id="to_fts_0002",
+                                root_task_id="root_1001",
+                                task_id="task_1002",
+                                session_id="sess_2",
+                                owner_user_id="100000001",
+                                scope_key="group_1",
+                                tool_name="fetch_doc",
+                                summary="工具摘要丙",
+                                date_str="2026-12-24",
+                                payload_inline="内联正文信号 gamma999",
+                                size_bytes=30,
+                                created_at=_dt(2026, 12, 24, 18, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                        ]
+                    )
+                    await s.commit()
+
+                admin = make_session_record()
+                # 1) 回填未就绪时：摘要搜索自动回退 SQL（且转义 %）+ 生成时间与类型筛选生效
+                sql_kw = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="100%",
+                    search_body=False,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert sql_kw["data"]["search_engine"] == "sql"
+                assert [i["id"] for i in sql_kw["data"]["items"]] == ["res_fts_0001"]
+
+                day_art = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    created_from="2026-12-24",
+                    created_to="2026-12-24",
+                    search_body=False,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert [i["id"] for i in day_art["data"]["items"]] == ["res_fts_0002"]
+
+                exp_log = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    artifact_kind="log",
+                    created_from="2026-12-24",
+                    created_to="2026-12-24",
+                    search_body=False,
+                    include_expired=True,
+                    limit=50,
+                    offset=0,
+                )
+                assert [i["id"] for i in exp_log["data"]["items"]] == ["res_fts_0003"]
+
+                fp_meta = await art_api.list_artifact_from_profiles(_=admin, include_expired=False)
+                assert "report" in fp_meta["data"]["artifact_kinds"]
+                assert "output" in fp_meta["data"]["artifact_kinds"]
+
+                # 2) 对账后：search_body=False 保持 SQL（保留子串与 %/_ 字面量），search_body=True 走 FTS5 正文检索
+                upserted, pruned = await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                assert upserted == 5 and pruned == 0 and fts_store.status()["ready"] is True
+
+                art_meta_only = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="alpha777",
+                    search_body=False,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert art_meta_only["data"]["search_engine"] == "sql" and art_meta_only["data"]["total"] == 0
+
+                art_mid_substr = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="fts_0001",
+                    search_body=False,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert art_mid_substr["data"]["search_engine"] == "sql"
+                assert [i["id"] for i in art_mid_substr["data"]["items"]] == ["res_fts_0001"]
+
+                art_pct_after = await art_api.list_artifacts(
+                    _=admin, scope="all", keyword="100%", search_body=False, include_expired=False, limit=50, offset=0
+                )
+                assert art_pct_after["data"]["search_engine"] == "sql"
+                assert [i["id"] for i in art_pct_after["data"]["items"]] == ["res_fts_0001"]
+
+                art_full = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="alpha777",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert art_full["data"]["search_engine"] == "fts"
+                assert [i["id"] for i in art_full["data"]["items"]] == ["res_fts_0001"]
+                art_det = await art_api.get_artifact_detail("res_fts_0001", _=admin, keyword="alpha777")
+                assert any("alpha777" in snip for snip in art_det["data"]["match_snippets"])
+
+                # 二进制图片不索引正文，但仍可按摘要检索
+                img_body = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="fakeimgpayload",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert img_body["data"]["total"] == 0
+
+                # 工具落盘：search_body=False 保持 SQL，search_body=True 走 FTS5 + 详情命中片段
+                to_meta = await to_api.list_tool_outputs(
+                    _={}, keyword="beta888", search_body=False, include_expired=False, limit=50, offset=0
+                )
+                assert to_meta["data"]["search_engine"] == "sql" and to_meta["data"]["total"] == 0
+                to_full = await to_api.list_tool_outputs(
+                    _={}, keyword="beta888", search_body=True, include_expired=False, limit=50, offset=0
+                )
+                assert to_full["data"]["search_engine"] == "fts"
+                assert [i["id"] for i in to_full["data"]["items"]] == ["to_fts_0001"]
+                to_det = await to_api.get_tool_output_detail(
+                    "to_fts_0001", _={}, preview_chars=12000, keyword="beta888"
+                )
+                assert any("beta888" in snip for snip in to_det["data"]["match_snippets"])
+
+                to_day = await to_api.list_tool_outputs(
+                    _={},
+                    created_from="2026-12-23",
+                    created_to="2026-12-24",
+                    search_body=False,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert [i["id"] for i in to_day["data"]["items"]] == ["to_fts_0002"]
+
+                # 2.5) demote_prior_image_outputs 只降级同任务 output 图片，不得误改 report 等其他产物
+                async with fts_maker() as s:
+                    s.add_all(
+                        [
+                            AIAgentArtifact(
+                                id="res_demote_img_old",
+                                root_task_id="root_1001",
+                                task_id="task_demote_1",
+                                from_profile="render_agent",
+                                artifact_kind="output",
+                                mime="image/png",
+                                summary="旧渲染图 demotetag",
+                                payload_path="",
+                                size_bytes=10,
+                                created_at=_dt(2026, 12, 24, 10, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                            AIAgentArtifact(
+                                id="res_demote_img_new",
+                                root_task_id="root_1001",
+                                task_id="task_demote_1",
+                                from_profile="render_agent",
+                                artifact_kind="output",
+                                mime="image/png",
+                                summary="新渲染图 demotetag",
+                                payload_path="",
+                                size_bytes=10,
+                                created_at=_dt(2026, 12, 24, 11, 0, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                            AIAgentArtifact(
+                                id="res_demote_rep",
+                                root_task_id="root_1001",
+                                task_id="task_demote_1",
+                                from_profile="report_agent",
+                                artifact_kind="report",
+                                mime="text/markdown",
+                                summary="同任务报告 demotetag",
+                                payload_inline="同任务报告正文 demotebody",
+                                size_bytes=28,
+                                created_at=_dt(2026, 12, 24, 10, 30, 0),
+                                expires_at=_dt(2099, 1, 1, 0, 0, 0),
+                            ),
+                        ]
+                    )
+                    await s.commit()
+                await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                demoted = await AIAgentArtifact.demote_prior_image_outputs("task_demote_1", "res_demote_img_new")
+                assert demoted == 1
+                rep_check = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    artifact_kind="report",
+                    keyword="demotebody",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert [i["id"] for i in rep_check["data"]["items"]] == ["res_demote_rep"]
+                draft_check = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    artifact_kind="draft",
+                    keyword="demotetag",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert [i["id"] for i in draft_check["data"]["items"]] == ["res_demote_img_old"]
+
+                # 2.6) 延长 TTL 后对账只同步 expires_at，不重读盘重索引正文
+                await art_api.extend_artifact_ttl("res_fts_0001", _=admin, days=90)
+                up_ttl, pr_ttl = await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                assert up_ttl == 0 and pr_ttl == 0
+
+                # 2.7) 热写落盘文档用 body_text_hint，签名与 SQL 一致且支持日文假名检索
+                hot_dt = _dt(2026, 12, 24, 19, 0, 0)
+                hot_exp = _dt(2099, 1, 1, 0, 0, 0)
+                async with fts_maker() as s:
+                    s.add_all(
+                        [
+                            AIAgentArtifact(
+                                id="res_hot_kana",
+                                root_task_id="root_1001",
+                                task_id="task_hot_1",
+                                from_profile="report_agent",
+                                artifact_kind="report",
+                                mime="text/markdown",
+                                summary="假名热写回归",
+                                payload_inline=None,
+                                payload_path=str(disk_hot),
+                                size_bytes=disk_hot.stat().st_size,
+                                created_at=hot_dt,
+                                expires_at=hot_exp,
+                            ),
+                            AIAgentArtifact(
+                                id="res_nomime_bin",
+                                root_task_id="root_1001",
+                                task_id="task_nomime_1",
+                                from_profile="render_agent",
+                                artifact_kind="output",
+                                mime="",
+                                summary="无MIME历史二进制",
+                                payload_inline=None,
+                                payload_path=str(disk_nomime_img),
+                                size_bytes=disk_nomime_img.stat().st_size,
+                                created_at=hot_dt,
+                                expires_at=hot_exp,
+                            ),
+                        ]
+                    )
+                    await s.commit()
+                await outputs_fts_mod._index_artifact_snapshots(
+                    [
+                        outputs_fts_mod.ArtifactFtsSnapshot(
+                            doc_id="res_hot_kana",
+                            root_task_id="root_1001",
+                            task_id="task_hot_1",
+                            from_profile="report_agent",
+                            artifact_kind="report",
+                            mime="text/markdown",
+                            summary="假名热写回归",
+                            payload_inline=None,
+                            payload_path=str(disk_hot),
+                            size_bytes=disk_hot.stat().st_size,
+                            created_at=hot_dt,
+                            expires_at=hot_exp,
+                            body_text_hint=hot_kana_text,
+                        )
+                    ],
+                    store=fts_store,
+                )
+                # 对账仅补录 res_nomime_bin（1 条），不得把已热写的 res_hot_kana 误判为签名失配而重读盘
+                up_hot, pr_hot = await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                assert up_hot == 1 and pr_hot == 0
+                kana_hit = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="ツールテスト",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert kana_hit["data"]["search_engine"] == "fts"
+                assert [i["id"] for i in kana_hit["data"]["items"]] == ["res_hot_kana"]
+                # 无 MIME 的 PNG 二进制正文被魔数/NUL 拦截，详情自动识别为图片而非 UTF-8 乱码
+                nomime_hit = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="nomimebinarysecret",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert nomime_hit["data"]["total"] == 0
+                nomime_det = await art_api.get_artifact_detail("res_nomime_bin", _=admin)
+                assert nomime_det["data"]["payload_kind"] == "image"
+                assert nomime_det["data"]["mime"] == "image/png"
+                assert nomime_det["data"]["payload_preview"] is None
+
+                # 无 MIME 的 PDF 等非图片二进制文件在详情中标记 binary，不产出乱码预览
+                disk_pdf = art_root / "legacy_nomime.pdf"
+                disk_pdf.write_bytes(b"%PDF-1.7\n\x00pdfsecretbody")
+                async with fts_maker() as s:
+                    s.add(
+                        AIAgentArtifact(
+                            id="res_nomime_pdf",
+                            root_task_id="root_1001",
+                            task_id="task_nomime_2",
+                            from_profile="render_agent",
+                            artifact_kind="output",
+                            mime="",
+                            summary="无MIME历史PDF",
+                            payload_inline=None,
+                            payload_path=str(disk_pdf),
+                            size_bytes=disk_pdf.stat().st_size,
+                            created_at=hot_dt,
+                            expires_at=hot_exp,
+                        )
+                    )
+                    await s.commit()
+                pdf_det = await art_api.get_artifact_detail("res_nomime_pdf", _=admin, keyword="pdfsecretbody")
+                assert pdf_det["data"]["payload_kind"] == "binary"
+                assert pdf_det["data"]["payload_preview"] is None
+                assert pdf_det["data"]["match_snippets"] == []
+
+                # 2.8) 对账期在线删除/更新防旧快照回写 + FTS 不可用时对账短路 + 查询词元上限防护
+                fts_store.begin_reconcile()
+                try:
+                    fts_store.delete_docs("artifact", ["res_race_del"])
+                    fts_store.update_expires_batch("artifact", [("res_hot_kana", "2099-06-01T00:00:00.000000")])
+                    race_entry = outputs_fts_mod.build_artifact_entry(
+                        doc_id="res_race_del",
+                        root_task_id="root_1001",
+                        task_id="task_race",
+                        from_profile="report_agent",
+                        artifact_kind="report",
+                        mime="text/plain",
+                        summary="竞态删除测试",
+                        payload_inline="竞态复活正文 racedelbody",
+                        payload_path="",
+                        size_bytes=32,
+                        created_at=hot_dt,
+                        expires_at=hot_exp,
+                    )
+                    assert fts_store.upsert_batch([race_entry], skip_reconcile_mutated=True) == 0
+                    assert (
+                        fts_store.update_expires_batch(
+                            "artifact",
+                            [("res_hot_kana", "2020-01-01T00:00:00.000000")],
+                            skip_reconcile_mutated=True,
+                        )
+                        == 0
+                    )
+                finally:
+                    fts_store.end_reconcile()
+                race_res = fts_store.search(kind="artifact", keyword="racedelbody", include_body=True)
+                assert race_res is not None and race_res["total"] == 0
+                assert fts_store.list_meta_state("artifact")["res_hot_kana"].expires_at == "2099-06-01T00:00:00.000000"
+
+                disabled_store = outputs_fts_mod.OutputsFtsStore(tmp_path / "disabled_fts.db")
+                disabled_store._initialized = True
+                disabled_store._fts_available = False
+                assert await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=disabled_store) == (0, 0)
+                assert disabled_store.status()["ready"] is False and disabled_store.status()["indexing"] is False
+
+                # 2.9) 跨 SQLite 3.43 旧 schema 版本自动重建，避免无 contentless_delete 表 DELETE 崩溃
+                import sqlite3 as _sqlite3
+
+                legacy_db = tmp_path / "legacy_schema_fts.db"
+                with _sqlite3.connect(str(legacy_db)) as lc:
+                    lc.executescript(
+                        "CREATE TABLE meta_kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+                        "INSERT INTO meta_kv(k, v) VALUES ('schema_version', '3');"
+                        "CREATE TABLE doc_meta (rowid INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
+                        "doc_id TEXT NOT NULL, UNIQUE (kind, doc_id));"
+                        "CREATE VIRTUAL TABLE doc_fts USING fts5(meta_text, body_text, content='', detail=column);"
+                    )
+                migrated_store = outputs_fts_mod.OutputsFtsStore(legacy_db)
+                try:
+                    migrated_entry = outputs_fts_mod.build_artifact_entry(
+                        doc_id="res_mig_1",
+                        root_task_id="root_1001",
+                        task_id="task_mig",
+                        from_profile="report_agent",
+                        artifact_kind="report",
+                        mime="text/plain",
+                        summary="升级迁移回归",
+                        payload_inline="迁移正文 migtoken123",
+                        payload_path="",
+                        size_bytes=24,
+                        created_at=hot_dt,
+                        expires_at=hot_exp,
+                    )
+                    assert migrated_store.upsert_batch([migrated_entry]) == 1
+                    assert migrated_store.delete_docs("artifact", ["res_mig_1"]) == 1
+                finally:
+                    migrated_store.close()
+
+                # 2.10) 写事务异常自动回滚，不留脏 transaction；轻量状态接口纯内存返回
+                broken_store = outputs_fts_mod.OutputsFtsStore(tmp_path / "rollback_fts.db")
+                try:
+                    broken_store.ensure_initialized()
+                    assert broken_store._write_conn is not None
+                    broken_store._write_conn.execute(
+                        "CREATE TRIGGER tr_abort_rb BEFORE INSERT ON doc_meta "
+                        "WHEN NEW.doc_id = 'res_rb_bad' "
+                        "BEGIN SELECT RAISE(ABORT, 'boom'); END;"
+                    )
+                    broken_store._write_conn.commit()
+                    raised = False
+                    try:
+                        broken_store.upsert_batch(
+                            [
+                                outputs_fts_mod.FtsDocEntry(
+                                    kind="artifact",
+                                    doc_id="res_rb_ok",
+                                    root_task_id="r",
+                                    task_id="t",
+                                    owner_user_id="",
+                                    scope_key="",
+                                    session_id="",
+                                    source_name="s",
+                                    artifact_kind="output",
+                                    created_at="2026-12-24T00:00:00.000000",
+                                    expires_at=None,
+                                    content_sig="sig",
+                                    meta_text="ok",
+                                    body_text="ok",
+                                ),
+                                outputs_fts_mod.FtsDocEntry(
+                                    kind="artifact",
+                                    doc_id="res_rb_bad",
+                                    root_task_id="r",
+                                    task_id="t",
+                                    owner_user_id="",
+                                    scope_key="",
+                                    session_id="",
+                                    source_name="s",
+                                    artifact_kind="output",
+                                    created_at="2026-12-24T00:00:00.000000",
+                                    expires_at=None,
+                                    content_sig="sig",
+                                    meta_text="bad",
+                                    body_text="bad",
+                                ),
+                            ]
+                        )
+                    except _sqlite3.IntegrityError:
+                        raised = True
+                    assert raised is True
+                    assert broken_store._write_conn.in_transaction is False
+                    assert broken_store.list_meta_state("artifact") == {}
+                finally:
+                    broken_store.close()
+
+                status_resp = await art_api.get_outputs_index_status(_=admin)
+                assert status_resp["status"] == 0 and "failed" in status_resp["data"]
+
+                # 2.11) 手动重试对账同步返回 indexing=True/failed=False；显式非文本 MIME 与多语种 NFKC 回归
+                fts_store.set_progress(indexing=False, failed=True)
+                reconcile_resp = await art_api.trigger_outputs_index_reconcile(_=admin)
+                assert reconcile_resp["status"] == 0
+                assert reconcile_resp["data"]["indexing"] is True
+                assert reconcile_resp["data"]["failed"] is False
+                if outputs_fts_mod._RECONCILE_TASK is not None:
+                    await outputs_fts_mod._RECONCILE_TASK
+
+                disk_audio = art_root / "voice_clip.mp3"
+                disk_audio.write_bytes(b"ID3test-non-nul-audio-header")
+                async with fts_maker() as s:
+                    s.add(
+                        AIAgentArtifact(
+                            id="res_audio_bin",
+                            root_task_id="root_1001",
+                            task_id="task_audio_1",
+                            from_profile="render_agent",
+                            artifact_kind="output",
+                            mime="audio/mpeg",
+                            summary="显式音频二进制产物",
+                            payload_inline=None,
+                            payload_path=str(disk_audio),
+                            size_bytes=disk_audio.stat().st_size,
+                            created_at=hot_dt,
+                            expires_at=hot_exp,
+                        )
+                    )
+                    await s.commit()
+                audio_det = await art_api.get_artifact_detail("res_audio_bin", _=admin, keyword="ID3test")
+                assert audio_det["data"]["payload_kind"] == "binary"
+                assert audio_det["data"]["payload_preview"] is None
+                assert audio_det["data"]["match_snippets"] == []
+
+                assert "café" in outputs_fts_mod.tokenize_fts_text("ＣＡＦÉ café 안녕하세요")
+                assert "안녕하세요" in outputs_fts_mod.tokenize_fts_text("ＣＡＦÉ café 안녕하세요")
+                assert outputs_fts_mod.build_fts_query("ＣＡＦÉ 안녕하세요", include_body=True) != ""
+
+                # 对账窗口内在线新增/更新的记录不得被 skip_reconcile_mutated 孤儿清理误删
+                fts_store.begin_reconcile()
+                try:
+                    live_re_entry = outputs_fts_mod.build_artifact_entry(
+                        doc_id="res_re_keep",
+                        root_task_id="root_1001",
+                        task_id="task_keep",
+                        from_profile="report_agent",
+                        artifact_kind="report",
+                        mime="text/plain",
+                        summary="对账期在线写入防误删",
+                        payload_inline="keepme999",
+                        payload_path="",
+                        size_bytes=16,
+                        created_at=hot_dt,
+                        expires_at=hot_exp,
+                    )
+                    assert fts_store.upsert_batch([live_re_entry]) == 1
+                    assert fts_store.delete_docs("artifact", ["res_re_keep"], skip_reconcile_mutated=True) == 0
+                finally:
+                    fts_store.end_reconcile()
+                assert "res_re_keep" in fts_store.list_meta_state("artifact")
+                fts_store.delete_docs("artifact", ["res_re_keep"])
+
+                long_fts_q = outputs_fts_mod.build_fts_query("中文长查询防护" * 80, include_body=True)
+                assert long_fts_q != "" and long_fts_q.count(" AND ") < 32
+                assert outputs_fts_mod.extract_match_snippets(
+                    "前置 alpha 后置", "alpha " + " ".join(f"w{i}" for i in range(40))
+                )
+
+                # 3) 模拟主库回滚删除记录后二次对账：自动清理侧库孤儿，不留幽灵命中
+                await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                async with fts_maker() as s:
+                    await s.execute(_sql_delete(AIAgentArtifact).where(col(AIAgentArtifact.id) == "res_fts_0001"))
+                    await s.commit()
+                up2, pr2 = await outputs_fts_mod.reconcile_outputs_fts_from_sql(store=fts_store)
+                assert up2 == 0 and pr2 == 1
+                after_prune = await art_api.list_artifacts(
+                    _=admin,
+                    scope="all",
+                    keyword="alpha777",
+                    search_body=True,
+                    include_expired=False,
+                    limit=50,
+                    offset=0,
+                )
+                assert after_prune["data"]["total"] == 0
+        finally:
+            if outputs_fts_mod._RECONCILE_TASK is not None and not outputs_fts_mod._RECONCILE_TASK.done():
+                outputs_fts_mod._RECONCILE_TASK.cancel()
+                await asyncio.gather(outputs_fts_mod._RECONCILE_TASK, return_exceptions=True)
+            outputs_fts_mod._RECONCILE_TASK = None
+            fts_store.close()
+
     asyncio.run(scenario())
 
 
@@ -2181,21 +2798,31 @@ def test_global_val_restart_persistence_and_load_gate(
     """核心统计重启回载：无明细 Summary 不归零、三态加载闸门与自愈合并、并发快照、日切与旧文件归档。"""
     import logging
     import datetime
+    from copy import deepcopy
 
     import gsuid_core.global_val as gv
     import gsuid_core.utils.database.startup as db_startup
+    import gsuid_core.buildin_plugins.core_command.core_backup as core_backup_mod
     import gsuid_core.buildin_plugins.core_command.core_status as core_status_mod
     from gsuid_core.aps import scheduler
     from gsuid_core.bot import Bot, _Bot
     from gsuid_core.models import Event, Message
     from gsuid_core.handler import count_data
     from gsuid_core.trigger import Trigger
+    from gsuid_core.utils.plugins_config.models import GsIntConfig
+    from gsuid_core.utils.plugins_config.gs_config import StringConfig, all_config_list, dashboard_config
     from gsuid_core.utils.database.global_val_models import (
         DataType,
         CoreTraffic,
         CoreDataSummary,
         CoreDataAnalysis,
     )
+    from gsuid_core.utils.plugins_config.dashboard_config import (
+        DASHBOARD_CONFIG,
+        MAX_DATA_RETENTION_DAYS,
+        DEFAULT_DATA_RETENTION_DAYS,
+    )
+    from gsuid_core.buildin_plugins.core_command.core_config_cmd._setter import parse_val
 
     class _CaptureBot(Bot):
         def __init__(self, ev: Event) -> None:
@@ -2480,6 +3107,106 @@ def test_global_val_restart_persistence_and_load_gate(
                 assert len(cap_bot.sent) == 1
                 assert cap_bot.sent[0].endswith(f"当前会话调用：{expected_session_calls}")
 
+            # 9. 数据看板保留期：默认 1000 天、边界日保留、<=0/超大值不删不溢出、跨批删除及 clear_cache 接线
+            retention_item = DASHBOARD_CONFIG["DataRetentionDays"]
+            assert dashboard_config.config_name == "GsCore数据看板配置"
+            assert isinstance(retention_item, GsIntConfig)
+            assert retention_item.data == DEFAULT_DATA_RETENTION_DAYS == 1000
+            assert retention_item.max_value == MAX_DATA_RETENTION_DAYS == 36500
+            assert retention_item.options == []
+            assert parse_val(retention_item, "730") == 730
+            assert parse_val(retention_item, str(MAX_DATA_RETENTION_DAYS + 1)) is None
+
+            expired_day = today - datetime.timedelta(days=1200)
+            boundary_day = today - datetime.timedelta(days=1000)
+            mid_day = today - datetime.timedelta(days=100)
+            recent_day = today - datetime.timedelta(days=30)
+            await CoreDataSummary.batch_insert_data_with_update(
+                [
+                    CoreDataSummary(receive=1, date=day, bot_id="onebot", bot_self_id="900000003")
+                    for day in (expired_day, boundary_day, mid_day, recent_day)
+                ],
+                ["receive"],
+                ["date", "bot_id", "bot_self_id"],
+            )
+            # 写入 405 条过期明细覆盖跨 400 行分块删除循环，另留边界/近期明细验证精确截断
+            batch_expired_rows = [
+                CoreDataAnalysis(
+                    data_type=DataType.USER,
+                    target_id=f"10000{idx:04d}",
+                    command_name="测试命令",
+                    command_count=1,
+                    date=expired_day,
+                    bot_id="onebot",
+                    bot_self_id="900000003",
+                )
+                for idx in range(405)
+            ]
+            retained_rows = [
+                CoreDataAnalysis(
+                    data_type=DataType.USER,
+                    target_id="100000001",
+                    command_name="测试命令",
+                    command_count=1,
+                    date=day,
+                    bot_id="onebot",
+                    bot_self_id="900000003",
+                )
+                for day in (boundary_day, mid_day, recent_day)
+            ]
+            await CoreDataAnalysis.batch_insert_data_with_update(
+                [*batch_expired_rows, *retained_rows],
+                ["command_count"],
+                ["date", "data_type", "target_id", "command_name", "bot_id", "bot_self_id"],
+            )
+
+            async def _summary_row(day: datetime.date) -> CoreDataSummary | None:
+                return await CoreDataSummary.base_select_data(date=day, bot_id="onebot", bot_self_id="900000003")
+
+            for safe_days in (0, -5, 10**9):
+                await CoreDataSummary.delete_outdate(safe_days)
+                await CoreDataAnalysis.delete_outdate(safe_days)
+            assert await _summary_row(expired_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(expired_day, "onebot", "900000003")) == 405
+
+            await CoreDataSummary.delete_outdate()
+            await CoreDataAnalysis.delete_outdate()
+            assert await _summary_row(expired_day) is None
+            assert len(await CoreDataAnalysis.get_sp_data(expired_day, "onebot", "900000003")) == 0
+            assert await _summary_row(boundary_day) is not None
+            assert len(await CoreDataAnalysis.get_sp_data(boundary_day, "onebot", "900000003")) == 1
+
+            tmp_cfg_name = "GsCore数据看板配置测试临时"
+            tmp_dashboard_cfg = StringConfig(
+                tmp_cfg_name,
+                tmp_path / "dashboard_config.json",
+                deepcopy(DASHBOARD_CONFIG),
+            )
+            try:
+                monkeypatch.setattr(core_backup_mod, "dashboard_config", tmp_dashboard_cfg)
+                assert tmp_dashboard_cfg.set_config("DataRetentionDays", 0) is True
+                await core_backup_mod.clear_cache()
+                assert await _summary_row(boundary_day) is not None
+                assert await _summary_row(mid_day) is not None
+
+                assert len(await CoreDataAnalysis.get_sp_data(mid_day, "onebot", "900000003")) == 1
+
+                assert tmp_dashboard_cfg.set_config("DataRetentionDays", 1000) is True
+                await core_backup_mod.clear_cache()
+                assert await _summary_row(mid_day) is not None
+                assert len(await CoreDataAnalysis.get_sp_data(mid_day, "onebot", "900000003")) == 0
+                assert len(await CoreDataAnalysis.get_sp_data(recent_day, "onebot", "900000003")) == 1
+
+                assert tmp_dashboard_cfg.set_config("DataRetentionDays", 60) is True
+                await core_backup_mod.clear_cache()
+                assert await _summary_row(boundary_day) is None
+                assert await _summary_row(mid_day) is None
+                assert len(await CoreDataAnalysis.get_sp_data(mid_day, "onebot", "900000003")) == 0
+                assert await _summary_row(recent_day) is not None
+                assert len(await CoreDataAnalysis.get_sp_data(recent_day, "onebot", "900000003")) == 1
+            finally:
+                all_config_list.pop(tmp_cfg_name, None)
+
         _reset_gv_state()
 
     asyncio.run(_scenario())
@@ -2702,22 +3429,40 @@ def test_statistics_upsert_no_nested_write_lock_deadlock(
     asyncio.run(_scenario())
 
 
-def test_scheduled_task_weekdays_only_rollforward_and_skip() -> None:
+def test_scheduled_task_weekdays_only_rollforward_and_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     """WP3: AIScheduledTask.weekdays_only 自动顺延周末到周一，非工作日不扣次数。"""
     import datetime
+    from zoneinfo import ZoneInfo
 
+    from gsuid_core.ai_core.configs.ai_config import ai_config
     from gsuid_core.ai_core.scheduled_task.executor import (
-        TZ_SHANGHAI,
+        _ensure_aware,
         next_weekday_dt,
         advance_interval_run_time,
     )
 
-    fri = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 4, 9, 30, 0))  # 周五
-    sat = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 5, 9, 30, 0))  # 周六
-    sun = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 6, 9, 30, 0))  # 周日
-    mon = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 7, 9, 30, 0))  # 周一
-    wed = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 9, 9, 30, 0))  # 周三
-    thu = TZ_SHANGHAI.localize(datetime.datetime(2026, 12, 10, 9, 30, 0))  # 周四
+    display_tz_cfg = ai_config.get_config("display_timezone")
+    naive_wall = datetime.datetime(2026, 12, 4, 9, 30, 0)
+    monkeypatch.setattr(display_tz_cfg, "data", "UTC")
+    ensured_utc = _ensure_aware(naive_wall)
+    assert ensured_utc is not None
+    assert ensured_utc.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 09:30:00+0000"
+    monkeypatch.setattr(display_tz_cfg, "data", "Asia/Shanghai")
+    ensured_shanghai = _ensure_aware(naive_wall)
+    assert ensured_shanghai is not None
+    assert ensured_shanghai.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 09:30:00+0800"
+    aware_utc = naive_wall.replace(tzinfo=datetime.timezone.utc)
+    converted_shanghai = _ensure_aware(aware_utc)
+    assert converted_shanghai is not None
+    assert converted_shanghai.strftime("%Y-%m-%d %H:%M:%S%z") == "2026-12-04 17:30:00+0800"
+
+    shanghai = ZoneInfo("Asia/Shanghai")
+    fri = datetime.datetime(2026, 12, 4, 9, 30, 0, tzinfo=shanghai)  # 周五
+    sat = datetime.datetime(2026, 12, 5, 9, 30, 0, tzinfo=shanghai)  # 周六
+    sun = datetime.datetime(2026, 12, 6, 9, 30, 0, tzinfo=shanghai)  # 周日
+    mon = datetime.datetime(2026, 12, 7, 9, 30, 0, tzinfo=shanghai)  # 周一
+    wed = datetime.datetime(2026, 12, 9, 9, 30, 0, tzinfo=shanghai)  # 周三
+    thu = datetime.datetime(2026, 12, 10, 9, 30, 0, tzinfo=shanghai)  # 周四
 
     assert next_weekday_dt(fri) == fri
     assert next_weekday_dt(sat) == mon
@@ -3493,43 +4238,54 @@ def test_core_group_update_group_counts(
     asyncio.run(scenario())
 
 
-def test_analysis_purge_deletes_per_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """首次清理可能有几百万行：必须按天分事务删，只删过期的。"""
-    import datetime
+def test_sqlite_wal_keepalive_keeps_wal_and_allows_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """常驻连接开着时，会话关闭不再删建 -wal；自动/手动 checkpoint 仍能完成；关掉后 WAL 正常清理。"""
+    import sqlite3
 
-    from gsuid_core.utils.database.global_val_models import DataType, CoreDataAnalysis
+    db = tmp_path / "keepalive.db"
+    wal = Path(str(db) + "-wal")
+    base_models._enable_sqlite_wal(str(db))
+    conn = sqlite3.connect(str(db))
+    conn.execute("CREATE TABLE t(x)")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(base_models, "_sqlite_wal_keepalive_conn", None)
 
-    async def _scenario() -> None:
-        async with isolated_sqlite_db(tmp_path, monkeypatch, db_name="analysis-purge.db"):
-            today = datetime.date.today()
-            ages = [0, 89, 90, 91, 92, 200]
-            await CoreDataAnalysis.upsert_command_counts(
-                [
-                    CoreDataAnalysis(
-                        data_type=DataType.USER,
-                        target_id=str(uid),
-                        command_name="cmd",
-                        command_count=1,
-                        date=today - datetime.timedelta(days=age),
-                        bot_id="onebot",
-                        bot_self_id="900000001",
-                    )
-                    for age in ages
-                    for uid in range(3)
-                ]
-            )
-            deleted: list[datetime.date] = []
-            original = CoreDataAnalysis._delete_date
+    def session_write(value: int) -> None:
+        conn = sqlite3.connect(str(db))
+        conn.execute("INSERT INTO t VALUES (?)", (value,))
+        conn.commit()
+        conn.close()
 
-            async def _spy(day: datetime.date) -> None:
-                deleted.append(day)
-                await original(day)
+    # 没有常驻连接：每个会话关闭都是最后一条连接，WAL 被删
+    session_write(0)
+    assert not wal.exists()
 
-            monkeypatch.setattr(CoreDataAnalysis, "_delete_date", _spy)
-            await CoreDataAnalysis.delete_outdate()
-            assert deleted == [today - datetime.timedelta(days=a) for a in (200, 92, 91)]
-            left = await CoreDataAnalysis.select_rows(distinct=False)
-            assert left is not None
-            assert sorted({(today - r.date).days for r in left}) == [0, 89, 90] and len(left) == 9
+    base_models._open_sqlite_wal_keepalive(str(db))
+    try:
+        keepalive = base_models._sqlite_wal_keepalive_conn
+        assert keepalive is not None
+        base_models._open_sqlite_wal_keepalive(str(db))  # 重复调用不另开
+        assert base_models._sqlite_wal_keepalive_conn is keepalive
 
-    asyncio.run(_scenario())
+        inodes = set()
+        for i in range(1, 21):
+            session_write(i)
+            assert wal.exists()
+            inodes.add(wal.stat().st_ino)
+        assert len(inodes) == 1
+
+        # 常驻连接不持有读事务，不挡 checkpoint
+        conn = sqlite3.connect(str(db))
+        busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        conn.close()
+        assert busy == 0 and log_frames == checkpointed
+    finally:
+        base_models._close_sqlite_wal_keepalive()
+
+    assert base_models._sqlite_wal_keepalive_conn is None
+    assert not wal.exists()
+    conn = sqlite3.connect(str(db))
+    assert conn.execute("SELECT count(*) FROM t").fetchone()[0] == 21
+    conn.close()
+    base_models._close_sqlite_wal_keepalive()  # 已关闭时再调不报错

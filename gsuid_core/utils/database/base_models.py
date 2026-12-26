@@ -1,5 +1,5 @@
-import atexit
 import os
+import atexit
 import shutil
 import asyncio
 import sqlite3

@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from gsuid_core.pool import to_thread
 from gsuid_core.data_store import get_res_path
 from gsuid_core.help.model import PluginHelp
+from gsuid_core.help.utils import merge_sub_help
 from gsuid_core.utils.fonts.fonts import core_font
 from gsuid_core.utils.image.convert import convert_img_sync
 from gsuid_core.utils.image.image_tools import (
@@ -183,6 +184,8 @@ def _get_new_help(
     cache_key = f"{plugin_name}_{pm}"
     if enable_cache and cache.get(cache_key) and help_path.exists():
         return convert_img_sync(Image.open(help_path))
+
+    plugin_help, prefix_overrides = merge_sub_help(plugin_name, plugin_help)
 
     if banner_bg is None:
         banner_bg = Image.open(TEXT_PATH / f"banner_bg_{help_mode}.jpg")
@@ -430,6 +433,8 @@ def _get_new_help(
 
             if cag == "插件帮助一览":
                 eg = command_eg
+            elif cag in prefix_overrides:
+                eg = prefix_overrides[cag] + command_eg
             else:
                 eg = plugin_prefix + command_eg
 
